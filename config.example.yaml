@@ -1,0 +1,11 @@
+proxy: ""                    # 出口代理
+web_host: 0.0.0.0          # 服务监听地址
+web_uc_host: localhost       # Artifacts 沙箱 Host 这里反代要两个域名，和主域名不同
+admin_password: ""           # 必须通过 ADMIN_PASSWORD 环境变量或本地配置设置
+status_check_seconds: 21600  # 监测间隔
+retry_count: 2               # 仅在首次上游连接失败且尚未输出时尝试其他账号
+delete_chat: true            # 删除会话
+max_history_length: 12000    # 附件阈值
+remove_invalid_account: false # 自动移除会话失效的账号
+detailed_api_log: false      # 默认只保存统计
+tool_mode: native           # native：结构化工具；legacy：显式选择旧文本协议

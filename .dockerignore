@@ -1,0 +1,12 @@
+.git
+.idea
+data
+config.yaml
+sessionKey.txt
+*.exe
+.env
+.env.*
+dist
+artifacts
+__pycache__
+.work

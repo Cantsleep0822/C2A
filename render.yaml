@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: claude2api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: TOOL_MODE
+        value: native
+      - key: GOMEMLIMIT
+        value: 400MiB
+      - key: GOGC
+        value: "60"
+      - key: DATA_DIR
+        value: /tmp/claude-pool

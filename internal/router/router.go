@@ -1,0 +1,136 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"claude2api/internal/adapter"
+	"claude2api/internal/config"
+	"claude2api/internal/handler"
+	"claude2api/internal/middleware"
+	"claude2api/internal/repository"
+	"claude2api/web"
+
+	"github.com/gin-gonic/gin"
+)
+
+// NewMainEngine 构造主站引擎。
+func NewMainEngine() *gin.Engine {
+	r := gin.Default()
+	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
+	r.GET("/readyz", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		defer cancel()
+		if repository.Ping(ctx) != nil {
+			c.JSON(503, gin.H{"status": "unavailable"})
+			return
+		}
+		c.JSON(200, gin.H{"status": "ready"})
+	})
+	r.GET("/api/version", handler.AppVersion)
+	r.GET("/api/changelog", handler.AppChangelog)
+
+	admin := r.Group("/api")
+	admin.Use(middleware.AdminAuth())
+	admin.POST("/login", handler.AdminLogin)
+	admin.POST("/logout", handler.AdminLogout)
+
+	admin.GET("/accounts", handler.AdminAccounts)
+	admin.POST("/accounts/import", handler.AdminImportAccounts)
+	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
+	admin.GET("/config", handler.AdminGetConfig)
+	admin.POST("/config", handler.AdminUpdateConfig)
+	admin.POST("/delete", handler.AdminDeleteAccount)
+	admin.POST("/delete-expired", handler.AdminDeleteExpired)
+
+	admin.GET("/keys", handler.AdminListKeys)
+	admin.POST("/keys", handler.AdminCreateKey)
+	admin.POST("/keys/delete", handler.AdminDeleteKey)
+
+	admin.GET("/logs", handler.AdminListLogs)
+	admin.GET("/usage", handler.AdminUsage)
+	admin.GET("/logs/:id", handler.AdminGetLog)
+	admin.POST("/logs/delete", handler.AdminDeleteLogs)
+
+	pool := r.Group("/pool")
+	pool.Use(middleware.PoolAuth())
+	pool.GET("/api/list", handler.PoolList)
+	pool.GET("/api/select", handler.PoolSelect)
+
+	// 2api 必须早于 NoRoute 反代。
+	api := r.Group("/v1")
+	api.Use(middleware.APIKey())
+	api.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, adapter.MaxAPIBodyBytes)
+		c.Next()
+	})
+	api.GET("/models", adapter.ListModels)
+	api.GET("/native/capabilities", adapter.NativeCapabilities)
+	api.POST("/chat/completions", adapter.OpenAIChat)
+	api.POST("/responses", adapter.OpenAIResponses)
+	api.POST("/messages", adapter.AnthropicMessages)
+	api.DELETE("/native/sessions/:id", adapter.DeleteNativeSession)
+
+	r.StaticFS("/static", http.FS(web.FS))
+	r.GET("/", page("index.html"))
+
+	r.NoRoute(handler.ServeMainProxy)
+	return r
+}
+
+func newSinglePortHandler() http.Handler {
+	mainEngine := NewMainEngine()
+	ucEngine := gin.Default()
+	ucEngine.NoRoute(handler.ServeUCProxy)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handler.IsUCHost(r.Host) {
+			ucEngine.ServeHTTP(w, r)
+			return
+		}
+		mainEngine.ServeHTTP(w, r)
+	})
+}
+
+func page(name string) gin.HandlerFunc {
+	data, err := web.FS.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", data) }
+}
+
+// RunServer 启动 Web 服务。
+func RunServer() error {
+	s := config.Get()
+	gin.SetMode(gin.ReleaseMode)
+
+	addr := fmt.Sprintf("%s:%d", s.WebHost, s.WebPort)
+	fmt.Printf("[web] 镜像 + 管理已启动: http://%s\n", addr)
+	fmt.Printf("[web]   管理与号池入口:        http://%s/\n", addr)
+	fmt.Printf("[web]   镜像站(claude.ai):     选择账号后进入\n")
+	fmt.Printf("[web]   artifact 沙箱与主站共用端口\n")
+	fmt.Println("[web] 按 Ctrl+C 停止")
+	server := http.Server{Addr: addr, Handler: newSinglePortHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	shutdown, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	serverErrors := make(chan error, 1)
+	go func() { serverErrors <- server.ListenAndServe() }()
+	select {
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-shutdown.Done():
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if server.Shutdown(ctx) != nil {
+			_ = server.Close()
+		}
+	}
+	return nil
+}

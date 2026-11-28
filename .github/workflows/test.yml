@@ -1,0 +1,17 @@
+name: Test native gateway
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+      - run: go test -race ./... -count=1 -timeout 120s
+      - run: go vet ./...
+      - run: python -m unittest discover -s scripts -p 'test_*.py'
+      - run: CGO_ENABLED=0 go build -trimpath -o /tmp/gateway ./cmd/server

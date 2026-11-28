@@ -1,0 +1,662 @@
+package service
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"claude2api/internal/config"
+	"claude2api/internal/repository"
+	"github.com/google/uuid"
+)
+
+// NativeManager adapts Claude.ai's long-running completion + tool_result
+// exchange to separate API turns, following Clove's web protocol. Live
+// connections intentionally stay in memory; a database cannot restore them.
+type NativeManager struct {
+	mu          sync.Mutex
+	sessions    map[string]*nativeSession
+	calls       map[string]string
+	busy        map[string]bool
+	cooldown    map[string]time.Time
+	accounts    func() []repository.Account
+	backend     func(context.Context, string, string) (NativeBackend, error)
+	maxSessions int
+	ttl         time.Duration
+	stop        chan struct{}
+}
+
+type nativeSession struct {
+	serverPending                             map[string]bool
+	metadata                                  map[string]json.RawMessage
+	paused                                    bool
+	mu                                        sync.Mutex
+	id, owner, account, model, parent, system string
+	tools                                     []map[string]any
+	managed                                   map[string]ManagedNativeTool
+	freeform                                  map[string]bool
+	serverCalls                               map[string]string
+	backend                                   NativeBackend
+	cancel                                    context.CancelFunc
+	stream                                    io.ReadCloser
+	events                                    <-chan nativePacket
+	pending                                   map[string]bool
+	callIDs                                   []string
+	last                                      time.Time
+	closed                                    bool
+}
+type nativePacket struct {
+	event nativeWireEvent
+	err   error
+}
+
+func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
+	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]bool{}, cooldown: map[string]time.Time{}, accounts: accounts, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{})}
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.stop:
+				return
+			case now := <-ticker.C:
+				m.expire(now)
+			}
+		}
+	}()
+	return m
+}
+
+var nativeManagerMu sync.Mutex
+var defaultNativeManager *NativeManager
+
+func DefaultNativeManager() *NativeManager {
+	nativeManagerMu.Lock()
+	defer nativeManagerMu.Unlock()
+	if defaultNativeManager == nil {
+		defaultNativeManager = NewNativeManager(repository.LoadAccounts, newNativeBackend)
+	}
+	return defaultNativeManager
+}
+func CloseNativeSessions() {
+	nativeManagerMu.Lock()
+	m := defaultNativeManager
+	nativeManagerMu.Unlock()
+	if m != nil {
+		m.Close()
+	}
+}
+
+func (m *NativeManager) Close() {
+	m.mu.Lock()
+	select {
+	case <-m.stop:
+	default:
+		close(m.stop)
+	}
+	sessions := make([]*nativeSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.mu.Lock()
+		m.drop(s)
+		s.mu.Unlock()
+	}
+}
+
+func (m *NativeManager) expire(now time.Time) {
+	m.mu.Lock()
+	sessions := make([]*nativeSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	for _, s := range sessions {
+		if s.mu.TryLock() {
+			if now.Sub(s.last) > m.ttl {
+				m.drop(s)
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (m *NativeManager) drop(s *nativeSession) {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.stream != nil {
+		s.stream.Close()
+	}
+	m.mu.Lock()
+	delete(m.sessions, s.id)
+	delete(m.busy, s.account)
+	for _, id := range s.callIDs {
+		delete(m.calls, s.owner+"\x00"+id)
+	}
+	m.mu.Unlock()
+	if s.backend != nil {
+		go s.backend.Close()
+	}
+}
+
+func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := r.ResumeID
+	if id == "" && len(r.Results) == 0 && r.HistoryID != "" {
+		id = m.calls[r.Owner+"\x00"+r.HistoryID]
+	}
+	for _, result := range r.Results {
+		found := m.calls[r.Owner+"\x00"+result.ID]
+		if found == "" || (id != "" && id != found) {
+			return nil, nativeError(409, "native_session_lost", "Tool call is unknown, expired, or belongs to another session; start a new conversation")
+		}
+		id = found
+	}
+	if id != "" {
+		s := m.sessions[id]
+		if s == nil || s.owner != r.Owner {
+			return nil, nativeError(409, "native_session_lost", "Native session is unavailable; start a new conversation")
+		}
+		return s, nil
+	}
+	if r.HasToolHistory {
+		return nil, nativeError(409, "native_session_lost", "Tool history cannot be replayed as text; send X-Native-Session-ID to continue the original conversation")
+	}
+	if len(m.sessions) >= m.maxSessions {
+		return nil, nativeError(503, "native_capacity", "Native session capacity reached; retry after existing sessions finish")
+	}
+	var chosen string
+	for _, a := range m.accounts() {
+		if m.busy[a.Email] || time.Now().Before(m.cooldown[a.Email]) || !AccountUsable(&a) || !AccountSupportsModel(&a, r.Model) {
+			continue
+		}
+		if a.Usage != nil {
+			limited := false
+			for _, w := range a.Usage.Windows {
+				if w.Utilization >= 1 && w.ResetsAt > time.Now().Unix() {
+					limited = true
+				}
+			}
+			if limited {
+				continue
+			}
+		}
+		chosen = a.Email
+		break
+	}
+	if chosen == "" {
+		return nil, nativeError(503, "native_accounts_busy", "No available account supports this model; active native conversations keep their account reserved")
+	}
+	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
+	m.sessions[s.id] = s
+	m.busy[chosen] = true
+	return s, nil
+}
+
+// Run serializes each session. Each custom tool is yielded as soon as its
+// structured block completes, like Clove. Parallel results not issued by this
+// session are rejected before any upstream write.
+func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(NativeEvent)) (out NativeTurn, err error) {
+	retries := config.Get().RetryCount
+	if retries > 8 {
+		retries = 8
+	}
+	for attempt := 0; ; attempt++ {
+		visible := false
+		forward := func(e NativeEvent) {
+			if e.Type != "ready" && e.Type != "metadata" {
+				visible = true
+			}
+			if emit != nil {
+				emit(e)
+			}
+		}
+		out, err = m.runOnce(ctx, r, forward)
+		if err == nil || attempt >= retries || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
+			return out, err
+		}
+		var ne *NativeError
+		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited") {
+			return out, err
+		}
+	}
+}
+
+func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(NativeEvent)) (out NativeTurn, err error) {
+	s, err := m.locate(r)
+	if err != nil {
+		return out, err
+	}
+	if !s.mu.TryLock() {
+		return out, nativeError(409, "native_session_busy", "Another request is already consuming this session")
+	}
+	defer s.mu.Unlock()
+	out.SessionID = s.id
+	out.Account = s.account
+	if s.closed {
+		return out, nativeError(409, "native_session_lost", "Native session expired")
+	}
+	if r.Model != s.model {
+		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
+	}
+	if r.Continue && !s.paused {
+		return out, nativeError(409, "native_not_paused", "Only pause_turn responses can be continued without a new user message")
+	}
+	if r.ContainerID != "" {
+		var container struct{ ID string }
+		_ = json.Unmarshal(s.metadata["container"], &container)
+		if container.ID != r.ContainerID {
+			return out, nativeError(409, "native_container_mismatch", "Container must belong to the original native session")
+		}
+	}
+	if len(r.Tools) > 0 && !sameJSON(r.Tools, s.tools) {
+		return out, nativeError(409, "native_session_mismatch", "Cannot change tools inside a native session; start a new conversation")
+	}
+	for name, tool := range r.Managed {
+		if s.managed[name] == nil || tool.Identity() != s.managed[name].Identity() {
+			return out, nativeError(409, "native_session_mismatch", "Cannot change remote MCP configuration inside a native session")
+		}
+	}
+	if r.System != "" && r.System != s.system {
+		return out, nativeError(409, "native_session_mismatch", "Cannot change system instructions inside a native session")
+	}
+	if len(s.pending) > 0 {
+		seen := map[string]bool{}
+		for _, result := range r.Results {
+			if !s.pending[result.ID] || seen[result.ID] {
+				return out, nativeError(409, "native_result_mismatch", "Unexpected or duplicate tool result")
+			}
+			seen[result.ID] = true
+		}
+		if len(seen) != len(s.pending) {
+			return out, nativeError(409, "native_result_required", "Return every pending tool result before continuing")
+		}
+	} else if len(r.Results) > 0 {
+		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
+	}
+	defer func() {
+		s.last = time.Now()
+		if err != nil {
+			var ne *NativeError
+			if errors.As(err, &ne) && (ne.Status == 429 || ne.Code == "upstream_connection_error") {
+				m.mu.Lock()
+				m.cooldown[s.account] = time.Now().Add(time.Minute)
+				m.mu.Unlock()
+			}
+			m.drop(s)
+		}
+	}()
+	if s.backend == nil {
+		s.backend, err = m.backend(ctx, s.account, s.model)
+		if err != nil {
+			return out, err
+		}
+	}
+	for _, result := range r.Results {
+		if err = s.backend.Submit(ctx, result); err != nil {
+			return out, err
+		}
+		delete(s.pending, result.ID)
+	}
+	if s.events == nil {
+		if r.Text == "" && len(r.Images) == 0 && !r.Continue {
+			return out, nativeError(400, "invalid_request_error", "A user message is required")
+		}
+		s.paused = false
+		r.Tools = s.tools
+		r.System = s.system
+		streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		s.cancel = cancel
+		// Opening must respect the current caller's cancellation. Once open,
+		// readTurn owns cancellation and a successful tool yield keeps it alive.
+		stopOpenCancel := context.AfterFunc(ctx, cancel)
+		s.stream, err = s.backend.Open(streamCtx, s.parent, r)
+		stopOpenCancel()
+		if ctx.Err() != nil {
+			return out, nativeError(499, "request_cancelled", "Request cancelled while connecting to Claude.ai")
+		}
+		if err != nil {
+			return out, err
+		}
+		s.events = readNativeEvents(streamCtx, s.stream)
+	}
+	if emit != nil {
+		emit(NativeEvent{Type: "ready", SessionID: s.id})
+	}
+	return m.readTurn(ctx, s, out, emit)
+}
+
+func sameJSON(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}
+
+func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent)) (NativeTurn, error) {
+	indexes := map[int]int{}
+	partial := map[int]string{}
+	skipped := map[int]bool{}
+	turnBytes := 0
+	managedCalls := 0
+	out.Metadata = map[string]json.RawMessage{}
+	for key, value := range s.metadata {
+		out.Metadata[key] = value
+	}
+	out.Usage = map[string]json.RawMessage{}
+	for {
+		select {
+		case <-ctx.Done():
+			return out, nativeError(499, "request_cancelled", "Request cancelled while reading Claude.ai")
+		case packet, ok := <-s.events:
+			if !ok {
+				return out, nativeProtocolError("stream ended before message_stop")
+			}
+			if packet.err != nil {
+				return out, nativeProtocolError("upstream stream interrupted")
+			}
+			e := packet.event
+			encoded, _ := json.Marshal(e)
+			turnBytes += len(encoded)
+			if turnBytes > 8<<20 {
+				return out, nativeProtocolError("turn exceeded 8 MiB")
+			}
+			switch e.Type {
+			case "error":
+				return out, nativeProtocolError("upstream returned an error event")
+			case "message_start":
+				if e.Message.UUID != "" {
+					s.parent = e.Message.UUID
+				}
+				if len(e.Message.Container) > 0 {
+					out.Metadata["container"] = e.Message.Container
+					s.metadata = out.Metadata
+				}
+				for k, v := range e.Message.Usage {
+					out.Usage[k] = v
+				}
+				if emit != nil {
+					emit(NativeEvent{Type: "metadata", Metadata: out.Metadata})
+				}
+			case "message_limit":
+				var usage repository.AccountUsage
+				if json.Unmarshal(e.MessageLimit, &usage) == nil && len(usage.Windows) > 0 {
+					_ = repository.UpdateAccountUsage(s.account, &usage, time.Now().UTC())
+				}
+			case "content_block_start":
+				b := e.ContentBlock
+				if b.Type == "tool_result" {
+					id, _ := b.Field("tool_use_id").(string)
+					if s.serverCalls[id] == "" || s.managed[s.serverCalls[id]] != nil {
+						skipped[e.Index] = true
+						continue
+					}
+				}
+				if b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking" && b.Type != "tool_use" && b.Type != "server_tool_use" && b.Type != "tool_result" && !ServerResultType(b.Type) {
+					return out, nativeProtocolError("unsupported content block " + b.Type)
+				}
+				if b.Type == "tool_use" || b.Type == "server_tool_use" {
+					known := false
+					for _, tool := range s.tools {
+						if tool["name"] == b.Name {
+							known = true
+						}
+					}
+					if ServerToolName(s.tools, b.Name) {
+						known = true
+						b.Type = "server_tool_use"
+					}
+					// Explicit server events are authoritative; the web backend can
+					// enable nested tools (e.g. code execution during web filtering).
+					if b.Type == "server_tool_use" {
+						known = true
+						s.serverCalls[b.ID] = b.Name
+						if s.serverPending == nil {
+							s.serverPending = map[string]bool{}
+						}
+						s.serverPending[b.ID] = true
+					}
+					if !known || b.ID == "" {
+						return out, nativeProtocolError("unregistered tool or missing call ID")
+					}
+					b.Freeform = s.freeform[b.Name]
+					if handler := s.managed[b.Name]; handler != nil {
+						b.InternalName = b.Name
+						b.Type, b.Name = "mcp_tool_use", handler.ToolName()
+						b.Set("server_name", handler.ServerName())
+						s.serverCalls[b.ID] = b.InternalName
+					}
+				}
+				indexes[e.Index] = len(out.Blocks)
+				out.Blocks = append(out.Blocks, b)
+				if emit != nil {
+					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
+				}
+			case "content_block_delta":
+				if skipped[e.Index] {
+					continue
+				}
+				i, ok := indexes[e.Index]
+				if !ok {
+					return out, nativeProtocolError("delta without content block")
+				}
+				b := &out.Blocks[i]
+				switch e.Delta["type"] {
+				case "text_delta":
+					v, _ := e.Delta["text"].(string)
+					b.Text += v
+				case "thinking_delta":
+					v, _ := e.Delta["thinking"].(string)
+					b.Thinking += v
+				case "signature_delta":
+					v, _ := e.Delta["signature"].(string)
+					b.Signature += v
+				case "input_json_delta":
+					v, _ := e.Delta["partial_json"].(string)
+					partial[i] += v
+				case "citations_delta":
+					var citations []any
+					_ = json.Unmarshal(b.Extra["citations"], &citations)
+					citations = append(citations, e.Delta["citation"])
+					b.Set("citations", citations)
+				default:
+					return out, nativeProtocolError("unsupported content delta")
+				}
+				if emit != nil {
+					emit(NativeEvent{Type: "delta", Index: i, Delta: e.Delta})
+				}
+			case "content_block_stop":
+				if skipped[e.Index] {
+					delete(skipped, e.Index)
+					continue
+				}
+				i, ok := indexes[e.Index]
+				if !ok {
+					return out, nativeProtocolError("stop without content block")
+				}
+				b := &out.Blocks[i]
+				if ServerResultType(b.Type) || b.Type == "tool_result" {
+					id, _ := b.Field("tool_use_id").(string)
+					delete(s.serverPending, id)
+				}
+				if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
+					if partial[i] != "" {
+						b.Input = json.RawMessage(partial[i])
+					}
+					if len(b.Input) == 0 {
+						b.Input = json.RawMessage(`{}`)
+					}
+					var object map[string]any
+					if json.Unmarshal(b.Input, &object) != nil || object == nil {
+						return out, nativeProtocolError("invalid tool arguments")
+					}
+					if b.Freeform {
+						if _, ok := object["input"].(string); !ok {
+							return out, nativeProtocolError("free-text tool requires a string input")
+						}
+					}
+					m.mu.Lock()
+					key := s.owner + "\x00" + b.ID
+					_, exists := m.calls[key]
+					if !exists {
+						m.calls[key] = s.id
+						s.callIDs = append(s.callIDs, b.ID)
+					}
+					m.mu.Unlock()
+					if exists {
+						return out, nativeProtocolError("duplicate upstream tool ID")
+					}
+					if b.Type == "tool_use" {
+						s.pending[b.ID] = true
+					}
+				}
+				if emit != nil {
+					emit(NativeEvent{Type: "stop", Index: i, Block: *b})
+				}
+				delete(indexes, e.Index)
+				if b.Type == "mcp_tool_use" {
+					managedCalls++
+					if managedCalls > 16 {
+						return out, nativeError(502, "mcp_call_limit", "Remote MCP call limit reached for this turn")
+					}
+					handler := s.managed[b.InternalName]
+					content, isError, callErr := handler.Call(ctx, b.Input)
+					if callErr != nil {
+						content = []map[string]any{{"type": "text", "text": "Remote MCP tool failed"}}
+						isError = true
+					}
+					if err := s.backend.Submit(ctx, NativeResult{ID: b.ID, Content: content, IsError: isError}); err != nil {
+						return out, err
+					}
+					result := NativeBlock{Type: "mcp_tool_result"}
+					result.Set("tool_use_id", b.ID)
+					result.Set("content", content)
+					result.Set("is_error", isError)
+					idx := len(out.Blocks)
+					out.Blocks = append(out.Blocks, result)
+					if emit != nil {
+						emit(NativeEvent{Type: "start", Index: idx, Block: result})
+						emit(NativeEvent{Type: "stop", Index: idx, Block: result})
+					}
+				}
+				if b.Type == "tool_use" {
+					out.StopReason = "tool_use"
+					return out, nil
+				}
+			case "message_delta":
+				if container, ok := e.Delta["container"]; ok {
+					out.Metadata["container"], _ = json.Marshal(container)
+					s.metadata = out.Metadata
+				}
+				for k, v := range e.Usage {
+					out.Usage[k] = v
+				}
+				if reason, ok := e.Delta["stop_reason"].(string); ok {
+					out.StopReason = reason
+				}
+			case "message_stop":
+				if len(indexes) > 0 {
+					return out, nativeProtocolError("message stopped with unfinished blocks")
+				}
+				if out.StopReason == "" {
+					out.StopReason = "end_turn"
+				}
+				if len(s.serverPending) > 0 && out.StopReason != "pause_turn" {
+					return out, nativeProtocolError("server tool completed without a result")
+				}
+				if out.StopReason == "tool_use" {
+					return out, nativeProtocolError("upstream closed instead of waiting for a tool result")
+				}
+				s.cancel()
+				s.paused = out.StopReason == "pause_turn"
+				s.stream.Close()
+				s.stream = nil
+				s.events = nil
+				return out, nil
+			}
+		}
+	}
+}
+
+// Event framing supports CRLF, multi-line data, comments and arbitrary network
+// chunk boundaries. The small channel applies backpressure while tools run.
+func readNativeEvents(ctx context.Context, body io.Reader) <-chan nativePacket {
+	out := make(chan nativePacket, 2)
+	go func() {
+		defer close(out)
+		send := func(p nativePacket) bool {
+			select {
+			case out <- p:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		scanner := bufio.NewScanner(body)
+		scanner.Buffer(make([]byte, 4096), 1<<20)
+		var lines []string
+		eventBytes := 0
+		flush := func() bool {
+			if len(lines) == 0 {
+				return true
+			}
+			data := strings.Join(lines, "\n")
+			lines = nil
+			eventBytes = 0
+			var event nativeWireEvent
+			if err := json.Unmarshal([]byte(data), &event); err != nil {
+				return send(nativePacket{err: err})
+			}
+			return send(nativePacket{event: event})
+		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if !flush() {
+					return
+				}
+			} else if data, ok := strings.CutPrefix(line, "data:"); ok {
+				eventBytes += len(data) + 1
+				if eventBytes > 1<<20 {
+					send(nativePacket{err: errors.New("SSE event exceeded 1 MiB")})
+					return
+				}
+				lines = append(lines, strings.TrimPrefix(data, " "))
+			}
+		}
+		if !flush() {
+			return
+		}
+		if err := scanner.Err(); err != nil {
+			send(nativePacket{err: err})
+		}
+	}()
+	return out
+}
+
+func (m *NativeManager) Cancel(owner, id string) error {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil || s.owner != owner {
+		return nativeError(404, "native_session_not_found", "Native session not found")
+	}
+	if !s.mu.TryLock() {
+		return nativeError(409, "native_session_busy", "Cancel the active HTTP request before deleting its session")
+	}
+	defer s.mu.Unlock()
+	m.drop(s)
+	return nil
+}

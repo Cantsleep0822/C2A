@@ -1,0 +1,200 @@
+package adapter
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"claude2api/internal/config"
+	"claude2api/internal/service"
+	"github.com/anthropics/anthropic-sdk-go"
+	anto "github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/gin-gonic/gin"
+	"github.com/openai/openai-go/v3"
+	aio "github.com/openai/openai-go/v3/option"
+	"gopkg.in/yaml.v3"
+)
+
+func legacyTestMode(t *testing.T) {
+	t.Helper()
+	before, _ := yaml.Marshal(config.Get())
+	_ = config.ConfigurePersistence([]byte("tool_mode: legacy\n"), nil)
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+}
+
+func nativeStub(t *testing.T) {
+	t.Helper()
+	old := runNative
+	t.Cleanup(func() { runNative = old })
+	runNative = func(_ context.Context, r service.NativeRequest, emit func(service.NativeEvent)) (service.NativeTurn, error) {
+		if len(r.Results) > 0 {
+			if r.Results[0].ID != "upstream-call-1" {
+				t.Errorf("call ID was changed: %s", r.Results[0].ID)
+			}
+			out := service.NativeTurn{SessionID: "ns-test", StopReason: "end_turn", Blocks: []service.NativeBlock{{Type: "text", Text: "finished"}}}
+			if emit != nil {
+				emit(service.NativeEvent{Type: "ready", SessionID: out.SessionID})
+				emit(service.NativeEvent{Type: "start", Block: out.Blocks[0]})
+				emit(service.NativeEvent{Type: "stop", Block: out.Blocks[0]})
+			}
+			return out, nil
+		}
+		if len(r.Tools) != 1 || r.Tools[0]["name"] != "echo" {
+			t.Errorf("schemas not forwarded: %v", r.Tools)
+		}
+		if strings.Contains(r.Text, "input_schema") || strings.Contains(r.Text, "<tool_call") {
+			t.Error("prompt simulation used")
+		}
+		b := service.NativeBlock{Type: "tool_use", ID: "upstream-call-1", Name: "echo", Input: json.RawMessage(`{"value":"hello"}`)}
+		if emit != nil {
+			emit(service.NativeEvent{Type: "ready", SessionID: "ns-test"})
+			emit(service.NativeEvent{Type: "start", Block: service.NativeBlock{Type: b.Type, ID: b.ID, Name: b.Name, Input: json.RawMessage(`{}`)}})
+			emit(service.NativeEvent{Type: "delta", Delta: map[string]any{"type": "input_json_delta", "partial_json": `{"value":`}})
+			emit(service.NativeEvent{Type: "delta", Delta: map[string]any{"type": "input_json_delta", "partial_json": `"hello"}`}})
+			emit(service.NativeEvent{Type: "stop", Block: b})
+		}
+		return service.NativeTurn{SessionID: "ns-test", Blocks: []service.NativeBlock{b}, StopReason: "tool_use"}, nil
+	}
+}
+
+func TestNativeAPIFormatsAndToolResultWithoutTools(t *testing.T) {
+	nativeStub(t)
+	for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(endpoint+map[bool]string{false: "-json", true: "-sse"}[stream], func(t *testing.T) {
+				body := map[string]any{"model": "claude-sonnet-test", "stream": stream, "tools": []any{map[string]any{"name": "echo", "input_schema": map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string"}}, "required": []string{"value"}}}}}
+				handler := AnthropicMessages
+				if endpoint == "responses" {
+					body["input"] = "echo"
+					handler = OpenAIResponses
+				} else {
+					body["messages"] = []map[string]any{{"role": "user", "content": "echo"}}
+					if endpoint == "chat/completions" {
+						handler = OpenAIChat
+					}
+				}
+				data, _ := json.Marshal(body)
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest("POST", "/v1/"+endpoint, strings.NewReader(string(data)))
+				handler(c)
+				if w.Code != 200 || !strings.Contains(w.Body.String(), "upstream-call-1") || w.Header().Get("X-Tool-Protocol") != "native-web" || w.Header().Get("X-Native-Session-ID") != "ns-test" {
+					t.Fatalf("bad response: %d %v %s", w.Code, w.Header(), w.Body.String())
+				}
+				delete(body, "tools")
+				switch endpoint {
+				case "messages":
+					body["messages"] = []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "upstream-call-1", "content": "ok"}}}}
+				case "chat/completions":
+					body["messages"] = []any{map[string]any{"role": "tool", "tool_call_id": "upstream-call-1", "content": "ok"}}
+				case "responses":
+					body["input"] = []any{map[string]any{"type": "function_call_output", "call_id": "upstream-call-1", "output": "ok"}}
+				}
+				data, _ = json.Marshal(body)
+				w = httptest.NewRecorder()
+				c, _ = gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest("POST", "/v1/"+endpoint, strings.NewReader(string(data)))
+				handler(c)
+				if w.Code != 200 || !strings.Contains(w.Body.String(), "finished") {
+					t.Fatalf("result continuation failed: %s", w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+func TestNativeSchemasPreservedAndUnsupportedControlsRejected(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"function","function":{"name":"echo","description":"full description","parameters":{"type":"object","properties":{"nested":{"oneOf":[{"type":"string"},{"type":"integer"}]}},"additionalProperties":false}}}]`)
+	tools, err := nativeTools(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(tools)
+	if !strings.Contains(string(data), "oneOf") || !strings.Contains(string(data), `"additionalProperties":false`) {
+		t.Fatal("schema was simplified")
+	}
+	if err = checkNativeOptions(json.RawMessage(`{"tool_choice":"required"}`)); err == nil {
+		t.Fatal("unverified tool choice silently accepted")
+	}
+	if err = checkNativeOptions(json.RawMessage(`{"tool_choice":{"type":"auto"}}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeFailureDoesNotFallBack(t *testing.T) {
+	old := runNative
+	t.Cleanup(func() { runNative = old })
+	runNative = func(context.Context, service.NativeRequest, func(service.NativeEvent)) (service.NativeTurn, error) {
+		return service.NativeTurn{}, &service.NativeError{Status: 409, Code: "native_session_lost", Message: "expired"}
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"lost","content":"ok"}]}]}`))
+	AnthropicMessages(c)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "native_session_lost") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestNativeResultsPreserveContentAndRejectMixedInput(t *testing.T) {
+	result := map[string]any{"type": "tool_result", "tool_use_id": "call-1", "content": []any{map[string]any{"type": "text", "text": "tool failed"}}, "is_error": true}
+	prepare := func(blocks []any) (service.NativeRequest, error) {
+		raw, _ := json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": blocks}}})
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(string(raw)))
+		return prepareNative(c, raw, "messages", "claude-sonnet-test")
+	}
+	r, err := prepare([]any{result})
+	if err != nil || len(r.Results) != 1 || !r.Results[0].IsError {
+		t.Fatalf("result flags changed: %+v %v", r.Results, err)
+	}
+	content, _ := json.Marshal(r.Results[0].Content)
+	if string(content) != `[{"text":"tool failed","type":"text"}]` {
+		t.Fatalf("result content changed: %s", content)
+	}
+	if _, err = prepare([]any{result, map[string]any{"type": "text", "text": "additional instructions"}}); err == nil {
+		t.Fatal("additional user text was silently discarded")
+	}
+}
+
+func TestNativeOfficialSDKStreamParsing(t *testing.T) {
+	nativeStub(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/v1/messages", AnthropicMessages)
+	r.POST("/v1/chat/completions", OpenAIChat)
+	r.POST("/v1/responses", OpenAIResponses)
+	server := httptest.NewServer(r)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ant := anthropic.NewClient(anto.WithBaseURL(server.URL), anto.WithAPIKey("test"))
+	stream := ant.Messages.NewStreaming(ctx, anthropic.MessageNewParams{Model: "claude-sonnet-test", MaxTokens: 128, Messages: []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("echo"))}, Tools: []anthropic.ToolUnionParam{anthropic.ToolUnionParamOfTool(anthropic.ToolInputSchemaParam{Properties: map[string]any{"value": map[string]any{"type": "string"}}}, "echo")}})
+	var message anthropic.Message
+	for stream.Next() {
+		if err := message.Accumulate(stream.Current()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stream.Err() != nil {
+		t.Fatal(stream.Err())
+	}
+	if len(message.Content) != 1 || message.Content[0].AsToolUse().ID != "upstream-call-1" || string(message.Content[0].AsToolUse().Input) != `{"value":"hello"}` {
+		t.Fatalf("bad Anthropic SDK message: %+v", message)
+	}
+	ai := openai.NewClient(aio.WithBaseURL(server.URL+"/v1"), aio.WithAPIKey("test"))
+	chat := ai.Chat.Completions.NewStreaming(ctx, openai.ChatCompletionNewParams{Model: "claude-sonnet-test", Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage("echo")}, Tools: []openai.ChatCompletionToolUnionParam{openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{Name: "echo", Parameters: openai.FunctionParameters{"type": "object"}})}})
+	var acc openai.ChatCompletionAccumulator
+	for chat.Next() {
+		acc.AddChunk(chat.Current())
+	}
+	if chat.Err() != nil {
+		t.Fatal(chat.Err())
+	}
+	if len(acc.Choices) != 1 || len(acc.Choices[0].Message.ToolCalls) != 1 || acc.Choices[0].Message.ToolCalls[0].Function.Arguments != `{"value":"hello"}` {
+		t.Fatalf("bad OpenAI SDK accumulation: %+v", acc)
+	}
+}

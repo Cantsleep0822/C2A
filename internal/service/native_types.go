@@ -1,0 +1,154 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+)
+
+// NativeRequest contains actual tool schemas, never a textual tool protocol.
+type NativeRequest struct {
+	ContainerID                                     string
+	Continue                                        bool
+	Owner, Model, ResumeID, HistoryID, Text, System string
+	Images                                          []string
+	Tools                                           []map[string]any
+	Results                                         []NativeResult
+	HasToolHistory                                  bool
+	Managed                                         map[string]ManagedNativeTool
+	Freeform                                        map[string]bool
+}
+
+// Managed tools execute against an explicitly configured remote service. They
+// still use upstream structured calls; no tools are run inside the Go process.
+type ManagedNativeTool interface {
+	Call(context.Context, json.RawMessage) (any, bool, error)
+	Identity() string
+	ServerName() string
+	ToolName() string
+}
+
+type NativeResult struct {
+	Type    string `json:"type"`
+	ID      string `json:"tool_use_id"`
+	Content any    `json:"content"`
+	IsError bool   `json:"is_error,omitempty"`
+}
+
+type NativeBlock struct {
+	Type         string                     `json:"type"`
+	Text         string                     `json:"text,omitempty"`
+	ID           string                     `json:"id,omitempty"`
+	Name         string                     `json:"name,omitempty"`
+	Input        json.RawMessage            `json:"input,omitempty"`
+	Thinking     string                     `json:"thinking,omitempty"`
+	Signature    string                     `json:"signature,omitempty"`
+	Extra        map[string]json.RawMessage `json:"-"`
+	Freeform     bool                       `json:"-"`
+	InternalName string                     `json:"-"`
+}
+
+// Preserve server results, citations, file references, caller metadata and
+// future block fields instead of silently discarding them during decoding.
+func (b *NativeBlock) UnmarshalJSON(data []byte) error {
+	type plain NativeBlock
+	var value plain
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*b = NativeBlock(value)
+	if err := json.Unmarshal(data, &b.Extra); err != nil {
+		return err
+	}
+	for _, key := range []string{"type", "text", "id", "name", "input", "thinking", "signature"} {
+		delete(b.Extra, key)
+	}
+	return nil
+}
+
+func (b NativeBlock) MarshalJSON() ([]byte, error) {
+	type plain NativeBlock
+	data, err := json.Marshal(plain(b))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(data, &fields)
+	for key, value := range b.Extra {
+		if _, exists := fields[key]; !exists {
+			fields[key] = value
+		}
+	}
+	if b.Type == "text" {
+		fields["text"], _ = json.Marshal(b.Text)
+	}
+	return json.Marshal(fields)
+}
+
+func (b *NativeBlock) Set(key string, value any) {
+	if b.Extra == nil {
+		b.Extra = map[string]json.RawMessage{}
+	}
+	b.Extra[key], _ = json.Marshal(value)
+}
+
+func (b NativeBlock) Field(key string) any {
+	var value any
+	_ = json.Unmarshal(b.Extra[key], &value)
+	return value
+}
+
+// NativeEvent is independent of the public API's streaming syntax.
+type NativeEvent struct {
+	SessionID string
+	Type      string
+	Index     int
+	Block     NativeBlock
+	Delta     map[string]any
+	Metadata  map[string]json.RawMessage
+}
+
+type NativeTurn struct {
+	SessionID  string
+	Account    string
+	Blocks     []NativeBlock
+	StopReason string
+	Metadata   map[string]json.RawMessage
+	Usage      map[string]json.RawMessage
+}
+
+type NativeError struct {
+	Status        int
+	Code, Message string
+}
+
+func (e *NativeError) Error() string                     { return e.Message }
+func nativeError(status int, code, message string) error { return &NativeError{status, code, message} }
+
+// NativeBackend is the cookie-authenticated Claude.ai transport. The stream
+// belongs to the session, not the short-lived public HTTP request.
+type NativeBackend interface {
+	Open(context.Context, string, NativeRequest) (io.ReadCloser, error)
+	Submit(context.Context, NativeResult) error
+	Close()
+}
+
+type nativeWireEvent struct {
+	Type         string         `json:"type"`
+	Index        int            `json:"index"`
+	ContentBlock NativeBlock    `json:"content_block"`
+	Delta        map[string]any `json:"delta"`
+	Message      struct {
+		UUID      string                     `json:"uuid"`
+		Container json.RawMessage            `json:"container"`
+		Usage     map[string]json.RawMessage `json:"usage"`
+	} `json:"message"`
+	Usage        map[string]json.RawMessage     `json:"usage"`
+	Error        struct{ Type, Message string } `json:"error"`
+	MessageLimit json.RawMessage                `json:"message_limit"`
+}
+
+func nativeProtocolError(message string) error {
+	return nativeError(502, "native_protocol_error", fmt.Sprintf("Claude.ai native tool protocol: %s; no prompt fallback was used", message))
+}

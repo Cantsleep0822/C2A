@@ -1,0 +1,11 @@
+# 上游与许可证
+
+此版本基于 [basketikun/claude2api](https://github.com/basketikun/claude2api)，审查与导入版本 `66340b782f1e80384267e85ab932825931c0e552`，保留根目录 MIT LICENSE（Copyright (c) 2026 basketikun）。
+
+原生网页工具流程移植 / 改写自 [mirrorange/clove](https://github.com/mirrorange/clove)，参考版本 `0bdbbb4867d0b619cfabc8d04dad2afb714f80dc`。原 MIT 许可证保存在 [licenses/clove-MIT.txt](licenses/clove-MIT.txt)（Copyright (c) 2025 orange）。
+
+对应逻辑包括 `tools` 请求字段、结构化工具事件、`tool_result` 提交、保留 completion 连接等待工具结果。本版本使用 Go 实现，额外加入会话所有者验证、账号占用、过期回收、协议错误和三种 API 适配。未引入 Clove OAuth 路径或 Python 运行时。
+
+不包含 chat2work。
+
+网页搜索转换另参考 [Huan-zhaojun/clove 的 ClaudeWebProcessor](https://github.com/Huan-zhaojun/clove/blob/main/app/processors/claude_ai/claude_web_processor.py) 与 [Claude 客户端](https://github.com/Huan-zhaojun/clove/blob/main/app/core/external/claude_client.py)，于 2026-11-28 核对源码。客户端文件 blob 为 `b4c134ec18697ea129bcbf46de1c2f9bb89f1d3f`。该分支 LICENSE 同为 Copyright (c) 2025 orange 的 MIT，许可文本已保留。采用的协议要点是 `web_search_v0`、`enabled_web_search` 和服务端搜索不断开 completion 流。

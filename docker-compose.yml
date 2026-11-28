@@ -1,0 +1,16 @@
+services:
+  claude2api:
+    build: .
+    image: claude2api:native
+    ports:
+      - "${PORT:-10000}:10000"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env or the shell}
+      TURSO_DATABASE_URL: ${TURSO_DATABASE_URL:?Set TURSO_DATABASE_URL}
+      TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:?Set TURSO_AUTH_TOKEN}
+      TOOL_MODE: native
+      PORT: "10000"
+      DATA_DIR: /tmp/claude-pool
+      CLAUDE_PROXY: ${CLAUDE_PROXY:-}
+      CLAUDE_WEB_TOOL_OVERRIDES: ${CLAUDE_WEB_TOOL_OVERRIDES:-}
+    restart: unless-stopped

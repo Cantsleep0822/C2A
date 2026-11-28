@@ -1,0 +1,19 @@
+services:
+  claude2api:
+    build: .
+    image: claude2api:native
+    ports:
+      - "${PORT:-10000}:10000"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env or the shell}
+      TOOL_MODE: native
+      PORT: "10000"
+      DATA_DIR: /app/data
+      CLAUDE_PROXY: ${CLAUDE_PROXY:-}
+      CLAUDE_WEB_TOOL_OVERRIDES: ${CLAUDE_WEB_TOOL_OVERRIDES:-}
+    volumes:
+      - gateway-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  gateway-data:

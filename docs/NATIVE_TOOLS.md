@@ -1,0 +1,109 @@
+# 工具配置与兼容范围
+
+版本 `v1.3.0-native.2`。本版本扩展原生协议通路，没有使用真实免费账号验证。配置被网关接受、通过本地协议测试、在真实上游执行成功，是三个不同状态。
+
+## 支持清单
+
+| 工具 | 当前实现 | 执行位置与限制 |
+| --- | --- | --- |
+| 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 转换为网页 `web_search_v0`，PUT 会话 `enabled_web_search: true`，保持完成流 | Claude 云端；版本间动态过滤等语义不能据此视为等价 |
+| `web_fetch_YYYYMMDD` | 描述符、参数、调用、结果、引用透传 | Claude 云端；尚未证实官方类型是否可直接用于当前网页接口 |
+| `code_execution_YYYYMMDD` | 描述符透传；支持代码/Bash/文本编辑执行结果、错误、文件引用和容器元数据 | Claude 云端；当前网页所需的其他配置待实测；不在 Render 执行模型代码 |
+| `bash_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须提供 Bash 环境 |
+| `text_editor_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须实现文件编辑操作 |
+| `computer_YYYYMMDD` | 类型、屏幕尺寸等配置透传及结果续接 | 客户端必须提供桌面和操作实现 |
+| OpenAI `web_search` / `web_search_preview` | 转为 Claude 搜索；支持位置与允许域名的可迁移配置 | 不保证 OpenAI 所有搜索参数；不支持的选项报错 |
+| OpenAI `code_interpreter` | 自动容器配置转为 `code_execution_20250825` | 不接受 OpenAI 容器 ID、Files ID、内存／网络配置 |
+| 远程 `mcp` / `mcp_servers`＋`mcp_toolset` | 网关发现工具、传入 JSON schema、执行远程调用并回传结果 | 网关桥接；不是 Claude 官方 MCP Connector；仅 Streamable HTTP |
+| OpenAI `custom` 自由文本工具 | 使用 `{input: string}` 结构化函数桥接，输出还原 `custom_tool_call` | 不是原生自由文本解码；输入完整后交付，不逐字流式解码 JSON 字符串 |
+| Grammar/Lark/正则约束 | 明确拒绝 | 没有上游解码约束实现 |
+| OpenAI `file_search`、`vector_store_ids` | 明确拒绝 | 需要独立检索后端；可接入提供检索功能的 MCP 服务 |
+
+识别版本化类型不代表该版本获 Claude 网页端支持。`max_uses`、域名限制、引用、`allowed_callers` 等配置保留在上游请求中，但网页端是否执行它们仍需验证。涉及权限边界的限制，不能仅凭网关接受配置就认定已强制生效。
+
+## Claude 服务端工具示例
+
+向 `/v1/messages` 发送以下结构；模型使用号池 `/v1/models` 返回的 ID。
+
+```json
+{
+  "model": "从模型列表选择",
+  "max_tokens": 2048,
+  "messages": [{"role": "user", "content": "搜索 Python 官方文档，然后读取相关页面。"}],
+  "tools": [
+    {"type": "web_search_20250305", "name": "web_search"},
+    {"type": "web_fetch_20250910", "name": "web_fetch"},
+    {"type": "code_execution_20250825", "name": "code_execution"}
+  ],
+  "stream": true
+}
+```
+
+服务端调用不应要求客户端提交结果。网关会等待同一上游连接上的结果和最终回答。若上游返回 `pause_turn`，将返回的 assistant 内容追加到历史，并携带 `X-Native-Session-ID` 再请求；网关只允许真实暂停中的会话如此续接。上游返回的容器 ID 可以随同会话回传，不能跨会话使用。
+
+Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。网页私有 `tool_result`／knowledge 结构不一定满足官方 SDK 的全部类型约束，会保留原内容，不伪造 `encrypted_content`。OpenAI Responses 将可映射的搜索、代码执行、MCP 活动转成相应 output item，并保留 `native_content` 扩展；Chat Completions 用 `native_content` 扩展保留云端活动，不把它伪装成需要客户端执行的 `tool_calls`。
+
+网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
+
+## 网页协议覆盖配置
+
+搜索转换已有 Clove 分支源码依据。抓取与代码执行不臆造 `web_fetch_v0`、`code_execution_v0` 或未经核实的开关。默认透传请求的类型；若你取得实际网页请求，可以用部署环境变量 `CLAUDE_WEB_TOOL_OVERRIDES` 指定对应类型与会话设置。
+
+下面只演示已知的搜索配置，与内置默认行为相同：
+
+```json
+{"web_search":{"type":"web_search_v0","settings":{"enabled_web_search":true}}}
+```
+
+允许的键为 `web_search`、`web_fetch`、`code_execution`。每项的 `type` 必填；`settings` 合并到该会话 PUT 请求。可选 `server_names` 是经实际网页事件确认的服务端子工具名列表，避免将云端子工具误当成客户端工具。该配置仅由部署者设置，客户端请求不能随意修改它。不接受此配置时，仍会返回明确的上游错误，绝不退回文本模拟。
+
+## 远程 MCP
+
+Responses 请求可使用：
+
+```json
+{
+  "type": "mcp",
+  "server_label": "my-tools",
+  "server_url": "https://你的MCP服务/mcp",
+  "authorization": "该服务的访问令牌",
+  "allowed_tools": ["search_documents"],
+  "require_approval": "never"
+}
+```
+
+放入 `tools` 数组即可。令牌只发送给指定 MCP 服务，不进入模型工具定义。只有公共 HTTPS 地址可用；不跟随重定向，不连接本机或私有地址。工具发现最多 8 个服务器、每服务器 128 个工具，单轮最多自动执行 16 次 MCP 调用。不实现旧 HTTP+SSE 传输、OAuth 登录、人工批准交互、延迟加载或服务端请求客户端能力。
+
+Messages 请求支持 `mcp_servers` 的 `type: url`、`name`、`url`、`authorization_token` 和 `tool_configuration`。可结合 `mcp_toolset` 的 `mcp_server_name`、`default_config.enabled` 与 `configs` 控制工具范围。自动执行意味着客户端已经通过配置授权这些工具；OpenAI 格式必须显式写 `require_approval: never`，不会擅自忽略默认批准要求。
+
+## 自由文本工具
+
+Responses 工具定义示例：
+
+```json
+{"type":"custom","name":"run_script","description":"执行脚本并返回结果","format":{"type":"text"}}
+```
+
+客户端收到 `custom_tool_call`，使用 `custom_tool_call_output` 和原始 `call_id` 回传。Chat 支持对应的嵌套 `custom` 格式。上游仍是 JSON schema 的单字符串参数，网关负责格式转换；使用此桥接或 MCP 时，响应头有 `X-Tool-Compatibility: gateway-bridge`。
+
+## 逐项验收
+
+设置 `GATEWAY_BASE_URL`、`GATEWAY_API_KEY`、`GATEWAY_MODEL` 后运行：
+
+```sh
+python scripts/verify_server_tools.py
+python scripts/verify_server_tools.py --stream
+python scripts/verify_server_tools.py --tool code_execution --stream
+```
+
+脚本每项独立建立并释放会话，检查匹配的结构化调用与结果、工具错误和最终回答；代码执行还检查随机算式的预期值出现在真正的工具结果中。失败返回非零退出码。可用 `GATEWAY_WEB_SEARCH_TYPE`、`GATEWAY_WEB_FETCH_TYPE`、`GATEWAY_CODE_EXECUTION_TYPE` 选择待测版本。此脚本尚未针对真实免费账号运行。
+
+`GET /v1/native/capabilities` 返回这版网关的静态能力清单，需要网关 API 密钥。它不是账号权限探测接口。
+
+## 协议依据
+
+- [Clove 网页搜索转换](https://github.com/Huan-zhaojun/clove/blob/main/app/processors/claude_ai/claude_web_processor.py) 和 [会话搜索开关](https://github.com/Huan-zhaojun/clove/blob/main/app/core/external/claude_client.py)。
+- [Claude 服务端工具](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools)、[搜索](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool)、[抓取](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)、[代码执行](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool)。这些官方文档描述 API，不能单独证明网页私有接口支持同一参数。
+- [电脑操作的客户端环境要求](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)。
+- [MCP Streamable HTTP 规范](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)。

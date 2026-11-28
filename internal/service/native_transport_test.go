@@ -1,0 +1,80 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Exercise the actual HTTP transport, including keeping completion open while
+// POSTing a tool result through the same authenticated client.
+func TestNativeTransportStructuredRoundTrip(t *testing.T) {
+	resultArrived := make(chan struct{})
+	var once sync.Once
+	var payloadsMu sync.Mutex
+	payloads := map[string]map[string]any{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		action := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		payloadsMu.Lock()
+		payloads[action] = body
+		payloadsMu.Unlock()
+		if action == "completion" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"type\":\"ping\"}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-resultArrived:
+				io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+			case <-r.Context().Done():
+			}
+		} else if action == "tool_result" {
+			once.Do(func() { close(resultArrived) })
+			w.WriteHeader(200)
+			io.WriteString(w, `{}`)
+		} else {
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	b := &claudeNativeBackend{baseURL: server.URL, client: NewClaudeAI("test-only", "", "test", "org"), conversation: "conversation"}
+	defer b.Close()
+	r := nativeReq()
+	r.System = "user instructions"
+	body, err := b.Open(context.Background(), "", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	if err = b.Submit(context.Background(), NativeResult{ID: "original-id", Content: "result", IsError: true}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil || !strings.Contains(string(data), "message_stop") {
+		t.Fatalf("did not resume stream: %s %v", data, err)
+	}
+	payloadsMu.Lock()
+	defer payloadsMu.Unlock()
+	if !sameJSON(payloads["completion"]["tools"], r.Tools) {
+		t.Fatal("tool schema altered")
+	}
+	if strings.Contains(payloads["completion"]["prompt"].(string), "input_schema") {
+		t.Fatal("schema was put in text")
+	}
+	if payloads["tool_result"]["tool_use_id"] != "original-id" || payloads["tool_result"]["is_error"] != true {
+		t.Fatalf("result changed: %v", payloads["tool_result"])
+	}
+	if _, exists := payloads["completion"]["personalized_styles"]; exists {
+		t.Fatal("text simulation style was sent")
+	}
+}
