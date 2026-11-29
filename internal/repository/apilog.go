@@ -13,6 +13,9 @@ type APILog struct {
 	ID             int64           `json:"id" gorm:"primaryKey"`
 	CreatedAt      string          `json:"created_at"`
 	Endpoint       string          `json:"endpoint"`
+	Method         string          `json:"method"`
+	Path           string          `json:"path"`
+	Source         string          `json:"source"`
 	Model          string          `json:"model"`
 	Account        string          `json:"account"`
 	Stream         bool            `json:"stream"`

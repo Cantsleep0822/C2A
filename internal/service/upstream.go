@@ -47,6 +47,9 @@ func doUpstream(client tlsclient.HttpClient, req *fhttp.Request) (*fhttp.Respons
 }
 
 func upstreamRejection(status int, stage string) error {
+	if status >= 300 && status < 400 {
+		return nativeError(502, "upstream_redirect", "Claude.ai "+stage+" redirected instead of returning an API response; check account authentication and proxy routing")
+	}
 	code := "native_upstream_rejected"
 	message := fmt.Sprintf("Claude.ai %s rejected (HTTP %d)", stage, status)
 	switch status {

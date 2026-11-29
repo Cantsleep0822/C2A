@@ -53,3 +53,27 @@ func ServerToolName(tools []map[string]any, name string) bool {
 func ServerResultType(typ string) bool {
 	return strings.HasSuffix(typ, "_tool_result") && typ != "tool_result"
 }
+
+// Claude.ai may include its own sandbox tools even when a completion supplies
+// client schemas. These run upstream and must never be handed to a local tool
+// executor. Exact registered client names take precedence over this list.
+func webInternalTool(name string) bool {
+	switch name {
+	case "bash_tool", "view", "create_file", "str_replace", "present_files",
+		"artifacts", "repl", "web_search", "web_fetch":
+		return true
+	}
+	return false
+}
+
+// Web-only tool blocks are kept in diagnostic logs, not in the public content
+// arrays consumed and replayed by strict API clients.
+func PublicNativeBlocks(blocks []NativeBlock) []NativeBlock {
+	out := make([]NativeBlock, 0, len(blocks))
+	for _, b := range blocks {
+		if !b.WebInternal {
+			out = append(out, b)
+		}
+	}
+	return out
+}

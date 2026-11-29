@@ -31,7 +31,9 @@ func (w *auditWriter) WriteString(data string) (int, error) { return w.Write([]b
 // API routes are observable as well as failures inside the completion handler.
 func APIAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+		api := c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/")
+		mirror := c.FullPath() == "" && (!api || MirrorRequest(c.Request))
+		if !api && !mirror {
 			c.Next()
 			return
 		}
@@ -48,13 +50,20 @@ func APIAudit() gin.HandlerFunc {
 		}
 		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: time.Since(started).Milliseconds()}
 		entry.RequestID = id
+		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
+		if mirror {
+			entry.Source, entry.Endpoint = "mirror", "mirror"
+		}
 		var response struct {
 			Error json.RawMessage `json:"error"`
 		}
-		if json.Unmarshal(w.body.Bytes(), &response) == nil && len(response.Error) > 0 {
+		if !mirror && json.Unmarshal(w.body.Bytes(), &response) == nil && len(response.Error) > 0 {
 			entry.Error = string(response.Error)
 		} else {
 			entry.Error = "Request rejected before completion"
+			if mirror {
+				entry.Error = "Mirror request failed; check account authentication and upstream connectivity"
+			}
 		}
 		if value, ok := c.Get("api_request"); ok {
 			if raw, ok := value.([]byte); ok {
@@ -70,7 +79,7 @@ func APIAudit() gin.HandlerFunc {
 			}
 		}
 		entry.Error = utils.RedactMedia(entry.Error).(string)
-		slog.Warn("[API] request rejected", "request_id", id, "endpoint", entry.Endpoint, "status", entry.StatusCode, "error", entry.Error)
+		slog.Warn("[HTTP] request rejected", "request_id", id, "source", entry.Source, "method", entry.Method, "path", entry.Path, "status", entry.StatusCode, "error", entry.Error)
 		repository.InsertAPILog(entry)
 	}
 }

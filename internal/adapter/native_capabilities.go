@@ -4,8 +4,10 @@ import "github.com/gin-gonic/gin"
 
 func NativeCapabilities(c *gin.Context) {
 	c.JSON(200, gin.H{
-		"protocol":          "native-web",
-		"upstream_verified": false,
+		"protocol":           "native-web",
+		"upstream_verified":  false,
+		"system_transport":   "personalized_styles prompt; no synthetic context.txt; web instructions are not the official API system role",
+		"web_internal_tools": "Known web sandbox calls stay upstream and are excluded from public API content; registered client tools retain their original names and call IDs",
 		"thinking": gin.H{
 			"mode": "adaptive", "default_effort": "high",
 			"accepted_effort_levels": []string{"low", "medium", "high", "xhigh", "max"},

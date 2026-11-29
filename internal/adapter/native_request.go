@@ -111,9 +111,23 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
 		if strict, ok := fn["strict"].(bool); ok && strict {
 			return nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
 		}
-		for _, key := range []string{"allowed_callers", "input_examples", "cache_control"} {
+		for _, key := range []string{"allowed_callers", "input_examples", "cache_control", "eager_input_streaming", "defer_loading"} {
 			if value, ok := fn[key]; ok {
 				outTool[key] = value
+			}
+		}
+		// Some Claude Code versions send the typed custom envelope. Keep that
+		// descriptor intact for the web transport, as Clove does; flattening
+		// it discards the distinction between a supplied tool and a web tool.
+		if typ == "custom" {
+			if fn["input_schema"] != nil {
+				outTool["type"] = "custom"
+			}
+			if custom, ok := tool["custom"].(map[string]any); ok && custom["input_schema"] != nil && custom["name"] == nil {
+				outTool["type"] = "custom"
+				outTool["custom"] = custom
+				delete(outTool, "input_schema")
+				delete(outTool, "description")
 			}
 		}
 		out = append(out, outTool)

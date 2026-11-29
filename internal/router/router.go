@@ -85,8 +85,8 @@ func NewMainEngine() *gin.Engine {
 	r.GET("/", page("index.html"))
 
 	r.NoRoute(func(c *gin.Context) {
-		if strings.HasPrefix(c.Request.URL.Path, "/v1/") {
-			c.JSON(http.StatusNotFound, gin.H{"type": "error", "error": gin.H{"type": "not_found_error", "message": "Unknown API endpoint"}})
+		if (c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/")) && !middleware.MirrorRequest(c.Request) {
+			c.JSON(http.StatusNotFound, gin.H{"type": "error", "request_id": c.GetString("request_id"), "error": gin.H{"type": "not_found_error", "message": "Unknown API endpoint"}})
 			return
 		}
 		handler.ServeMainProxy(c)
@@ -112,7 +112,17 @@ func page(name string) gin.HandlerFunc {
 	if err != nil {
 		panic(err)
 	}
-	return func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", data) }
+	return func(c *gin.Context) {
+		// A missing attachment URL can resolve to /. Never let fetch/XHR save
+		// the dashboard HTML as context.txt (or consume it as an API response).
+		accept := c.GetHeader("Accept")
+		if c.GetHeader("Sec-Fetch-Dest") == "empty" || (accept != "" && !strings.Contains(accept, "text/html")) {
+			c.JSON(http.StatusNotFound, gin.H{"type": "error", "error": gin.H{"type": "not_found_error", "message": "This is the dashboard URL, not an attachment or API endpoint"}})
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	}
 }
 
 // RunServer 启动 Web 服务。

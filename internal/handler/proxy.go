@@ -49,6 +49,7 @@ var forwardReqHeaders = map[string]bool{
 	"rsc": true, "next-router-state-tree": true, "next-router-prefetch": true,
 	"next-url": true, "next-action": true, "x-nextjs-data": true,
 	"last-event-id": true, "connection": true, "upgrade": true,
+	"range": true, "if-range": true,
 	"sec-websocket-key": true, "sec-websocket-version": true,
 	"sec-websocket-protocol": true, "sec-websocket-extensions": true,
 }
@@ -166,11 +167,28 @@ func proxyModifyResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return nil
 	}
-	if err := decodeProxyBody(resp); err != nil {
-		return err
+	preserveBody := strings.Contains(strings.ToLower(resp.Header.Get("Content-Disposition")), "attachment") || resp.StatusCode == http.StatusPartialContent
+	if !preserveBody {
+		if err := decodeProxyBody(resp); err != nil {
+			return err
+		}
 	}
 	ct := resp.Header.Get("content-type")
 	isStream := strings.Contains(ct, "text/event-stream")
+	if pc.onMain && isLoginRedirect(resp.Header.Get("Location")) && !strings.Contains(resp.Request.Header.Get("Accept"), "text/html") {
+		resp.Body.Close()
+		data := `{"type":"error","error":{"type":"authentication_error","message":"Claude.ai session expired; refresh the account session"}}`
+		resp.StatusCode, resp.Status = http.StatusUnauthorized, "401 Unauthorized"
+		resp.Header.Del("Location")
+		resp.Header.Del("Content-Disposition")
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Set("Content-Type", "application/json")
+		resp.Header.Set("Cache-Control", "no-store")
+		resp.Body = io.NopCloser(strings.NewReader(data))
+		resp.ContentLength = int64(len(data))
+		ct = "application/json"
+		isStream, preserveBody = false, false
+	}
 
 	keys := make([]string, 0, len(resp.Header))
 	for k := range resp.Header {
@@ -179,6 +197,9 @@ func proxyModifyResponse(resp *http.Response) error {
 	for _, k := range keys {
 		lk := strings.ToLower(k)
 		if stripRespHeaders[lk] {
+			if preserveBody && (lk == "content-encoding" || lk == "content-length") {
+				continue
+			}
 			resp.Header.Del(k)
 			continue
 		}
@@ -226,6 +247,11 @@ func proxyModifyResponse(resp *http.Response) error {
 			slog.Error("[用量统计] 保存非流式响应记录失败", "err", err)
 		}
 		pc.usage = nil
+	}
+	// Downloaded files and byte ranges are user data, not the mirror shell.
+	// Rewriting HTML/SVG downloads would alter the file and invalidate ranges.
+	if preserveBody {
+		return nil
 	}
 
 	needRewrite := false
@@ -373,7 +399,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 	credential := middleware.RequestCredential(r)
 	if onMain {
 		if !middleware.PoolCredentialValid(credential) {
-			http.Redirect(w, r, "/", http.StatusFound)
+			proxyAuthFailure(w, r, "Mirror authentication expired", http.StatusUnauthorized)
 			return
 		}
 	}
@@ -408,7 +434,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 			if selected != "" {
 				http.SetCookie(w, &http.Cookie{Name: "pool_acct", Value: "", Path: "/", MaxAge: -1})
 			}
-			http.Redirect(w, r, "/", http.StatusFound)
+			proxyAuthFailure(w, r, "No selected mirror account", http.StatusUnauthorized)
 			return
 		}
 	}
@@ -482,6 +508,19 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		}
 	}()
 	newProxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// Fetch/SSE/download failures must not redirect to a successful dashboard HTML
+// response. Only a top-level document navigation should return to the pool.
+func proxyAuthFailure(w http.ResponseWriter, r *http.Request, message string, status int) {
+	if r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Dest") != "empty" && strings.Contains(r.Header.Get("Accept"), "text/html") {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "authentication_error", "message": message}})
 }
 
 func artifactAuth(path string) (string, string, string, bool) {

@@ -12,6 +12,22 @@ import (
 
 const AuthCookieName = "claude2api_auth"
 
+// An explicit API credential always selects the API surface. Unmatched browser
+// requests with a selected pool account belong to the mirror, including /v1/*
+// notification streams. ServeReverseProxy still validates the cookie/account.
+func MirrorRequest(r *http.Request) bool {
+	if r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" {
+		return false
+	}
+	for _, prefix := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/models", "/v1/native"} {
+		if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
+			return false
+		}
+	}
+	cookie, err := r.Cookie("pool_acct")
+	return err == nil && cookie.Value != ""
+}
+
 // AdminAuth 保护管理 API。
 func AdminAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {

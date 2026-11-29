@@ -892,7 +892,7 @@ async function loadLogs() {
         <td><input class="log-check" type="checkbox" value="${l.id}" aria-label="选择日志 ${l.id}"></td>
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
-        <td><button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button></td>
+        <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
         <td class="log-mode"><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
         <td class="log-tps">${l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
         <td class="log-status-col"><span class="log-status ${l.success ? "ok" : "err"}">${l.success ? "成功" : "失败"}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
@@ -957,6 +957,7 @@ async function showLogDetail(id) {
         <div class="log-meta-item"><small>请求</small><b>${esc(l.endpoint)}</b><span class="model-icon-label">${esc(l.model || "—")}</span></div>
         ${logMeta("账号", l.account || "—")}
         ${logMeta("请求 ID", l.request_id || "—")}
+		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${l.success ? "成功" : "失败"} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
         ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} 首字`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
@@ -964,7 +965,7 @@ async function showLogDetail(id) {
       </div>
       ${l.error ? `<div class="log-error-box"><b>请求错误</b><span>${esc(l.error)}</span></div>` : ""}
       <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${l.input_tokens || 0} 估算 Token</span></div>${renderLogRequest(l.request)}</section>
-      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${l.response ? `<div class="log-response">${renderMarkdown(l.response)}</div>` : detailDisabled()}</section>`;
+      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${renderLogResponse(l.response)}</section>`;
     switchPage("log-detail");
     window.scrollTo(0, 0);
   } catch (e) {
@@ -996,6 +997,18 @@ function renderLogRequest(value) {
   const tools = Array.isArray(value.tools) && value.tools.length
     ? `<details class="log-tools"><summary>${value.tools.length} 个工具定义</summary><pre>${esc(JSON.stringify(value.tools, null, 2))}</pre></details>` : "";
   return messages || tools ? `<div class="${nav ? "log-request-layout" : ""}">${nav}<div class="log-messages">${messages}</div></div>${tools}` : `<pre class="log-detail-text">${esc(JSON.stringify(value, null, 2))}</pre>`;
+}
+
+function renderLogResponse(value) {
+  if (!value) return detailDisabled();
+  try {
+    const blocks = JSON.parse(value);
+    if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
+      const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
+      return `<div class="log-response">${text ? renderMarkdown(text) : ""}</div><details class="log-tools"><summary>上游内容块（诊断记录，非客户端响应原文）</summary><pre>${esc(JSON.stringify(blocks, null, 2))}</pre></details>`;
+    }
+  } catch { /* Legacy responses are plain Markdown. */ }
+  return `<div class="log-response">${renderMarkdown(value)}</div>`;
 }
 
 function logRole(message) {

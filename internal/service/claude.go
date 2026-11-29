@@ -52,6 +52,7 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 		tlsclient.WithTimeoutSeconds(3000),
 		tlsclient.WithCookieJar(jar),
 		tlsclient.WithProxyUrl(proxy),
+		tlsclient.WithNotFollowRedirects(),
 	)
 	if err != nil {
 		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
@@ -85,25 +86,43 @@ func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp
 
 // WarmUp 访问一次网页入口，让 Cookie Jar 建立与浏览器相同的网页会话。
 func (claudeAI *ClaudeAI) WarmUp() error {
-	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/new", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Del("content-type")
-	req.Header.Set("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-	req.Header.Set("sec-fetch-dest", "document")
-	req.Header.Set("sec-fetch-mode", "navigate")
-	req.Header.Set("sec-fetch-site", "same-origin")
-	resp, err := doUpstream(claudeAI.client, req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode >= 400 {
+	target := claudeAIBaseURL + "/new"
+	for redirects := 0; redirects < 4; redirects++ {
+		req, err := claudeAI.request(fhttp.MethodGet, target, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Del("content-type")
+		req.Header.Set("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+		req.Header.Set("sec-fetch-dest", "document")
+		req.Header.Set("sec-fetch-mode", "navigate")
+		req.Header.Set("sec-fetch-site", "same-origin")
+		resp, err := doUpstream(claudeAI.client, req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode < 300 {
+			return nil
+		}
+		// Warm-up is navigation, so permit bounded same-origin canonical
+		// redirects. JSON/tool requests never follow redirects into HTML.
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			next, parseErr := req.URL.Parse(resp.Header.Get("Location"))
+			if parseErr == nil && next.Scheme == "https" && next.Host == "claude.ai" && next.User == nil {
+				if next.Path == "/login" || strings.HasPrefix(next.Path, "/login/") {
+					return upstreamRejection(401, "session initialization")
+				}
+				if resp.Header.Get("Location") != "" {
+					target = next.String()
+					continue
+				}
+			}
+		}
 		return upstreamRejection(resp.StatusCode, "session initialization")
 	}
-	return nil
+	return upstreamRejection(302, "session initialization")
 }
 
 // GetUserInfo 查询账号信息。
@@ -182,6 +201,8 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 		}
 		if err := json.Unmarshal(body, &r); err == nil && r.FileUUID != "" {
 			out = append(out, r.FileUUID)
+		} else {
+			return out, nativeProtocolError("upload returned no file_uuid; check upstream authentication or proxy routing")
 		}
 	}
 	return out, nil
@@ -220,8 +241,10 @@ func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
 // BigContextAttachment 构造长上下文附件。
 func (claudeAI *ClaudeAI) BigContextAttachment(text string) []map[string]any {
 	return []map[string]any{{
-		"file_name":         "context.txt",
-		"file_type":         "text/plain",
+		"file_name": "context.txt",
+		// Use the pasted-text extension discriminator, not an uploaded file's
+		// MIME type. This attachment intentionally has no file/download URL.
+		"file_type":         "txt",
 		"file_size":         len(text),
 		"extracted_content": text,
 	}}

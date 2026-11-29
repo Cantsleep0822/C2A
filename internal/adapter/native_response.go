@@ -169,6 +169,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	requestID := c.GetString("request_id")
 	entry := repository.APILog{Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200, DurationMs: time.Since(started).Milliseconds(), FirstTokenMs: firstTokenMs, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens}
 	entry.RequestID = requestID
+	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 	if err != nil {
 		entry.StatusCode = 502
 		entry.Error = "Native upstream request failed"
@@ -207,6 +208,7 @@ func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.Tex
 }
 
 func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, id string, created int64) gin.H {
+	out.Blocks = service.PublicNativeBlocks(out.Blocks)
 	if id == "" {
 		id = shortID()
 	}
@@ -328,6 +330,9 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 		n.blocks[e.Index] = e.Block
 	}
 	b := n.blocks[e.Index]
+	if b.WebInternal {
+		return
+	}
 	if n.message != nil {
 		n.messageEvent(e, b)
 		return

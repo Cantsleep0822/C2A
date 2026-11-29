@@ -64,6 +64,15 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 	}
 	switch kind {
 	case "text_delta":
+		if b.WebInternal && (ServerResultType(b.Type) || b.Type == "tool_result") {
+			value, err := readString("text", true)
+			if err != nil {
+				return nil, err
+			}
+			text, _ := b.Field("content").(string)
+			b.Set("content", text+value)
+			return nil, nil
+		}
 		value, err := readString("text", b.Type == "text")
 		if err != nil {
 			return nil, err
@@ -108,6 +117,12 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		_ = json.Unmarshal(b.Extra["citations"], &citations)
 		b.Set("citations", append(citations, citation))
 	default:
+		if b.WebInternal && (ServerResultType(b.Type) || b.Type == "tool_result") {
+			// Sandbox progress is display data and is never executable client
+			// input. Preserve it for diagnostics without forwarding a web delta.
+			b.Set(kind, delta)
+			return nil, nil
+		}
 		if (b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking") || delta["partial_json"] != nil {
 			return nil, nativeProtocolError(fmt.Sprintf("unsupported content delta %s for %s block", protocolLabel(kind), protocolLabel(b.Type)))
 		}

@@ -48,6 +48,7 @@ type NativeBlock struct {
 	Extra        map[string]json.RawMessage `json:"-"`
 	Freeform     bool                       `json:"-"`
 	InternalName string                     `json:"-"`
+	WebInternal  bool                       `json:"-"`
 }
 
 // Preserve server results, citations, file references, caller metadata and

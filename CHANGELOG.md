@@ -1,5 +1,15 @@
 # 更新记录
 
+## v1.3.3-native.5 · 2026-11-29
+
+- 区分镜像浏览器请求与兼容 API：镜像未注册的 `/v1/*` 路径恢复反代，API 凭据及已知 API 路径继续保持鉴权和 JSON 错误。
+- 系统提示词改用网页指令字段，不再为标题或普通 API 请求创建 `context.txt`；旧长上下文附件改为 `txt` 类型。
+- 修复附件 fetch、鉴权失败与上游登录重定向拿到管理页 HTML；下载文件和 Range 响应保留原始内容。
+- 识别网页内置沙箱工具并继续读取同一 completion，客户端工具保留名称、schema、调用 ID 与结果续接；保留 Claude Code typed custom 工具描述。
+- 区分未知工具和缺失调用 ID，日志增加方法、路径、来源；将上游内容块与正文分别展示。
+- 禁止 API 请求追随重定向到 HTML，图片上传缺少文件标识时明确失败。
+- 验证、清理及线上未验证范围见 [native.5 修复记录](docs/FIXES_NATIVE_5.md)。
+
 ## v1.3.2-native.4 · 2026-11-29
 
 - 修复网页 `thinking_summary_delta` 及思考状态扩展事件触发 `unsupported content delta` / 502；兼容嵌套摘要，保留真实正文和工具调用。

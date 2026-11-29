@@ -112,6 +112,9 @@ func responseNativeItems(out service.NativeTurn) []gin.H {
 	items := []gin.H{}
 	servers := map[string]gin.H{}
 	for _, b := range out.Blocks {
+		if b.WebInternal {
+			continue
+		}
 		switch {
 		case b.Type == "thinking":
 			if text := b.ReasoningText(); text != "" {

@@ -168,6 +168,7 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 	outputTokens := record.OutputTokens + record.ThinkingTokens
 	log := repository.APILog{
 		Endpoint: endpoint, Model: model, Account: res.Account, Stream: stream,
+		Method: "POST", Path: "/v1/" + endpoint, Source: "api",
 		Success: record.Success, StatusCode: res.StatusCode,
 		InputTokens: record.InputTokens, OutputTokens: record.OutputTokens, ThinkingTokens: &record.ThinkingTokens,
 		DurationMs: durationMs, FirstTokenMs: firstTokenMs,

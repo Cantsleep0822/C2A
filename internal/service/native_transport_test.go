@@ -74,7 +74,12 @@ func TestNativeTransportStructuredRoundTrip(t *testing.T) {
 	if payloads["tool_result"]["tool_use_id"] != "original-id" || payloads["tool_result"]["is_error"] != true {
 		t.Fatalf("result changed: %v", payloads["tool_result"])
 	}
-	if _, exists := payloads["completion"]["personalized_styles"]; exists {
-		t.Fatal("text simulation style was sent")
+	styles := payloads["completion"]["personalized_styles"].([]any)
+	style := styles[0].(map[string]any)["prompt"].(string)
+	if !strings.Contains(style, r.System) || strings.Contains(style, "input_schema") || strings.Contains(style, "<tool_call") {
+		t.Fatal("system instructions lost or tool schemas were put in text")
+	}
+	if len(payloads["completion"]["attachments"].([]any)) != 0 {
+		t.Fatal("system instructions must not create a downloadable context attachment")
 	}
 }

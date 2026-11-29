@@ -8,6 +8,9 @@ import (
 // Claude.ai display-only thinking has no API signature. Do not fabricate one
 // or turn its summary into answer text (which would pollute title generation).
 func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
+	if b.WebInternal {
+		return nil, false
+	}
 	if b.Type == "thinking" {
 		if b.Signature == "" {
 			return nil, false

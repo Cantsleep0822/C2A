@@ -58,10 +58,23 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	if r.Tools == nil {
 		payload["tools"] = []any{}
 	}
-	// As in Clove, the web transport cannot provide a true system role.
-	// Keep user instructions separate from the structured tool definitions.
-	if r.System != "" && parent == "00000000-0000-4000-8000-000000000000" {
-		payload["attachments"] = b.client.BigContextAttachment(r.System)
+	// The web API has no system role. Its instruction/style channel avoids
+	// inventing a downloadable context.txt for every API request (even titles).
+	// Tool definitions remain exclusively in the structured tools field.
+	style := r.System
+	for _, tool := range r.Tools {
+		typ, _ := tool["type"].(string)
+		if _, server := BuiltinToolKind(typ); !server {
+			style += "\n\nThe supplied client tools operate in the caller's workspace. Use them for tasks involving the current workspace or local files. Claude.ai's built-in sandbox and its skills are a separate environment; files created there are not files in the caller's workspace."
+			break
+		}
+	}
+	if style != "" {
+		payload["personalized_styles"] = []map[string]any{{
+			"type": "default", "key": "Default", "name": "Normal",
+			"nameKey": "normal_style_name", "prompt": style,
+			"summary": "Default responses from Claude", "summaryKey": "normal_style_summary", "isDefault": true,
+		}}
 	}
 	return b.post(ctx, "completion", payload, true)
 }

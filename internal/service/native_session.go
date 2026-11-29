@@ -44,6 +44,7 @@ type nativeSession struct {
 	managed                                   map[string]ManagedNativeTool
 	freeform                                  map[string]bool
 	serverCalls                               map[string]string
+	webCalls                                  map[string]bool
 	backend                                   NativeBackend
 	cancel                                    context.CancelFunc
 	stream                                    io.ReadCloser
@@ -495,6 +496,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				seen[e.Index] = true
 				b := e.ContentBlock
+				if ServerResultType(b.Type) || b.Type == "tool_result" {
+					id, _ := b.Field("tool_use_id").(string)
+					b.WebInternal = s.webCalls[id]
+				}
 				if b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
 					if s.serverCalls[id] == "" || s.managed[s.serverCalls[id]] != nil {
@@ -506,6 +511,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
+					if b.ID == "" {
+						return out, nativeProtocolError("missing call ID for tool " + protocolLabel(b.Name))
+					}
 					known := false
 					for _, tool := range s.tools {
 						if tool["name"] == b.Name {
@@ -515,6 +523,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if ServerToolName(s.tools, b.Name) {
 						known = true
 						b.Type = "server_tool_use"
+					}
+					if !known && webInternalTool(b.Name) {
+						b.Type, b.WebInternal = "server_tool_use", true
+						if s.webCalls == nil {
+							s.webCalls = map[string]bool{}
+						}
+						s.webCalls[b.ID] = true
 					}
 					// Explicit server events are authoritative; the web backend can
 					// enable nested tools (e.g. code execution during web filtering).
@@ -526,8 +541,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						}
 						s.serverPending[b.ID] = true
 					}
-					if !known || b.ID == "" {
-						return out, nativeProtocolError("unregistered tool or missing call ID")
+					if !known {
+						return out, nativeProtocolError("unregistered tool " + protocolLabel(b.Name) + " (call ID present); client tools must match the registered name exactly")
 					}
 					b.Freeform = s.freeform[b.Name]
 					if handler := s.managed[b.Name]; handler != nil {
