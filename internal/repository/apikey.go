@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"time"
 )
 
@@ -71,14 +72,22 @@ func DeleteAPIKey(id int64) int {
 
 // ValidateAPIKey 校验密钥。
 func ValidateAPIKey(value string) bool {
-	if value == "" || db == nil {
-		return false
+	valid, _ := ValidateAPIKeyContext(context.Background(), value)
+	return valid
+}
+
+func ValidateAPIKeyContext(parent context.Context, value string) (bool, error) {
+	if value == "" {
+		return false, nil
+	}
+	if db == nil {
+		return false, fmt.Errorf("key database unavailable")
 	}
 	var cnt int64
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if err := db.WithContext(ctx).Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error; err != nil {
-		return false
+		return false, err
 	}
-	return cnt > 0
+	return cnt > 0, nil
 }

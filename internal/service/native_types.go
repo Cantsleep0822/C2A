@@ -15,6 +15,7 @@ type NativeRequest struct {
 	Owner, Model, ResumeID, HistoryID, Text, System string
 	Images                                          []string
 	Tools                                           []map[string]any
+	ToolsProvided                                   bool
 	Results                                         []NativeResult
 	ResultContext                                   string
 	HasToolHistory                                  bool
@@ -113,13 +114,14 @@ type NativeEvent struct {
 }
 
 type NativeTurn struct {
-	SessionID    string
-	Account      string
-	Blocks       []NativeBlock
-	StopReason   string
-	StopSequence *string
-	Metadata     map[string]json.RawMessage
-	Usage        map[string]json.RawMessage
+	SessionID      string
+	ConversationID string
+	Account        string
+	Blocks         []NativeBlock
+	StopReason     string
+	StopSequence   *string
+	Metadata       map[string]json.RawMessage
+	Usage          map[string]json.RawMessage
 }
 
 type NativeError struct {

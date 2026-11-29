@@ -69,6 +69,8 @@ func APIAudit() gin.HandlerFunc {
 					entry.Error = "mirror_auth_required: Gateway login cookie is missing or invalid; sign in again"
 				case "mirror_account_required":
 					entry.Error = "mirror_account_required: No valid selected account; select a mirror account"
+				case "mirror_database_unavailable":
+					entry.Error = "mirror_database_unavailable: Account database read failed; selected account was preserved"
 				case "upstream_session_expired":
 					entry.Error = "upstream_session_expired: Claude.ai redirected to login; refresh the account session"
 				case "upstream_connection_error":

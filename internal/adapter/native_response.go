@@ -38,6 +38,11 @@ func nativeAPIError(c *gin.Context, err error) {
 		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
 	c.Header("X-Native-Error", code)
+	// Both official SDKs retry HTTP 409 by default. A lost session or schema
+	// conflict cannot heal through replay; only concurrent consumption can.
+	if status == 409 && code != "native_session_busy" {
+		c.Header("x-should-retry", "false")
+	}
 	payload := gin.H{"type": typ, "code": code, "message": message}
 	if len(details) > 0 {
 		payload["details"] = details
@@ -181,6 +186,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	requestID := c.GetString("request_id")
 	entry := repository.APILog{Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200, DurationMs: time.Since(started).Milliseconds(), FirstTokenMs: firstTokenMs, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens}
 	entry.RequestID = requestID
+	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 	if err != nil {
 		entry.StatusCode = 502

@@ -178,6 +178,11 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 	if !ValidateAPIKey("http-api-key") {
 		t.Fatal("key roundtrip failed")
 	}
+	InsertAPILog(APILog{RequestID: "fixture-request", NativeSessionID: "ns-fixture", ConversationID: "fixture-conversation", StopReason: "tool_use"})
+	logs, _, err := LoadAPILogs(context.Background(), 1, 0)
+	if err != nil || len(logs) != 1 || logs[0].NativeSessionID != "ns-fixture" || logs[0].ConversationID != "fixture-conversation" || logs[0].StopReason != "tool_use" {
+		t.Fatalf("libSQL log correlation lost: %+v %v", logs, err)
+	}
 	if _, err := config.Update(map[string]any{"retry_count": 4}); err != nil {
 		t.Fatal(err)
 	}

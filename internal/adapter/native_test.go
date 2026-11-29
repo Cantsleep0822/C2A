@@ -3,12 +3,17 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"claude2api/internal/config"
+	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"github.com/anthropics/anthropic-sdk-go"
 	anto "github.com/anthropics/anthropic-sdk-go/option"
@@ -134,8 +139,140 @@ func TestNativeFailureDoesNotFallBack(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"lost","content":"ok"}]}]}`))
 	AnthropicMessages(c)
-	if w.Code != 409 || !strings.Contains(w.Body.String(), "native_session_lost") {
+	if w.Code != 409 || w.Header().Get("x-should-retry") != "false" || !strings.Contains(w.Body.String(), "native_session_lost") {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestNativeSDKDoesNotRetryPermanentConflict(t *testing.T) {
+	var calls atomic.Int32
+	router := gin.New()
+	router.POST("/v1/messages", func(c *gin.Context) {
+		calls.Add(1)
+		nativeAPIError(c, &service.NativeError{Status: 409, Code: "native_session_lost", Message: "expired"})
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	client := anthropic.NewClient(anto.WithBaseURL(server.URL), anto.WithAPIKey("fixture"), anto.WithMaxRetries(2))
+	_, err := client.Messages.New(context.Background(), anthropic.MessageNewParams{Model: "test", MaxTokens: 8, Messages: []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("test"))}})
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("permanent conflict retried: %d %v", calls.Load(), err)
+	}
+}
+
+// Run the real manager, HTTP handler and official SDK against a live pipe.
+// The simulated website refuses to finish until the client's result arrives.
+type discoveryBackend struct {
+	input   json.RawMessage
+	results chan service.NativeResult
+	opens   atomic.Int32
+}
+
+func (b *discoveryBackend) Open(ctx context.Context, _ string, _ service.NativeRequest) (io.ReadCloser, error) {
+	b.opens.Add(1)
+	reader, writer := io.Pipe()
+	go func() { <-ctx.Done(); writer.CloseWithError(ctx.Err()) }()
+	go func() {
+		defer writer.Close()
+		send := func(event any) { data, _ := json.Marshal(event); fmt.Fprintf(writer, "data: %s\n\n", data) }
+		send(map[string]any{"type": "message_start", "message": map[string]any{"uuid": "parent-write"}})
+		send(map[string]any{"type": "content_block_start", "index": 7, "content_block": map[string]any{"type": "tool_use", "id": "large-write", "name": "Write", "input": map[string]any{}}})
+		runes := []rune(string(b.input))
+		for len(runes) > 0 {
+			n := min(97, len(runes))
+			send(map[string]any{"type": "content_block_delta", "index": 7, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(runes[:n])}})
+			runes = runes[n:]
+		}
+		send(map[string]any{"type": "content_block_stop", "index": 7})
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.results:
+		}
+		send(map[string]any{"type": "content_block_start", "index": 8, "content_block": map[string]any{"type": "text", "text": "file received"}})
+		send(map[string]any{"type": "content_block_stop", "index": 8})
+		send(map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}})
+		send(map[string]any{"type": "message_stop"})
+	}()
+	return reader, nil
+}
+func (b *discoveryBackend) Submit(ctx context.Context, result service.NativeResult) error {
+	if result.ID != "large-write" {
+		return fmt.Errorf("incorrect ID")
+	}
+	select {
+	case b.results <- result:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (b *discoveryBackend) Close() {}
+
+func TestNativeSDKLargeWriteAndLateMCPDiscovery(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprint(streaming), func(t *testing.T) {
+			input, _ := json.Marshal(map[string]any{"file_path": `D:\Test\pelican-bicycle.html`, "content": strings.Repeat("<svg>鹈鹕 \\\"\n</svg>", 1500)})
+			backend := &discoveryBackend{input: input, results: make(chan service.NativeResult)}
+			manager := service.NewNativeManager(func() []repository.Account {
+				return []repository.Account{{Email: "fixture", Status: "active", SubscriptionPlan: "claude_free", Cookies: map[string]string{"sessionKey": "test-only"}, Models: []repository.AccountModel{{ID: "claude-sonnet-test"}}}}
+			}, func(context.Context, string, string) (service.NativeBackend, error) { return backend, nil })
+			defer manager.Close()
+			old := runNative
+			runNative = manager.Run
+			t.Cleanup(func() { runNative = old })
+			router := gin.New()
+			router.POST("/v1/messages", AnthropicMessages)
+			server := httptest.NewServer(router)
+			defer server.Close()
+			client := anthropic.NewClient(anto.WithBaseURL(server.URL), anto.WithAPIKey("fixture"), anto.WithMaxRetries(0))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			params := anthropic.MessageNewParams{Model: "claude-sonnet-test", MaxTokens: 8192, Messages: []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("write a pelican animation"))}, Tools: []anthropic.ToolUnionParam{anthropic.ToolUnionParamOfTool(anthropic.ToolInputSchemaParam{Properties: map[string]any{"file_path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}}, "Write")}}
+			call := func() anthropic.Message {
+				if !streaming {
+					msg, err := client.Messages.New(ctx, params)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return *msg
+				}
+				stream := client.Messages.NewStreaming(ctx, params)
+				defer stream.Close()
+				var msg anthropic.Message
+				for stream.Next() {
+					if err := msg.Accumulate(stream.Current()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if stream.Err() != nil {
+					t.Fatal(stream.Err())
+				}
+				return msg
+			}
+			first := call()
+			if string(first.StopReason) != "tool_use" || len(first.Content) != 1 || string(first.Content[0].AsToolUse().Input) != string(input) {
+				t.Fatal("large tool was delayed, corrupted or lost")
+			}
+			params.Messages = append(params.Messages, first.ToParam(), anthropic.NewUserMessage(anthropic.NewToolResultBlock("large-write", "File created successfully", false)), anthropic.NewUserMessage(anthropic.NewTextBlock("MCP tools are now ready")))
+			params.Tools = append(params.Tools, anthropic.ToolUnionParamOfTool(anthropic.ToolInputSchemaParam{Properties: map[string]any{"query": map[string]any{"type": "string"}}}, "mcp__search"))
+			final := call()
+			if string(final.StopReason) != "end_turn" || final.Content[0].Text != "file received" || backend.opens.Load() != 1 {
+				t.Fatalf("continuation failed: %+v", final)
+			}
+		})
+	}
+}
+
+func TestNativeOmittedAndEmptyToolsRemainDistinct(t *testing.T) {
+	for _, extra := range []string{"", `,"tools":[]`} {
+		raw := json.RawMessage(`{"messages":[{"role":"user","content":"hi"}]` + extra + `}`)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(raw)))
+		r, err := prepareNative(c, raw, "messages", "test")
+		if err != nil || r.ToolsProvided != (extra != "") || (extra == "" && r.Tools != nil) {
+			t.Fatalf("tools presence lost: %+v %v", r, err)
+		}
 	}
 }
 

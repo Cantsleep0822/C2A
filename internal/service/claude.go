@@ -46,10 +46,14 @@ type ClaudeAI struct {
 
 // NewClaudeAI 构造 Claude Web 客户端。
 func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeAI {
+	return newClaudeAI(sessionKey, proxy, identity, 3000, orgUUID...)
+}
+
+func newClaudeAI(sessionKey, proxy, identity string, timeoutSeconds int, orgUUID ...string) *ClaudeAI {
 	jar, _ := cookiejar.New(nil)
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
 		tlsclient.WithClientProfile(profiles.Chrome_146),
-		tlsclient.WithTimeoutSeconds(3000),
+		tlsclient.WithTimeoutSeconds(timeoutSeconds),
 		tlsclient.WithCookieJar(jar),
 		tlsclient.WithProxyUrl(proxy),
 		tlsclient.WithNotFollowRedirects(),

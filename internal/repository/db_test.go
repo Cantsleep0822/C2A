@@ -86,7 +86,16 @@ func TestAccountAndLogDatabaseFailuresAreNotEmptySuccesses(t *testing.T) {
 	if _, _, err := LoadAPILogs(ctx, 10, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("log cancellation lost: %v", err)
 	}
+	if valid, err := ValidateAPIKeyContext(context.Background(), "missing"); valid || err != nil {
+		t.Fatal("missing key must be an authentication failure")
+	}
+	if _, err := ValidateAPIKeyContext(ctx, "missing"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("key check cancellation lost: %v", err)
+	}
 	CloseDB()
+	if _, err := ValidateAPIKeyContext(context.Background(), "missing"); err == nil {
+		t.Fatal("offline database looked like an invalid API key")
+	}
 	if _, err := LoadAccountsContext(context.Background()); err == nil {
 		t.Fatal("offline database looked like empty pool")
 	}

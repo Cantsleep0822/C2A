@@ -33,6 +33,49 @@ func TestNativeTransportPreservesRetryAfter(t *testing.T) {
 	}
 }
 
+func TestNativeTransportUpdatesToolSettingsAtCompletionBoundary(t *testing.T) {
+	t.Setenv("CLAUDE_WEB_TOOL_OVERRIDES", `{"web_search":{"type":"web_search_v0","settings":{"search_options":{"mode":"test"}}}}`)
+	var mu sync.Mutex
+	var settings []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		if r.Method == http.MethodPut {
+			mu.Lock()
+			settings = append(settings, payload["settings"].(map[string]any))
+			mu.Unlock()
+			io.WriteString(w, `{}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer server.Close()
+	b := &claudeNativeBackend{baseURL: server.URL, client: newClaudeAI("fixture", "", "fixture", 0, "org"), conversation: "fixture"}
+	defer b.Close()
+	for _, enabled := range []bool{true, true, false, false, true} {
+		r := nativeReq()
+		if enabled {
+			r.Tools = append(r.Tools, map[string]any{"type": "web_search_20250305", "name": "web_search"})
+		}
+		body, err := b.Open(context.Background(), "parent", r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, body)
+		body.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(settings) != 3 || settings[0]["enabled_web_search"] != true || settings[1]["enabled_web_search"] != false || settings[2]["enabled_web_search"] != true {
+		t.Fatalf("settings leaked across completion boundaries: %+v", settings)
+	}
+}
+
 // Exercise the actual HTTP transport, including keeping completion open while
 // POSTing a tool result through the same authenticated client.
 func TestNativeTransportStructuredRoundTrip(t *testing.T) {

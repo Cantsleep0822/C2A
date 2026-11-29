@@ -44,7 +44,8 @@ func (f *fakeNative) Submit(_ context.Context, r NativeResult) error {
 	f.results = append(f.results, r)
 	return nil
 }
-func (f *fakeNative) Close() { f.once.Do(func() { close(f.closed) }) }
+func (f *fakeNative) Close()                 { f.once.Do(func() { close(f.closed) }) }
+func (f *fakeNative) ConversationID() string { return "fixture-conversation" }
 func (f *fakeNative) send(t *testing.T, events ...string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -113,6 +114,9 @@ func TestNativeRoundTripPinsAccountAndResumesStream(t *testing.T) {
 	if second.SessionID != first.SessionID || second.Account != first.Account || second.Blocks[0].Text != "done" {
 		t.Fatalf("continuation lost session: %+v", second)
 	}
+	if first.ConversationID != "fixture-conversation" || second.ConversationID != first.ConversationID {
+		t.Fatal("diagnostic conversation correlation lost")
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.opens != 1 || len(f.results) != 1 || !f.results[0].IsError {
@@ -128,6 +132,118 @@ func requireNativeError(t *testing.T, err error, code string) {
 	var ne *NativeError
 	if !errors.As(err, &ne) || ne.Code != code {
 		t.Fatalf("want %s got %v", code, err)
+	}
+}
+
+func TestNativeToolDiscoveryDoesNotBlockResults(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	r := nativeReq()
+	go f.send(t, toolEvents("discovery-call")...)
+	first, err := m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := r.Tools[0]
+	updated := map[string]any{"name": "echo", "input_schema": old["input_schema"], "description": "updated description", "cache_control": map[string]any{"type": "ephemeral"}, "eager_input_streaming": true}
+	r.Tools = []map[string]any{{"name": "new_mcp_tool", "input_schema": map[string]any{"type": "object"}}, updated}
+	r.Results = []NativeResult{{ID: "discovery-call", Content: "written"}}
+	go f.send(t, finalEvents...)
+	second, err := m.Run(context.Background(), r, nil)
+	if err != nil || second.SessionID != first.SessionID {
+		t.Fatalf("discovery broke continuation: %+v %v", second, err)
+	}
+	f.mu.Lock()
+	if f.opens != 1 || len(f.results) != 1 {
+		t.Fatalf("replayed completion/result: %d %d", f.opens, len(f.results))
+	}
+	f.writer = nil
+	f.mu.Unlock()
+	r.Tools, r.Results = nil, nil
+	r.HistoryID = "discovery-call"
+	r.Text = "next user message"
+	go f.send(t, finalEvents...)
+	_, err = m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.opens != 2 || len(f.requests[0].Tools) != 1 || len(f.requests[1].Tools) != 2 || f.parents[1] != "parent-1" {
+		t.Fatalf("new schemas were not applied at the completion boundary: %+v", f.requests)
+	}
+}
+
+func TestNativeToolRemovalOnlyAtCompletionBoundary(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	r := nativeReq()
+	go f.send(t, toolEvents("clear-call")...)
+	first, err := m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Results = []NativeResult{{ID: "clear-call", Content: "ok"}}
+	r.ToolsProvided = true
+	r.Tools = []map[string]any{}
+	_, err = m.Run(context.Background(), r, nil)
+	requireNativeError(t, err, "native_session_mismatch")
+	r.Tools = nativeReq().Tools
+	go f.send(t, finalEvents...)
+	if _, err = m.Run(context.Background(), r, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.writer = nil
+	f.mu.Unlock()
+	r.ResumeID = first.SessionID
+	r.Results = nil
+	r.Tools = []map[string]any{}
+	r.System = "new system for this completion"
+	r.Text = "continue without tools"
+	go f.send(t, finalEvents...)
+	if _, err = m.Run(context.Background(), r, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.requests[1].Tools) != 0 || f.requests[1].System != r.System {
+		t.Fatal("boundary update lost")
+	}
+}
+
+func TestNativeTurnDeadlineDoesNotExpirePendingToolStream(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	m.turnTimeout = 300 * time.Millisecond
+	f := backends["account-0"]
+	r := nativeReq()
+	go f.send(t, toolEvents("slow-client")...)
+	turn, err := m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	s := m.sessions[turn.SessionID]
+	if s.streamContext.Err() != nil {
+		t.Fatal("API turn deadline killed tool stream")
+	}
+	if _, has := s.streamContext.Deadline(); has {
+		t.Fatal("stream retains an absolute generation deadline")
+	}
+	r.Results = []NativeResult{{ID: "slow-client", Content: "ok"}}
+	go f.send(t, finalEvents...)
+	if _, err = m.Run(context.Background(), r, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeStalledTurnClosesAndReleasesAccount(t *testing.T) {
+	m, _ := nativeFixture(t, 1)
+	m.turnTimeout = 20 * time.Millisecond
+	_, err := m.Run(context.Background(), nativeReq(), nil)
+	requireNativeError(t, err, "native_turn_timeout")
+	if status := m.Status(nil); status.ActiveCompletions != 0 || status.Sessions != 0 {
+		t.Fatalf("timeout leaked slot: %+v", status)
 	}
 }
 

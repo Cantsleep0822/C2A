@@ -33,6 +33,7 @@ type NativeManager struct {
 	stop          chan struct{}
 	changed       chan struct{}
 	waitTimeout   time.Duration
+	turnTimeout   time.Duration
 	refreshModels func(context.Context, repository.Account) bool
 	lastRefresh   map[string]time.Time
 }
@@ -45,6 +46,7 @@ type nativeSession struct {
 	mu                                        sync.Mutex
 	id, owner, account, model, parent, system string
 	tools                                     []map[string]any
+	nextTools                                 *nativeToolConfig
 	managed                                   map[string]ManagedNativeTool
 	freeform                                  map[string]bool
 	serverCalls                               map[string]string
@@ -69,6 +71,7 @@ type nativePacket struct {
 
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
+	m.turnTimeout = 20 * time.Minute
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -86,6 +89,7 @@ func NewNativeManager(accounts func() []repository.Account, backend func(context
 
 var nativeManagerMu sync.Mutex
 var defaultNativeManager *NativeManager
+var errNativeTurnDeadline = errors.New("native turn deadline exceeded")
 
 func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
@@ -347,6 +351,22 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 }
 
 func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(NativeEvent)) (out NativeTurn, err error) {
+	// Bound each API turn, not the entire completion + tool execution loop.
+	// An upstream connection must survive successful tool yields and renewals.
+	if m.turnTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, m.turnTimeout, errNativeTurnDeadline)
+		defer cancel()
+	}
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
+				err = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
+			} else {
+				err = nativeError(499, "request_cancelled", "Request cancelled")
+			}
+		}
+	}()
 	s, err := m.locate(ctx, r)
 	if err != nil {
 		return out, err
@@ -364,6 +384,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}()
 	out.SessionID = s.id
 	out.Account = s.account
+	defer func() {
+		if backend, ok := s.backend.(interface{ ConversationID() string }); ok {
+			out.ConversationID = backend.ConversationID()
+		}
+	}()
 	if s.closed {
 		return out, nativeError(409, "native_session_lost", "Native session expired")
 	}
@@ -383,15 +408,24 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			return out, nativeError(409, "native_container_mismatch", "Container must belong to the original native session")
 		}
 	}
-	if len(r.Tools) > 0 && !sameJSON(r.Tools, s.tools) {
-		return out, nativeError(409, "native_session_mismatch", "Cannot change tools inside a native session; start a new conversation")
-	}
-	for name, tool := range r.Managed {
-		if s.managed[name] == nil || tool.Identity() != s.managed[name].Identity() {
-			return out, nativeError(409, "native_session_mismatch", "Cannot change remote MCP configuration inside a native session")
+	toolsProvided := r.ToolsProvided || r.Tools != nil
+	if s.events != nil && toolsProvided {
+		if !compatibleNativeTools(s.tools, r.Tools) {
+			return out, nativeError(409, "native_session_mismatch", "Cannot remove or change an active tool schema while the upstream completion is waiting; return results with the existing tools, then change tools on the next user turn")
+		}
+		for name, tool := range s.managed {
+			if r.Managed[name] == nil || tool.Identity() != r.Managed[name].Identity() {
+				return out, nativeError(409, "native_session_mismatch", "Cannot change an active remote MCP connection while the upstream completion is waiting")
+			}
+		}
+		for _, tool := range s.tools {
+			name, _ := tool["name"].(string)
+			if (s.managed[name] == nil) != (r.Managed[name] == nil) || s.freeform[name] != r.Freeform[name] {
+				return out, nativeError(409, "native_session_mismatch", "Cannot change an active tool executor while the upstream completion is waiting")
+			}
 		}
 	}
-	if r.System != "" && r.System != s.system {
+	if s.events != nil && r.System != "" && r.System != s.system {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change system instructions inside a native session")
 	}
 	if len(s.pending) > 0 {
@@ -408,6 +442,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	} else if len(r.Results) > 0 {
 		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
 	}
+	if toolsProvided {
+		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
+	}
 	defer func() {
 		s.last = time.Now()
 		if err != nil {
@@ -415,7 +452,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
 				return
 			}
-			if errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
+			if ctx.Err() == nil && errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
 				delay := ne.RetryAfter
 				if delay <= 0 {
 					delay = 60
@@ -469,6 +506,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		delete(s.pending, result.ID)
 	}
 	if s.events == nil {
+		if s.nextTools != nil {
+			s.tools, s.managed, s.freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
+			s.nextTools = nil
+		}
+		if r.System != "" {
+			s.system = r.System
+		}
 		s.thinking = r.Thinking
 		if r.Text == "" && len(r.Images) == 0 && !r.Continue {
 			return out, nativeError(400, "invalid_request_error", "A user message is required")
@@ -476,7 +520,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.paused = false
 		r.Tools = s.tools
 		r.System = s.system
-		streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		streamCtx, cancel := context.WithCancel(context.Background())
 		s.cancel = cancel
 		s.streamContext = streamCtx
 		// Opening must respect the current caller's cancellation. Once open,

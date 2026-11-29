@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
+	"gorm.io/gorm"
 )
 
 // PublicAccount 是前端账号视图。
@@ -37,11 +39,27 @@ func AccountUsable(account *repository.Account) bool {
 }
 
 func AccountByEmail(email string) *repository.Account {
-	account := repository.AccountByEmail(email)
-	if !AccountUsable(account) {
-		return nil
-	}
+	account, _ := AccountByEmailContext(context.Background(), email)
 	return account
+}
+
+// Missing/unusable accounts and failed database reads are different outcomes.
+// In particular, a transient Turso failure must never clear a browser's account.
+func AccountByEmailContext(ctx context.Context, email string) (*repository.Account, error) {
+	if email == "" {
+		return nil, nil
+	}
+	account, err := repository.AccountByEmailContext(ctx, email)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !AccountUsable(account) {
+		return nil, nil
+	}
+	return account, nil
 }
 
 func PublicAccountView(account *repository.Account) *PublicAccount {

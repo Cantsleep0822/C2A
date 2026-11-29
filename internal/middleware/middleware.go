@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,8 +26,13 @@ func MirrorRequest(r *http.Request) bool {
 			return false
 		}
 	}
-	cookie, err := r.Cookie("pool_acct")
-	return err == nil && cookie.Value != ""
+	if cookie, err := r.Cookie("pool_acct"); err == nil && cookie.Value != "" {
+		return true
+	}
+	// Preserve mirror routing if selection expired: its handler can return a
+	// useful authentication error rather than an unrelated API-route 404.
+	cookie, err := r.Cookie("mirror")
+	return err == nil && cookie.Value == "claude"
 }
 
 // AdminAuth 保护管理 API。
@@ -55,7 +61,12 @@ func AdminAuth() gin.HandlerFunc {
 func PoolAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		credential := RequestCredential(c.Request)
-		if PoolCredentialValid(credential) {
+		valid, err := PoolCredentialValidContext(c.Request.Context(), credential)
+		if err != nil {
+			authDatabaseFailure(c)
+			return
+		}
+		if valid {
 			if bearerToken(c.GetHeader("Authorization")) != "" {
 				SetAuthCookie(c, credential)
 			}
@@ -116,7 +127,23 @@ func AdminCredentialValid(credential string) bool {
 }
 
 func PoolCredentialValid(credential string) bool {
-	return AdminCredentialValid(credential) || repository.ValidateAPIKey(credential)
+	valid, _ := PoolCredentialValidContext(context.Background(), credential)
+	return valid
+}
+
+func PoolCredentialValidContext(ctx context.Context, credential string) (bool, error) {
+	if AdminCredentialValid(credential) {
+		return true, nil
+	}
+	return repository.ValidateAPIKeyContext(ctx, credential)
+}
+
+func authDatabaseFailure(c *gin.Context) {
+	c.Header("Retry-After", "2")
+	c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+		"type": "error", "request_id": c.GetString("request_id"),
+		"error": gin.H{"type": "api_error", "code": "auth_database_unavailable", "message": "Cannot verify credentials while the database is unavailable; retry shortly"},
+	})
 }
 
 // APIKey 保护 2api。
@@ -131,7 +158,12 @@ func APIKey() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if repository.ValidateAPIKey(token) {
+		valid, err := repository.ValidateAPIKeyContext(c.Request.Context(), token)
+		if err != nil {
+			authDatabaseFailure(c)
+			return
+		}
+		if valid {
 			c.Next()
 			return
 		}

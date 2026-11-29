@@ -162,6 +162,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	var body map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &body)
+	r.ToolsProvided = len(body["tools"]) > 0 && string(body["tools"]) != "null" || len(body["mcp_servers"]) > 0 && string(body["mcp_servers"]) != "null"
 	if container := body["container"]; len(container) > 0 && string(container) != "null" {
 		if json.Unmarshal(container, &r.ContainerID) != nil {
 			return r, fmt.Errorf("container must be the ID returned by this native session; skills/container configuration is not supported")
@@ -175,6 +176,9 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	r.Tools, r.Managed, r.Freeform, err = prepareNativeTools(c.Request.Context(), body, endpoint)
 	if err != nil {
 		return r, err
+	}
+	if !r.ToolsProvided && len(r.Tools) == 0 {
+		r.Tools = nil // Omitted tools inherit the session; [] explicitly clears it.
 	}
 	var messages []Message
 	var images []string

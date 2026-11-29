@@ -8,6 +8,12 @@ func NativeCapabilities(c *gin.Context) {
 		"upstream_verified":  false,
 		"system_transport":   "personalized_styles plus explicit first-turn request instructions; no synthetic context.txt; web instructions are not the official API system role",
 		"web_internal_tools": "Known web sandbox calls stay upstream and are excluded from public API content; registered client tools retain their original names and call IDs",
+		"tool_updates": gin.H{
+			"during_tool_results":    "Additions, reordering and description/cache/streaming-hint changes are accepted without interrupting result submission. New definitions take effect at the next completion boundary; active schemas and executors remain fixed.",
+			"at_completion_boundary": "Tools may be replaced or cleared with an explicit empty array. Omitted tools inherit the saved configuration.",
+			"conflicts":              "Changing/removing active schemas or executors returns 409 with x-should-retry:false; session_busy remains retryable.",
+		},
+		"session_lifetime": gin.H{"api_turn_timeout_seconds": 1200, "idle_expiry_seconds": 300, "persistence": "Live completion streams survive tool yields but cannot survive process restarts or upstream tool-result deadlines."},
 		"thinking": gin.H{
 			"mode": "adaptive", "default_effort": "high",
 			"accepted_effort_levels": []string{"low", "medium", "high", "xhigh", "max"},

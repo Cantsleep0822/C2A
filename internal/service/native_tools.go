@@ -2,6 +2,48 @@ package service
 
 import "strings"
 
+type nativeToolConfig struct {
+	tools    []map[string]any
+	managed  map[string]ManagedNativeTool
+	freeform map[string]bool
+}
+
+// A live web completion cannot replace its tool schema. Claude Code can finish
+// discovering MCP tools while a local tool runs, however. Accept additions and
+// presentation/transport changes and apply them at the next completion boundary.
+// The current stream continues to validate and dispatch against its original set.
+func compatibleNativeTools(active, requested []map[string]any) bool {
+	byName := make(map[string]map[string]any, len(requested))
+	for _, tool := range requested {
+		name, _ := tool["name"].(string)
+		byName[name] = tool
+	}
+	for _, tool := range active {
+		name, _ := tool["name"].(string)
+		next, exists := byName[name]
+		if !exists || !sameJSON(nativeToolContract(tool), nativeToolContract(next)) {
+			return false
+		}
+	}
+	return true
+}
+
+func nativeToolContract(tool map[string]any) map[string]any {
+	out := make(map[string]any, len(tool))
+	for key, value := range tool {
+		switch key {
+		case "cache_control", "eager_input_streaming", "description":
+			continue
+		case "custom":
+			if nested, ok := value.(map[string]any); ok {
+				value = nativeToolContract(nested)
+			}
+		}
+		out[key] = value
+	}
+	return out
+}
+
 // BuiltinToolKind recognises versioned native tool descriptors. Versions are
 // passed through; recognition does not assert that a given web account supports
 // the version. Unsupported upstream capabilities remain explicit errors.

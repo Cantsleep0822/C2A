@@ -444,37 +444,39 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		return
 	}
 	credential := middleware.RequestCredential(r)
-	if onMain {
-		if !middleware.PoolCredentialValid(credential) {
-			proxyAuthFailure(w, r, "mirror_auth_required", "Mirror authentication expired; sign in to the gateway again", http.StatusUnauthorized)
-			return
-		}
-	}
 	artifactEmail := ""
 	if !onMain {
 		if pathCredential, pathAccount, path, ok := artifactAuth(r.URL.Path); ok {
-			if !middleware.PoolCredentialValid(pathCredential) {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
 			credential = pathCredential
 			artifactEmail = pathAccount
-			middleware.SetAuthResponseCookie(w, r, credential)
 			r.URL.Path = path
 			r.URL.RawPath = ""
-		} else if !middleware.PoolCredentialValid(credential) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
 		}
+	}
+	valid, authErr := middleware.PoolCredentialValidContext(r.Context(), credential)
+	if authErr != nil {
+		w.Header().Set("Retry-After", "2")
+		proxyAuthFailure(w, r, "mirror_database_unavailable", "Cannot verify credentials while the database is unavailable; retry shortly", http.StatusServiceUnavailable)
+		return
+	}
+	if !valid {
+		proxyAuthFailure(w, r, "mirror_auth_required", "Mirror authentication expired; sign in to the gateway again", http.StatusUnauthorized)
+		return
 	}
 
 	browserCookies := parseCookieHeader(r.Header.Get("Cookie"))
 	selected := browserCookies["pool_acct"]
 	if artifactEmail != "" {
 		selected = artifactEmail
-		http.SetCookie(w, &http.Cookie{Name: "pool_acct", Value: artifactEmail, Path: "/", MaxAge: 31536000})
+		middleware.SetAuthResponseCookie(w, r, credential)
+		http.SetCookie(w, &http.Cookie{Name: "pool_acct", Value: url.QueryEscape(artifactEmail), Path: "/", MaxAge: 31536000, HttpOnly: true, Secure: strings.HasPrefix(requestOrigin(r), "https://"), SameSite: http.SameSiteLaxMode})
 	}
-	record := service.AccountByEmail(selected)
+	record, accountErr := service.AccountByEmailContext(r.Context(), selected)
+	if accountErr != nil {
+		w.Header().Set("Retry-After", "2")
+		proxyAuthFailure(w, r, "mirror_database_unavailable", "Cannot read the account database; retry shortly", http.StatusServiceUnavailable)
+		return
+	}
 
 	if onMain {
 		if record == nil {
@@ -562,14 +564,18 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 // response. Only a top-level document navigation should return to the pool.
 func proxyAuthFailure(w http.ResponseWriter, r *http.Request, code, message string, status int) {
 	w.Header().Set("X-Mirror-Error", code)
-	if r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Dest") != "empty" && strings.Contains(r.Header.Get("Accept"), "text/html") {
+	if status == http.StatusUnauthorized && r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Dest") != "empty" && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "authentication_error", "message": message}})
+	typ := "authentication_error"
+	if status >= 500 {
+		typ = "api_error"
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": typ, "code": code, "message": message}})
 }
 
 func publicMirrorAsset(r *http.Request) bool {

@@ -16,25 +16,36 @@ import (
 )
 
 type claudeNativeBackend struct {
-	baseURL         string
-	client          *ClaudeAI
-	conversation    string
-	deleteChat      bool
-	toolsConfigured bool
+	baseURL      string
+	client       *ClaudeAI
+	conversation string
+	deleteChat   bool
+	toolSettings map[string]any
 }
+
+func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
 	tools, settings, err := webNativeTools(r.Tools)
 	if err != nil {
 		return nil, err
 	}
-	if !b.toolsConfigured && len(settings) > 0 {
+	// Tool updates take effect on a new completion, including disabling a
+	// previously enabled web feature when it is absent from the new tool set.
+	for key, old := range b.toolSettings {
+		if enabled, boolean := old.(bool); boolean && enabled {
+			if _, exists := settings[key]; !exists {
+				settings[key] = false
+			}
+		}
+	}
+	if len(settings) > 0 && !sameJSON(settings, b.toolSettings) {
 		body, e := b.send(ctx, "", map[string]any{"settings": settings}, false, fhttp.MethodPut)
 		if e != nil {
 			return nil, e
 		}
 		body.Close()
-		b.toolsConfigured = true
+		b.toolSettings = settings
 	}
 	b.client.requestContext = ctx
 	files, err := b.client.UploadFile(r.Images)
@@ -166,11 +177,16 @@ func (b *claudeNativeBackend) Close() {
 }
 
 func newNativeBackend(ctx context.Context, accountID, model string) (NativeBackend, error) {
-	account := AccountByEmail(accountID)
+	account, accountErr := AccountByEmailContext(ctx, accountID)
+	if accountErr != nil {
+		return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read the selected account from the database", RetryAfter: 5}
+	}
 	if account == nil {
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
-	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, account.OrgUUID)
+	// NativeManager owns per-turn deadlines and cancellation. A client-wide
+	// timeout would include every local tool execution across the whole stream.
+	client := newClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, 0, account.OrgUUID)
 	setupCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	client.requestContext = setupCtx
 	initialized := false

@@ -18,7 +18,13 @@ func AdminLogin(c *gin.Context) {
 	if body.Credential == config.Get().AdminPassword && body.Credential != "" {
 		middleware.SetAuthCookie(c, body.Credential)
 		c.JSON(http.StatusOK, gin.H{"role": "admin"})
-	} else if repository.ValidateAPIKey(body.Credential) {
+		return
+	}
+	valid, err := repository.ValidateAPIKeyContext(c.Request.Context(), body.Credential)
+	if err != nil {
+		c.Header("Retry-After", "2")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "密钥数据库暂时不可用，请稍后重试"})
+	} else if valid {
 		middleware.SetAuthCookie(c, body.Credential)
 		c.JSON(http.StatusOK, gin.H{"role": "pool"})
 	} else {
