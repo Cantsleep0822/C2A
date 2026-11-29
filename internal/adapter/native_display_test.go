@@ -155,14 +155,68 @@ func TestNativeSSEFailureKeepsRequestIDAndRetryAdvice(t *testing.T) {
 }
 
 func TestNativeStructuredOutputDoesNotSilentlyDegrade(t *testing.T) {
-	for _, raw := range []string{`{"response_format":{"type":"json_schema","json_schema":{"name":"test","schema":{"type":"object"}}}}`, `{"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}},"effort":"xhigh"}}`, `{"text":{"format":{"type":"json_object"}}}`} {
-		if err := checkNativeOptions(json.RawMessage(raw)); err == nil {
-			t.Fatal("unsupported output contract silently accepted")
+	const schema = `{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}`
+	for _, tc := range []struct {
+		endpoint, fields string
+		handler          gin.HandlerFunc
+	}{
+		{"chat/completions", `"messages":[{"role":"user","content":"Name the session"}],"response_format":{"type":"json_schema","json_schema":{"name":"title","strict":true,"schema":` + schema + `}}`, OpenAIChat},
+		{"responses", `"input":"Name the session","text":{"format":{"type":"json_schema","name":"title","schema":` + schema + `}}`, OpenAIResponses},
+		{"messages", `"max_tokens":256,"messages":[{"role":"user","content":"Name the session"}],"output_config":{"format":{"type":"json_schema","schema":` + schema + `}}`, AnthropicMessages},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, valid := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%v/valid=%v", tc.endpoint, stream, valid), func(t *testing.T) {
+					old := runNative
+					t.Cleanup(func() { runNative = old })
+					runNative = func(_ context.Context, req service.NativeRequest, emit func(service.NativeEvent)) (service.NativeTurn, error) {
+						if !req.CloseAfterTurn || len(req.Tools) != 1 || req.Tools[0]["name"] != nativeJSONOutputTool || strings.Contains(req.System, "additionalProperties") || strings.Contains(req.Text, "additionalProperties") {
+							t.Error("formatted output did not pass the schema through the native tool channel")
+						}
+						if emit != nil {
+							emit(service.NativeEvent{Type: "ready", SessionID: "ns-temporary"})
+							emit(service.NativeEvent{Type: "start", Block: service.NativeBlock{Type: "text", Text: "unvalidated preamble"}})
+						}
+						input := json.RawMessage(`{"title":42}`)
+						if valid {
+							input = json.RawMessage(`{"title":"工具测试"}`)
+						}
+						return service.NativeTurn{SessionID: "ns-temporary", StopReason: "tool_use", Blocks: []service.NativeBlock{{Type: "tool_use", Name: nativeJSONOutputTool, ID: "private-format-call", Input: input}}}, nil
+					}
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Request = httptest.NewRequest("POST", "/v1/"+tc.endpoint, strings.NewReader(fmt.Sprintf(`{"model":"test","stream":%v,%s}`, stream, tc.fields)))
+					tc.handler(c)
+					body := w.Body.String()
+					if w.Header().Get("X-Native-Session-ID") != "" || strings.Contains(body, "private-format-call") || strings.Contains(body, "unvalidated preamble") {
+						t.Fatalf("internal generation leaked into API response: %v %s", w.Header(), body)
+					}
+					if valid && (w.Code != 200 || !strings.Contains(body, `\"title\":\"工具测试\"`) || w.Header().Get("X-Structured-Output") != "validated-tool") {
+						t.Fatalf("valid JSON object was not returned as text: %d %s", w.Code, body)
+					}
+					if !valid && (w.Code != 502 || !strings.Contains(body, "native_structured_output_invalid") || w.Header().Get("x-should-retry") != "false") {
+						t.Fatalf("invalid schema output was not rejected: %d %s", w.Code, body)
+					}
+				})
+			}
 		}
 	}
-	for _, raw := range []string{`{"output_config":{"effort":"xhigh"}}`, `{"response_format":{"type":"text"}}`, `{"text":{"format":{"type":"text"}}}`} {
-		if err := checkNativeOptions(json.RawMessage(raw)); err != nil {
-			t.Fatal(err)
+}
+
+func TestNativeJSONSchemaReferencesStayLocal(t *testing.T) {
+	for _, tc := range []struct {
+		ref  string
+		want bool
+	}{
+		{"#/$defs/title", true},
+		{"https://schema.example/title", false},
+		{"file:///unavailable-schema.json", false},
+	} {
+		format := json.RawMessage(fmt.Sprintf(`{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","$defs":{"title":{"type":"string"}},"properties":{"title":{"$ref":%q}},"required":["title"]}}}}`, tc.ref))
+		var r service.NativeRequest
+		schema, err := prepareNativeJSONOutput(format, "messages", &r)
+		if (err == nil) != tc.want || (schema != nil) != tc.want {
+			t.Fatalf("unexpected result for %s: %v", tc.ref, err)
 		}
 	}
 }

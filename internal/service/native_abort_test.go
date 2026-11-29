@@ -32,7 +32,7 @@ func (b *abortableNative) Abort(ctx context.Context) error {
 }
 
 func TestNativeAbortsOnlyAbandonedCompletion(t *testing.T) {
-	for _, scenario := range []string{"protocol_failure", "cancelled_open", "cancelled_read", "expiry", "tool_yield", "completed"} {
+	for _, scenario := range []string{"protocol_failure", "cancelled_open", "cancelled_read", "expiry", "tool_yield", "standalone_output", "completed"} {
 		t.Run(scenario, func(t *testing.T) {
 			m, backends := nativeFixture(t, 1)
 			b := &abortableNative{fakeNative: backends["account-0"]}
@@ -70,6 +70,13 @@ func TestNativeAbortsOnlyAbandonedCompletion(t *testing.T) {
 				} else {
 					m.Close()
 				}
+			case "standalone_output":
+				go b.send(t, toolEvents("output-call")...)
+				r := nativeReq()
+				r.CloseAfterTurn = true
+				if out, err := m.Run(ctx, r, nil); err != nil || out.StopReason != "tool_use" || len(b.results) != 0 {
+					t.Fatalf("standalone output was not collected without a result submission: %+v %v", out, err)
+				}
 			case "completed":
 				want = 0
 				go b.send(t, finalEvents...)
@@ -91,5 +98,51 @@ func TestNativeAbortsOnlyAbandonedCompletion(t *testing.T) {
 				t.Fatal("duplicate stop")
 			}
 		})
+	}
+}
+
+func TestNativeSubagentHandbackAllowsResultAndExpiresAbandonedStream(t *testing.T) {
+	for _, submit := range []bool{false, true} {
+		m, backends := nativeFixture(t, 1)
+		b := &abortableNative{fakeNative: backends["account-0"]}
+		m.backend = func(context.Context, string, string) (NativeBackend, error) { return b, nil }
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		r := nativeReq()
+		r.Tools = []map[string]any{{"name": "SubagentHandback", "input_schema": map[string]any{
+			"type": "object", "additionalProperties": false, "required": []any{"message"},
+			"properties": map[string]any{"message": map[string]any{"type": "string"}},
+		}}}
+		go b.send(t,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"SubagentHandback","id":"handback","input":{"message":"report"}}}`,
+			`{"type":"content_block_stop","index":0}`,
+		)
+		out, err := m.Run(ctx, r, nil)
+		if err != nil || out.StopReason != "tool_use" || len(out.Blocks) != 1 || out.Blocks[0].ID != "handback" {
+			t.Fatalf("terminal tool was not delivered normally: %+v %v", out, err)
+		}
+		m.expire(time.Now().Add(nativeTerminalToolWait / 2))
+		if m.sessions[out.SessionID] == nil {
+			t.Fatal("terminal result grace period was skipped")
+		}
+		r.Results = []NativeResult{{ID: "handback", Content: "client receipt"}}
+		if submit {
+			go b.send(t, finalEvents...)
+			if out, err := m.Run(ctx, r, nil); err != nil || out.StopReason != "end_turn" || len(b.results) != 1 || b.aborts.Load() != 0 {
+				t.Fatalf("real terminal receipt did not continue normally: %+v %v", out, err)
+			}
+			continue
+		}
+		m.expire(time.Now().Add(nativeTerminalToolWait + time.Second))
+		select {
+		case <-b.closed:
+		case <-ctx.Done():
+			t.Fatal("abandoned terminal generation was not stopped")
+		}
+		_, err = m.Run(ctx, r, nil)
+		requireNativeError(t, err, "native_session_failed")
+		if len(b.results) != 0 || b.aborts.Load() != 1 {
+			t.Fatal("terminal cleanup submitted a fabricated result or stopped more than once")
+		}
 	}
 }

@@ -1,11 +1,13 @@
 package router
 
 import (
-	"claude2api/internal/config"
 	"encoding/json"
-	"gopkg.in/yaml.v3"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"claude2api/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestHealthHeadAndReadOnlyViewerAuthentication(t *testing.T) {
@@ -26,6 +28,25 @@ func TestHealthHeadAndReadOnlyViewerAuthentication(t *testing.T) {
 		if tc.method == "HEAD" && w.Body.Len() != 0 {
 			t.Fatal("HEAD returned a body")
 		}
+	}
+}
+
+func TestFaviconDoesNotEnterMirrorAuthentication(t *testing.T) {
+	router := NewMainEngine()
+	for _, method := range []string{"GET", "HEAD"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(method, "/favicon.ico", nil))
+		if w.Code != 200 || w.Header().Get("Content-Type") != "image/svg+xml" || w.Header().Get("X-Mirror-Error") != "" || w.Header().Get("Request-Id") != "" {
+			t.Fatalf("anonymous %s icon was not served locally: %d %v", method, w.Code, w.Header())
+		}
+		if method == "GET" && !strings.Contains(w.Body.String(), "<svg") || method == "HEAD" && w.Body.Len() != 0 {
+			t.Fatalf("unexpected %s icon body: %q", method, w.Body.String())
+		}
+	}
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/organizations", nil))
+	if w.Code != 401 || w.Header().Get("X-Mirror-Error") != "mirror_auth_required" {
+		t.Fatalf("private mirror route did not require a cookie: %d %v", w.Code, w.Header())
 	}
 }
 

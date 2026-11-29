@@ -107,13 +107,71 @@ func TestNativeFailureRetainsCauseWithoutReplayingResults(t *testing.T) {
 	r.Owner = "other-tenant"
 	_, err = m.Run(context.Background(), r, nil)
 	requireNativeError(t, err, "native_session_lost")
-	m.expire(time.Now().Add(6 * time.Minute))
 	r.Owner = "tenant-a"
+	m.expire(time.Now().Add(6 * time.Minute))
+	_, err = m.Run(context.Background(), r, nil)
+	requireNativeError(t, err, "native_session_failed")
+	m.expire(time.Now().Add(nativeFailureTTL + time.Second))
 	_, err = m.Run(context.Background(), r, nil)
 	requireNativeError(t, err, "native_session_lost")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.opens != 1 || len(f.results) != 1 {
 		t.Fatal("permanent failure replayed work")
+	}
+}
+
+func TestNativeWebArtifactKeepsListAgentsContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, resultType string
+		register                 bool
+	}{
+		{"Artifact", "", "tool_result", false},
+		{"Artifact", ",\"tool_origin\":\"first_party\"", "artifact_tool_result", true},
+		{"future_web_tool", ",\"tool_origin\":\"first_party\"", "tool_result", false},
+	} {
+		t.Run(tc.name+tc.resultType, func(t *testing.T) {
+			m, backends := nativeFixture(t, 1)
+			f := backends["account-0"]
+			r := nativeReq()
+			r.Tools[0]["name"] = "ListAgents"
+			if tc.register {
+				r.Tools = append(r.Tools, map[string]any{"name": tc.name, "input_schema": map[string]any{"type": "object"}})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			go f.send(t,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"list-agents","name":"ListAgents","input":{}}}`,
+				`{"type":"content_block_stop","index":0}`,
+			)
+			first, err := m.Run(ctx, r, nil)
+			if err != nil || first.StopReason != "tool_use" {
+				t.Fatalf("ListAgents did not reach the client: %+v %v", first, err)
+			}
+			r.Results = []NativeResult{{ID: "list-agents", Content: "Explore is running"}}
+			go f.send(t,
+				fmt.Sprintf(`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"account-artifact","name":%q,"input":{"action":"list"}%s}}`, tc.name, tc.origin),
+				`{"type":"content_block_stop","index":1}`,
+				fmt.Sprintf(`{"type":"content_block_start","index":2,"content_block":{"type":%q,"tool_use_id":"account-artifact","content":[{"type":"text","text":"account history"}]}}`, tc.resultType),
+				`{"type":"content_block_stop","index":2}`,
+				`{"type":"content_block_start","index":3,"content_block":{"type":"text","text":"continued"}}`,
+				`{"type":"content_block_stop","index":3}`,
+				`{"type":"message_stop"}`,
+			)
+			out, err := m.Run(ctx, r, func(e NativeEvent) {
+				if e.Type != "ready" && e.Type != "metadata" && e.Index != 2 {
+					t.Errorf("private tool event reached the public stream: %+v", e)
+				}
+			})
+			public := PublicNativeBlocks(out.Blocks)
+			if err != nil || out.SessionID != first.SessionID || out.StopReason != "end_turn" || len(out.Blocks) != 3 || len(public) != 1 || public[0].Text != "continued" {
+				t.Fatalf("web activity interrupted or leaked through the native session: %+v %v", out, err)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.opens != 1 || len(f.results) != 1 || f.results[0].ID != "list-agents" {
+				t.Fatalf("native bridge reopened or submitted a first-party result: %+v", f.results)
+			}
+		})
 	}
 }

@@ -11,7 +11,7 @@ import (
 type NativeRequest struct {
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
-	Continue                                        bool
+	Continue, CloseAfterTurn                        bool
 	Owner, Model, ResumeID, HistoryID, Text, System string
 	Images                                          []string
 	Tools                                           []map[string]any

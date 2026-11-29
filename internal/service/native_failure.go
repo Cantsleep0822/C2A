@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const nativeFailureTTL = 15 * time.Minute
+
 // Keep only bounded diagnostic tombstones, never streams, credentials, tool
 // content or replayable work. A retry must not execute the same tool twice.
 func (m *NativeManager) rememberFailure(s *nativeSession, err error) {
@@ -12,7 +14,7 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error) {
 	if !errors.As(err, &ne) {
 		return
 	}
-	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(5 * time.Minute)}
+	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL)}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failures == nil {

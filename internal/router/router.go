@@ -99,6 +99,11 @@ func NewMainEngine() *gin.Engine {
 	r.GET("/api/usage/token", middleware.APIKey(), adapter.UnsupportedBillingUsage)
 
 	r.StaticFS("/static", http.FS(web.FS))
+	r.Match([]string{http.MethodGet, http.MethodHead}, "/favicon.ico", func(c *gin.Context) {
+		c.Header("Cache-Control", "public, max-age=86400")
+		c.Header("Content-Type", "image/svg+xml")
+		c.FileFromFS("/claude.svg", http.FS(web.FS))
+	})
 	r.GET("/", page("index.html"))
 	r.HEAD("/", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")

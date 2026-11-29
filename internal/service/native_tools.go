@@ -104,12 +104,33 @@ func ServerResultType(typ string) bool {
 
 // Claude.ai may include its own sandbox tools even when a completion supplies
 // client schemas. These run upstream and must never be handed to a local tool
-// executor. Exact registered client names take precedence over this list.
+// executor. Exact registered client names take precedence when the upstream
+// omits tool_origin, as older web streams do.
 func webInternalTool(name string) bool {
 	switch name {
 	case "bash_tool", "view", "create_file", "str_replace", "present_files",
-		"artifacts", "repl", "web_search", "web_fetch", "tool_search":
+		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "tool_search":
 		return true
+	}
+	return false
+}
+
+// Claude Code's SubagentHandback terminates the client loop locally. Recognize
+// the registered report-only contract so a generic tool with the same name can
+// still use the usual wait when its schema differs.
+func nativeTerminalClientTool(name string, tools []map[string]any) bool {
+	if name != "SubagentHandback" {
+		return false
+	}
+	for _, tool := range tools {
+		if tool["name"] != name {
+			continue
+		}
+		schema, _ := tool["input_schema"].(map[string]any)
+		properties, _ := schema["properties"].(map[string]any)
+		message, _ := properties["message"].(map[string]any)
+		return schema["type"] == "object" && schema["additionalProperties"] == false &&
+			len(properties) == 1 && message["type"] == "string" && sameJSON(schema["required"], []string{"message"})
 	}
 	return false
 }

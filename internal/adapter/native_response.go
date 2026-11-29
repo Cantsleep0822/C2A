@@ -10,16 +10,37 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"claude2api/internal/utils"
 	"github.com/gin-gonic/gin"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var runNative = func(ctx context.Context, r service.NativeRequest, emit func(service.NativeEvent)) (service.NativeTurn, error) {
 	return service.DefaultNativeManager().Run(ctx, r, emit)
+}
+
+func nativeHTTPStatus(c *gin.Context, ne *service.NativeError) int {
+	// OpenAI clients retry 409 automatically, and gateways can drop the
+	// advisory retry header. An irrecoverable continuation is unprocessable.
+	if ne.Status == http.StatusConflict && c.Request != nil {
+		switch c.Request.URL.Path {
+		case "/v1/chat/completions", "/v1/responses":
+			if ne.Code == "native_session_failed" || ne.Code == "native_session_lost" || ne.Code == "native_result_replayed" {
+				return http.StatusUnprocessableEntity
+			}
+		}
+	}
+	return ne.Status
+}
+
+func nativePermanentError(ne *service.NativeError) bool {
+	return (ne.Status == 409 && ne.Code != "native_session_busy") || ne.Code == "native_protocol_error" ||
+		ne.Code == "native_empty_response" || ne.Code == "native_turn_timeout" || ne.Code == "native_structured_output_invalid"
 }
 
 func nativeAPIError(c *gin.Context, err error) {
@@ -28,7 +49,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	var details map[string]int
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
-		status, code, message = ne.Status, ne.Code, ne.Message
+		status, code, message = nativeHTTPStatus(c, ne), ne.Code, ne.Message
 		typ, retryAfter, details = ne.APIType(), ne.RetryAfter, ne.Details
 	}
 	if retryAfter == 0 && (status == 429 || status == 529) {
@@ -40,7 +61,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	c.Header("X-Native-Error", code)
 	// Both official SDKs retry HTTP 409 by default. A lost session or schema
 	// conflict cannot heal through replay; only concurrent consumption can.
-	if (status == 409 && code != "native_session_busy") || code == "native_protocol_error" || code == "native_empty_response" || code == "native_turn_timeout" {
+	if ne != nil && nativePermanentError(ne) {
 		c.Header("x-should-retry", "false")
 	}
 	payload := gin.H{"type": typ, "code": code, "message": message}
@@ -63,6 +84,10 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var out service.NativeTurn
 	var firstTokenMs int64
 	r, err := prepareNative(c, raw, endpoint, model)
+	var outputSchema *jsonschema.Schema
+	if err == nil {
+		outputSchema, err = prepareNativeJSONOutput(raw, endpoint, &r)
+	}
 	defer func() {
 		c.Set("api_logged", true)
 		logNative(c, raw, endpoint, model, stream, r, out, err, started, firstTokenMs)
@@ -77,6 +102,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
+	if outputSchema != nil {
+		c.Header("X-Structured-Output", "validated-tool")
+	}
 	var wire *nativeOutput
 	var metadata map[string]json.RawMessage
 	var emit func(service.NativeEvent)
@@ -84,6 +112,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		// Start lazily so early validation/upstream failures retain HTTP status.
 		internalBlocks := map[int]bool{}
 		emit = func(e service.NativeEvent) {
+			if outputSchema != nil {
+				return // Publish this response only after validating the whole JSON object.
+			}
 			if e.Type == "ready" {
 				c.Header("X-Native-Session-ID", e.SessionID)
 				return
@@ -116,8 +147,20 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	} else {
 		out, err = runNative(c.Request.Context(), r, nil)
 	}
-	if wire == nil && out.SessionID != "" {
+	if wire == nil && outputSchema == nil && out.SessionID != "" {
 		c.Header("X-Native-Session-ID", out.SessionID)
+	}
+	var usage repository.TextUsage
+	if err == nil {
+		usage = nativeUsage(r, out)
+	}
+	if err == nil && outputSchema != nil {
+		var answer string
+		answer, err = validatedNativeJSONOutput(outputSchema, out)
+		if err == nil {
+			out.StopReason, out.StopSequence, out.Metadata = "end_turn", nil, nil
+			out.Blocks = []service.NativeBlock{{Type: "text", Text: answer}}
+		}
 	}
 	if err != nil {
 		if wire == nil && !c.Writer.Written() {
@@ -130,10 +173,13 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 		return
 	}
-	usage := nativeUsage(r, out)
 	if stream {
 		if wire == nil {
+			firstTokenMs = max(1, time.Since(started).Milliseconds())
 			wire = newNativeOutput(c, endpoint, model)
+		}
+		if outputSchema != nil {
+			wire.completeText(out.Blocks[0])
 		}
 		wire.finish(out, usage, includeUsage)
 		return
@@ -202,7 +248,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.Error = "Native upstream request failed"
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
-			entry.StatusCode, entry.Error = ne.Status, ne.Code+": "+ne.Message
+			entry.StatusCode, entry.Error = nativeHTTPStatus(c, ne), ne.Code+": "+ne.Message
 			if len(ne.Details) > 0 {
 				details, _ := json.Marshal(ne.Details)
 				entry.Error += " (accounts=" + string(details) + ")"
@@ -484,6 +530,20 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 }
 
 func strValue(v any) string { s, _ := v.(string); return s }
+
+func (n *nativeOutput) completeText(b service.NativeBlock) {
+	n.event(service.NativeEvent{Type: "start", Block: service.NativeBlock{Type: "text"}})
+	for text := b.Text; text != ""; {
+		end := min(len(text), 16<<10)
+		for end < len(text) && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		n.event(service.NativeEvent{Type: "delta", Delta: gin.H{"type": "text_delta", "text": text[:end]}})
+		text = text[end:]
+	}
+	n.event(service.NativeEvent{Type: "stop", Block: b})
+}
+
 func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, includeUsage bool) {
 	if n.message != nil {
 		usage := gin.H{"input_tokens": u.InputTokens, "output_tokens": u.OutputTokens + u.ThinkingTokens}
@@ -536,7 +596,7 @@ func (n *nativeOutput) fail(err error) {
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details
 		}
-		if ne.Code == "native_protocol_error" || ne.Code == "native_empty_response" || ne.Code == "native_turn_timeout" || (ne.Status == 409 && ne.Code != "native_session_busy") {
+		if nativePermanentError(ne) {
 			payload["retryable"] = false
 		}
 	}

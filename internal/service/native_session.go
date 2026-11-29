@@ -65,6 +65,7 @@ type nativeSession struct {
 	stream                                    io.ReadCloser
 	events                                    <-chan nativePacket
 	pending                                   map[string]bool
+	terminalToolPending                       bool
 	callIDs                                   []string
 	last                                      time.Time
 	closed                                    bool
@@ -100,6 +101,8 @@ func NewNativeManager(accounts func() []repository.Account, backend func(context
 var nativeManagerMu sync.Mutex
 var defaultNativeManager *NativeManager
 var errNativeTurnDeadline = errors.New("native turn deadline exceeded")
+
+const nativeTerminalToolWait = 45 * time.Second
 
 func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
@@ -162,10 +165,14 @@ func (m *NativeManager) expire(now time.Time) {
 				dead = dead || len(s.pending) > 0
 			default:
 			}
-			if now.Sub(s.last) > m.ttl || dead {
+			idle := now.Sub(s.last)
+			terminal := s.terminalToolPending && idle >= nativeTerminalToolWait
+			if idle > m.ttl || dead || terminal {
 				code, message := "native_session_expired", "Native session exceeded its idle timeout"
 				if dead {
 					code, message = "native_stream_closed", "Upstream connection closed while waiting for tool results"
+				} else if terminal {
+					code, message = "native_terminal_tool_expired", "Claude Code's terminal handoff received no tool result at the gateway"
 				}
 				m.rememberFailure(s, nativeError(409, code, message))
 				m.drop(s)
@@ -520,6 +527,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			m.rememberFailure(s, failure)
 			m.drop(s)
+		} else if r.CloseAfterTurn {
+			m.drop(s)
 		} else if s.events == nil && len(s.pending) == 0 {
 			m.mu.Lock()
 			if s.reserved {
@@ -559,6 +568,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		delete(s.pending, result.ID)
 	}
+	s.terminalToolPending = false
 	if s.events == nil {
 		s.closedBlocks = map[int]string{}
 		if s.nextTools != nil {
@@ -692,13 +702,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				delete(s.closedBlocks, e.Index)
 				b := e.ContentBlock
-				if ServerResultType(b.Type) || b.Type == "tool_result" {
+				if b.Type == "tool_result" || ServerResultType(b.Type) {
 					id, _ := b.Field("tool_use_id").(string)
-					b.WebInternal = s.webCalls[id]
-				}
-				if b.Type == "tool_result" {
-					id, _ := b.Field("tool_use_id").(string)
-					if s.serverCalls[id] == "" || s.managed[s.serverCalls[id]] != nil {
+					serverName := s.serverCalls[id]
+					b.WebInternal = s.webCalls[id] || serverName == "" && b.Field("tool_origin") == "first_party"
+					if b.Type == "tool_result" && !b.WebInternal && (serverName == "" || s.managed[serverName] != nil) {
 						skipped[e.Index] = true
 						continue
 					}
@@ -710,17 +718,23 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if b.ID == "" {
 						return out, nativeProtocolError("missing call ID for tool " + protocolLabel(b.Name))
 					}
-					known := false
+					if b.Name == "" {
+						return out, nativeProtocolError("tool call is missing its name")
+					}
+					known, client := false, false
 					for _, tool := range s.tools {
 						if tool["name"] == b.Name {
 							known = true
+							typ, _ := tool["type"].(string)
+							_, server := BuiltinToolKind(typ)
+							client = !server
+							break
 						}
 					}
-					if ServerToolName(s.tools, b.Name) {
-						known = true
+					firstParty := b.Field("tool_origin") == "first_party"
+					if (!client || firstParty || b.Type == "server_tool_use") && ServerToolName(s.tools, b.Name) {
 						b.Type = "server_tool_use"
-					}
-					if !known && webInternalTool(b.Name) {
+					} else if firstParty || !known && webInternalTool(b.Name) {
 						b.Type, b.WebInternal = "server_tool_use", true
 						if s.webCalls == nil {
 							s.webCalls = map[string]bool{}
@@ -741,7 +755,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						return out, nativeProtocolError("unregistered tool " + protocolLabel(b.Name) + " (call ID present); client tools must match the registered name exactly")
 					}
 					b.Freeform = s.freeform[b.Name]
-					if handler := s.managed[b.Name]; handler != nil {
+					if handler := s.managed[b.Name]; b.Type == "tool_use" && handler != nil {
 						b.InternalName = b.Name
 						b.Type, b.Name = "mcp_tool_use", handler.ToolName()
 						b.Set("server_name", handler.ServerName())
@@ -764,7 +778,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				indexes[e.Index] = len(out.Blocks)
 				partial[len(out.Blocks)] = &strings.Builder{}
 				out.Blocks = append(out.Blocks, b)
-				if emit != nil && b.Type != "tool_use" {
+				if emit != nil && b.Type != "tool_use" && !b.WebInternal {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
 				}
 			case "content_block_delta":
@@ -798,7 +812,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 					continue
 				}
-				if emit != nil && b.Type != "tool_use" {
+				if emit != nil && b.Type != "tool_use" && !b.WebInternal {
 					emit(NativeEvent{Type: "delta", Index: i, Delta: delta})
 				}
 			case "content_block_stop":
@@ -836,9 +850,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
 						}
 						s.pending[b.ID] = true
+						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools)
 					}
 				}
-				if emit != nil {
+				if emit != nil && !b.WebInternal {
 					if b.Type == "tool_use" {
 						// Emit only validated complete calls. Some proxy clients act
 						// on an early tool ID even when the remaining stream fails.

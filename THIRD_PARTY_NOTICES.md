@@ -1,5 +1,7 @@
 # 上游与许可证
 
+Go 网关使用 [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema/tree/v6.0.3) `v6.0.3` 校验独立 JSON 输出。Apache-2.0 许可证见 [licenses/jsonschema-APACHE-2.0.txt](licenses/jsonschema-APACHE-2.0.txt)。
+
 Docker 镜像另包含 [Cloudflare cloudflared](https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2) `2026.11.2`，直接从官方 `cloudflare/cloudflared:2026.11.2` 镜像复制原始可执行文件，未修改其源码。Apache-2.0 许可见 [licenses/cloudflared-APACHE-2.0.txt](licenses/cloudflared-APACHE-2.0.txt)。由本项目启动为独立进程，未链接进 Go 网关；只有提供隧道令牌时才启动。
 
 后台现在随二进制打包以下 MIT 前端依赖，不在浏览器中依赖第三方 CDN：Tom Select 2.6.2、Chart.js 4.6.1、marked 18.1.2。原许可证分别保存在 `licenses/tom-select-MIT.txt`、`licenses/chart.js-MIT.txt`、`licenses/marked-MIT.txt`。资源来自 npm 官方注册表，已核对包的 SHA-512 integrity；版本、下载来源和文件 SHA-256 见 `web/vendor/manifest.json`。

@@ -1,13 +1,13 @@
 # 工具配置与兼容范围
 
-版本 `v1.3.8-native.10`。本版本根据真实网关日志、镜像历史和 Claude Code 本机记录修复原生协议通路；新代码通过本地协议测试，尚未部署到线上重新验收。配置被网关接受、通过本地协议测试、在真实上游执行成功，是三个不同状态。
+版本 `v1.3.10-native.12`。修复依据来自真实网关日志、镜像历史和 Claude Code 本机记录。新代码通过本地协议测试，实际账号的工具支持范围由线上上游决定。
 
 ## 支持清单
 
 | 工具 | 当前实现 | 执行位置与限制 |
 | --- | --- | --- |
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
-| 网页内部 `tool_search` | 不在注册表中时作为已识别的上游工具消费；结果不会变成客户端定义 | 原会话继续读取，随后仅交付已注册的客户端工具；同名客户端工具优先 |
+| 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
 | `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 官方描述符和延迟加载参数保留，服务端调用/结果保持关联 | 识别和本地回归通过；真实网页支持范围由上游决定，未添加提示词模拟搜索 |
 | `web_search_YYYYMMDD` / `web_search_v0` | 转换为网页 `web_search_v0`，PUT 会话 `enabled_web_search: true`，保持完成流 | Claude 云端；版本间动态过滤等语义不能据此视为等价 |
 | `web_fetch_YYYYMMDD` | 描述符、参数、调用、结果、引用透传 | Claude 云端；尚未证实官方类型是否可直接用于当前网页接口 |
@@ -19,6 +19,7 @@
 | OpenAI `code_interpreter` | 自动容器配置转为 `code_execution_20250825` | 不接受 OpenAI 容器 ID、Files ID、内存／网络配置 |
 | 远程 `mcp` / `mcp_servers`＋`mcp_toolset` | 网关发现工具、传入 JSON schema、执行远程调用并回传结果 | 网关桥接；不是 Claude 官方 MCP Connector；仅 Streamable HTTP |
 | OpenAI `custom` 自由文本工具 | 使用 `{input: string}` 结构化函数桥接，输出还原 `custom_tool_call` | 不是原生自由文本解码；输入完整后交付，不逐字流式解码 JSON 字符串 |
+| 独立 JSON 对象输出 | `response_format`、`text.format` 和 `output_config.format` 转为结构化原生工具 schema，校验整份 JSON 后返回文本 | 支持自包含对象 JSON Schema。上游没有验证过语法约束解码，格式错误返回 `native_structured_output_invalid`。组合客户端工具或已有原生会话的请求暂不支持 |
 | Grammar/Lark/正则约束 | 明确拒绝 | 没有上游解码约束实现 |
 | OpenAI `file_search`、`vector_store_ids` | 明确拒绝 | 需要独立检索后端；可接入提供检索功能的 MCP 服务 |
 
@@ -40,7 +41,9 @@ Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工
 
 后台调用详情的工具会话 ID、网页会话链接和本轮结束原因可将 API 请求与镜像历史对应。旧日志未记录这些字段，无法追补；若启用了完成后删除网页会话，历史链接也可能已失效。
 
-`native.9` 增加只读会话页，直接读取已有工具输入、结果及失败详情，避免打开完整镜像聊天时附带自动续接请求。永久失败后，在当前进程中按 API 密钥隔离保留五分钟的有界错误记录；后续回传返回 `native_session_failed` 和原始错误类别，不重新执行工具。原连接已丢失且没有记录时仍返回 `native_session_lost`。
+只读会话页直接读取已有工具输入、结果及失败详情。网关在当前进程中按 API 密钥保留 15 分钟的失败原因。后续回传返回 `native_session_failed` 或 `native_session_lost`，两个 OpenAI 接口用 422 表示此类永久错误，Anthropic Messages 保留 409。
+
+Claude Code 的 `SubagentHandback` 在本地向父代理交付最终报告后可能直接结束子代理循环。网关照常交付调用，并继续接收实际回执。45 秒无回执后，下一次会话清理会停止对应的上游生成并释放占用。云端工具和普通客户端工具继续使用各自的常规等待期限。
 
 ## Claude 服务端工具示例
 

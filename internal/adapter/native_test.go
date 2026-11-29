@@ -160,6 +160,29 @@ func TestNativeSDKDoesNotRetryPermanentConflict(t *testing.T) {
 	}
 }
 
+func TestNativeOpenAIStatusSeparatesUnrecoverableAndBusySessions(t *testing.T) {
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+		for _, tc := range []struct {
+			code   string
+			status int
+			retry  string
+		}{
+			{"native_session_failed", 422, "false"},
+			{"native_session_lost", 422, "false"},
+			{"native_result_replayed", 422, "false"},
+			{"native_session_busy", 409, ""},
+		} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			nativeAPIError(c, &service.NativeError{Status: 409, Code: tc.code, Message: "diagnosis"})
+			if w.Code != tc.status || w.Header().Get("x-should-retry") != tc.retry || w.Header().Get("X-Native-Error") != tc.code {
+				t.Fatalf("wrong status or retry classification for %s: %d %v", tc.code, w.Code, w.Header())
+			}
+		}
+	}
+}
+
 // Run the real manager, HTTP handler and official SDK against a live pipe.
 // The simulated website refuses to finish until the client's result arrives.
 type discoveryBackend struct {

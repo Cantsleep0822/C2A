@@ -1,6 +1,6 @@
 # Render + Turso + Cloudflare Tunnel 完整部署教程
 
-适用版本：`v1.3.9-native.11`。本教程包含数据库、Render 服务、Cloudflare Tunnel、自有域名、客户端和验收的完整步骤。已有 Render + Turso 的部署可直接沿用数据库和服务，从第 2 步创建隧道，在第 3 步补充变量并重新构建，然后继续配置域名。无需重建数据库、更换有效 sessionKey 或增加数据库迁移。
+适用版本为 `v1.3.10-native.12`。本教程包含数据库、Render 服务、Cloudflare Tunnel、自有域名、客户端和验收的完整步骤。已有 Render + Turso 的部署可直接沿用数据库和服务，从第 2 步创建隧道，在第 3 步补充变量并重新构建，然后继续配置域名。无需重建数据库、更换有效 sessionKey 或增加数据库迁移。
 
 此前确认的 Render 入口 WAF 误拦截通过增加隧道入口来处理：同一容器启动 cloudflared，自有域名经隧道直接回源本地 Go 服务。请求链路如下：
 
