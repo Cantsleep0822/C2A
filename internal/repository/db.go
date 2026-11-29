@@ -80,7 +80,7 @@ func initDatabase(dialect gorm.Dialector, remote *sql.DB) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := conn.WithContext(ctx).AutoMigrate(&Account{}, &APIKey{}, &APILog{}, &UsageRecord{}, &AppSetting{}); err != nil {
+	if err := conn.WithContext(ctx).AutoMigrate(&Account{}, &APIKey{}, &APILog{}, &UsageRecord{}, &AppSetting{}, &NativeContinuation{}); err != nil {
 		if sqlDB, e := conn.DB(); e == nil {
 			sqlDB.Close()
 		}

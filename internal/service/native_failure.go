@@ -40,10 +40,14 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error) {
 }
 
 // Called under m.mu. The owner is part of the key to preserve tenant isolation.
-func (m *NativeManager) previousFailure(owner, kind, id string) error {
+func (m *NativeManager) previousFailure(owner, kind, id string, result bool) error {
 	f, ok := m.failures[owner+"\x00"+kind+"\x00"+id]
 	if !ok || time.Now().After(f.expires) {
 		return nil
 	}
-	return nativeError(409, "native_session_failed", "The original native stream was closed after "+f.code+": "+f.message+". Repeating this tool result cannot restore it; start a new conversation.")
+	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."
+	if result {
+		message = "The original native stream was closed after " + f.code + ": " + f.message + ". Repeating this tool result cannot restore it; start a new conversation."
+	}
+	return nativeError(409, "native_session_failed", message)
 }

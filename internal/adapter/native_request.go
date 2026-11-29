@@ -188,6 +188,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		_ = json.Unmarshal(raw, &req)
 		messages, images = normalizeAnthropicNativeMessages(req.Messages)
 		r.System, _ = flattenContent(req.System)
+		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
 		// Claude Code adds a changing transport/billing header to the system
 		// blocks. It is not an instruction or part of session identity.
 		lines := strings.Split(r.System, "\n")
@@ -207,13 +208,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		_ = json.Unmarshal(raw, &req)
 		messages, images = normalizeResponseInput(req.Input)
 		r.System = req.Instructions
-	}
-	r.Results, r.ResultContext, err = nativeResults(body, endpoint)
-	if err != nil {
-		return r, err
+		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
 	}
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
+			r.SystemProvided = true
 			if r.System != "" {
 				r.System += "\n\n"
 			}
@@ -229,6 +228,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	if id := serverHistoryID(body, endpoint); id != "" && r.HistoryID == "" {
 		r.HistoryID = id
 		r.HasToolHistory = true
+	}
+	claudeCode := strings.Contains(r.System, "You are Claude Code, Anthropic's official CLI for Claude.")
+	r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
+	if err != nil {
+		return r, err
 	}
 	if len(r.Results) > 0 {
 		for _, result := range r.Results {

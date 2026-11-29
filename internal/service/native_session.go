@@ -30,6 +30,7 @@ type NativeManager struct {
 	cooldown      map[string]time.Time
 	accounts      func(context.Context) ([]repository.Account, error)
 	backend       func(context.Context, string, string) (NativeBackend, error)
+	resumeBackend func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions   int
 	ttl           time.Duration
 	stop          chan struct{}
@@ -67,6 +68,9 @@ type nativeSession struct {
 	pending                                   map[string]bool
 	terminalToolPending                       bool
 	callIDs                                   []string
+	lastClientCall, lastServerCall            string
+	completed                                 *repository.NativeContinuation
+	restored, parentKnown                     bool
 	last                                      time.Time
 	closed                                    bool
 	opening                                   bool
@@ -111,6 +115,7 @@ func DefaultNativeManager() *NativeManager {
 		defaultNativeManager = NewNativeManager(repository.LoadAccounts, newNativeBackend)
 		defaultNativeManager.accounts = repository.LoadAccountsContext
 		defaultNativeManager.refreshModels = refreshNativeModels
+		defaultNativeManager.resumeBackend = resumeNativeBackend
 	}
 	return defaultNativeManager
 }
@@ -174,7 +179,9 @@ func (m *NativeManager) expire(now time.Time) {
 				} else if terminal {
 					code, message = "native_terminal_tool_expired", "Claude Code's terminal handoff received no tool result at the gateway"
 				}
-				m.rememberFailure(s, nativeError(409, code, message))
+				if s.events != nil || s.paused {
+					m.rememberFailure(s, nativeError(409, code, message))
+				}
 				m.drop(s)
 			}
 			s.mu.Unlock()
@@ -187,12 +194,8 @@ func (m *NativeManager) drop(s *nativeSession) {
 		return
 	}
 	s.closed = true
-	if s.cancel != nil {
-		s.cancel()
-	}
-	if s.stream != nil {
-		s.stream.Close()
-	}
+	active := s.events != nil || s.opening
+	s.closeStream()
 	m.mu.Lock()
 	delete(m.sessions, s.id)
 	if s.reserved {
@@ -211,12 +214,12 @@ func (m *NativeManager) drop(s *nativeSession) {
 	m.notifyCapacity()
 	m.mu.Unlock()
 	if s.backend != nil {
-		backend, active := s.backend, s.events != nil || s.opening
+		backend := s.backend
 		go func() {
 			defer m.cleanup.Done()
 			// Closing SSE alone does not stop the web generation: otherwise it
 			// keeps waiting four minutes per tool and mirror completions conflict.
-			if aborter, ok := backend.(interface{ Abort(context.Context) error }); ok && active {
+			if aborter, ok := backend.(nativeCompletionAborter); ok && active {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				if err := aborter.Abort(ctx); err != nil {
 					slog.Warn("[native] upstream stop could not be confirmed", "session", s.id)
@@ -225,6 +228,33 @@ func (m *NativeManager) drop(s *nativeSession) {
 			}
 			backend.Close()
 		}()
+	}
+}
+
+type nativeCompletionAborter interface {
+	Abort(context.Context) error
+}
+
+func (s *nativeSession) closeStream() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.stream != nil {
+		s.stream.Close()
+	}
+	s.stream, s.events, s.cancel, s.streamContext, s.readerDone = nil, nil, nil, nil, nil
+}
+
+func (m *NativeManager) releaseCompletion(s *nativeSession) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s.reserved {
+		m.busy[s.account]--
+		if m.busy[s.account] == 0 {
+			delete(m.busy, s.account)
+		}
+		s.reserved = false
+		m.notifyCapacity()
 	}
 }
 
@@ -265,6 +295,11 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 		m.mu.Unlock()
 		s, err := m.tryLocate(r, accounts)
 		var ne *NativeError
+		if errors.As(err, &ne) && ne.Code == "native_session_lost" {
+			if restored, restoreErr := m.restoreCompleted(ctx, r); restored != nil || restoreErr != nil {
+				s, err = restored, restoreErr
+			}
+		}
 		if !errors.As(err, &ne) || (ne.Code != "native_accounts_busy" && ne.Code != "native_capacity") || m.waitTimeout <= 0 {
 			return s, err
 		}
@@ -292,16 +327,16 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if id == "" && len(r.Results) == 0 && r.HistoryID != "" {
 		id = m.calls[r.Owner+"\x00"+r.HistoryID]
 		if id == "" {
-			if failure := m.previousFailure(r.Owner, "call", r.HistoryID); failure != nil {
+			if failure := m.previousFailure(r.Owner, "call", r.HistoryID, false); failure != nil {
 				return nil, failure
 			}
-			return nil, nativeError(409, "native_session_lost", "Native session for tool history is unavailable; start a new conversation")
+			return nil, nativeError(409, "native_session_lost", "No retained native conversation matches this tool history; start a new conversation")
 		}
 	}
 	for _, result := range r.Results {
 		found := m.calls[r.Owner+"\x00"+result.ID]
 		if found == "" {
-			if failure := m.previousFailure(r.Owner, "call", result.ID); failure != nil {
+			if failure := m.previousFailure(r.Owner, "call", result.ID, true); failure != nil {
 				return nil, failure
 			}
 		}
@@ -313,7 +348,7 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if id != "" {
 		s := m.sessions[id]
 		if s == nil || s.owner != r.Owner {
-			if failure := m.previousFailure(r.Owner, "session", id); failure != nil {
+			if failure := m.previousFailure(r.Owner, "session", id, len(r.Results) > 0); failure != nil {
 				return nil, failure
 			}
 			return nil, nativeError(409, "native_session_lost", "Native session is unavailable; start a new conversation")
@@ -460,11 +495,18 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if r.ContainerID != "" {
 		var container struct{ ID string }
 		_ = json.Unmarshal(s.metadata["container"], &container)
+		if s.restored && s.completed != nil {
+			container.ID = s.completed.ContainerID
+		}
 		if container.ID != r.ContainerID {
 			return out, nativeError(409, "native_container_mismatch", "Container must belong to the original native session")
 		}
 	}
 	toolsProvided := r.ToolsProvided || r.Tools != nil
+	systemProvided := r.SystemProvided || r.System != ""
+	if s.restored && ((s.completed.HasTools && !toolsProvided) || (s.completed.HasSystem && !systemProvided)) {
+		return out, nativeError(400, "native_resume_configuration_required", "Resend the tools and system instructions when reopening this retained conversation")
+	}
 	if s.events != nil && toolsProvided {
 		if !compatibleNativeTools(s.tools, r.Tools) {
 			return out, nativeError(409, "native_session_mismatch", "Cannot remove or change an active tool schema while the upstream completion is waiting; return results with the existing tools, then change tools on the next user turn")
@@ -481,7 +523,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 		}
 	}
-	if s.events != nil && r.System != "" && r.System != s.system {
+	if s.events != nil && systemProvided && r.System != s.system {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change system instructions inside a native session")
 	}
 	if len(s.pending) > 0 {
@@ -498,8 +540,21 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	} else if len(r.Results) > 0 {
 		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
 	}
-	if toolsProvided {
-		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
+	if s.events == nil && r.Text == "" && len(r.Images) == 0 && !r.Continue {
+		return out, nativeError(400, "invalid_request_error", "A user message is required")
+	}
+	var terminalAborter nativeCompletionAborter
+	if s.terminalToolPending && len(r.Results) == 1 && !r.Results[0].IsError && r.ResultFollowup != "" {
+		var ok bool
+		terminalAborter, ok = s.backend.(nativeCompletionAborter)
+		if !ok || !s.parentKnown {
+			return out, nativeProtocolError("missing completion identity for terminal tool follow-up")
+		}
+	} else if r.ResultFollowup != "" {
+		if r.ResultContext != "" {
+			r.ResultContext += "\n\n"
+		}
+		r.ResultContext += r.ResultFollowup
 	}
 	defer func() {
 		s.last = time.Now()
@@ -508,7 +563,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
 				return
 			}
-			if ctx.Err() == nil && errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
+			if ctx.Err() == nil && errors.As(err, &ne) && ne.Code != "native_continuation_database_unavailable" &&
+				(ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
 				delay := ne.RetryAfter
 				if delay <= 0 {
 					delay = 60
@@ -521,6 +577,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.cooldown[s.account] = time.Now().Add(time.Duration(delay) * time.Second)
 				m.mu.Unlock()
 			}
+			if s.completed != nil {
+				m.releaseCompletion(s)
+				return
+			}
 			failure := err
 			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
 				failure = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
@@ -530,16 +590,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		} else if r.CloseAfterTurn {
 			m.drop(s)
 		} else if s.events == nil && len(s.pending) == 0 {
-			m.mu.Lock()
-			if s.reserved {
-				m.busy[s.account]--
-				if m.busy[s.account] == 0 {
-					delete(m.busy, s.account)
-				}
-				s.reserved = false
-				m.notifyCapacity()
+			m.releaseCompletion(s)
+			if !s.paused {
+				m.saveCompleted(ctx, s)
 			}
-			m.mu.Unlock()
 		}
 	}()
 	if !s.reserved {
@@ -554,10 +608,22 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		m.mu.Unlock()
 	}
 	if s.backend == nil {
-		s.backend, err = m.backend(ctx, s.account, s.model)
+		if s.restored {
+			s.backend, err = m.resumeBackend(ctx, s.completed)
+		} else {
+			s.backend, err = m.backend(ctx, s.account, s.model)
+		}
 		if err != nil {
 			return out, err
 		}
+	}
+	completed := s.completed
+	if err = m.claimCompleted(ctx, s); err != nil {
+		return out, err
+	}
+	previousTools := s.nextTools
+	if toolsProvided {
+		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
 	}
 	for i, result := range r.Results {
 		if i == len(r.Results)-1 && r.ResultContext != "" {
@@ -569,22 +635,31 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		delete(s.pending, result.ID)
 	}
 	s.terminalToolPending = false
+	if terminalAborter != nil {
+		// Claude Code already finished this run locally. Submit the real
+		// receipt above, then end this generation before opening the next
+		// user turn so the coordinator's message retains its role.
+		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = terminalAborter.Abort(stopCtx)
+		cancel()
+		if err != nil {
+			return out, err
+		}
+		s.closeStream()
+		r.Text = r.ResultFollowup
+		r.Results, r.ResultContext, r.ResultFollowup = nil, "", ""
+		if !r.Thinking.Explicit {
+			r.Thinking = s.thinking
+		}
+	}
 	if s.events == nil {
-		s.closedBlocks = map[int]string{}
-		if s.nextTools != nil {
-			s.tools, s.managed, s.freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
-			s.nextTools = nil
-		}
-		if r.System != "" {
-			s.system = r.System
-		}
-		s.thinking = r.Thinking
-		if r.Text == "" && len(r.Images) == 0 && !r.Continue {
-			return out, nativeError(400, "invalid_request_error", "A user message is required")
-		}
-		s.paused = false
 		r.Tools = s.tools
-		r.System = s.system
+		if s.nextTools != nil {
+			r.Tools = s.nextTools.tools
+		}
+		if !systemProvided {
+			r.System = s.system
+		}
 		streamCtx, cancel := context.WithCancel(context.Background())
 		s.cancel = cancel
 		s.streamContext = streamCtx
@@ -598,8 +673,36 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			return out, nativeError(499, "request_cancelled", "Request cancelled while connecting to Claude.ai")
 		}
 		if err != nil {
+			var upstream *NativeError
+			if completed != nil && errors.As(err, &upstream) {
+				switch upstream.Code {
+				case "upstream_rate_limited", "upstream_overloaded":
+					// An explicit rejection did not open a generation.
+					s.opening = false
+					s.closeStream()
+					s.completed = completed
+					s.nextTools = previousTools
+					if saveErr := repository.SaveNativeContinuation(context.WithoutCancel(ctx), completed); saveErr != nil {
+						slog.Warn("[native] rejected turn's continuation could not be saved", "session", s.id)
+					}
+				default:
+					if upstream.Status == 404 {
+						return out, nativeError(409, "native_session_lost", "The original retained conversation is no longer available upstream")
+					}
+				}
+			}
 			return out, err
 		}
+		s.closedBlocks = map[int]string{}
+		if !r.Continue {
+			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
+		}
+		if s.nextTools != nil {
+			s.tools, s.managed, s.freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
+			s.nextTools = nil
+		}
+		s.system, s.thinking, s.paused = r.System, r.Thinking, false
+		s.restored, s.parentKnown = false, false
 		done := make(chan struct{})
 		s.readerDone = done
 		s.events = readNativeEvents(streamCtx, s.stream, done)
@@ -676,6 +779,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 			case "message_start":
 				if e.Message.UUID != "" {
 					s.parent = e.Message.UUID
+					s.parentKnown = true
 				}
 				if len(e.Message.Container) > 0 {
 					out.Metadata["container"] = e.Message.Container
@@ -851,6 +955,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						}
 						s.pending[b.ID] = true
 						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools)
+						s.lastClientCall = b.ID
+					} else if !b.WebInternal {
+						s.lastServerCall = b.ID
 					}
 				}
 				if emit != nil && !b.WebInternal {
@@ -936,11 +1043,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				if out.StopReason == "end_turn" && !nativeHasAnswer(out.Blocks) {
 					return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content; upstream thinking and web sandbox activity are available in diagnostic logs")
 				}
-				s.cancel()
 				s.paused = out.StopReason == "pause_turn"
-				s.stream.Close()
-				s.stream = nil
-				s.events = nil
+				s.closeStream()
 				return out, nil
 			}
 		}
@@ -1060,13 +1164,30 @@ func (m *NativeManager) Cancel(owner, id string) error {
 	m.mu.Lock()
 	s := m.sessions[id]
 	m.mu.Unlock()
-	if s == nil || s.owner != owner {
+	if s == nil {
+		if m.resumeBackend != nil {
+			removed, err := repository.RemoveNativeContinuation(context.Background(), owner, id, "")
+			if err != nil {
+				return nativeContinuationDatabaseError()
+			}
+			if removed {
+				return nil
+			}
+		}
+		return nativeError(404, "native_session_not_found", "Native session not found")
+	}
+	if s.owner != owner {
 		return nativeError(404, "native_session_not_found", "Native session not found")
 	}
 	if !s.mu.TryLock() {
 		return nativeError(409, "native_session_busy", "Cancel the active HTTP request before deleting its session")
 	}
 	defer s.mu.Unlock()
+	if s.completed != nil {
+		if _, err := repository.RemoveNativeContinuation(context.Background(), owner, id, ""); err != nil {
+			return nativeContinuationDatabaseError()
+		}
+	}
 	m.drop(s)
 	return nil
 }

@@ -15,9 +15,9 @@ type NativeRequest struct {
 	Owner, Model, ResumeID, HistoryID, Text, System string
 	Images                                          []string
 	Tools                                           []map[string]any
-	ToolsProvided                                   bool
+	ToolsProvided, SystemProvided                   bool
 	Results                                         []NativeResult
-	ResultContext                                   string
+	ResultContext, ResultFollowup                   string
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        map[string]bool
@@ -36,7 +36,7 @@ type NativeResult struct {
 	Type    string `json:"type"`
 	ID      string `json:"tool_use_id"`
 	Content any    `json:"content"`
-	IsError bool   `json:"is_error,omitempty"`
+	IsError bool   `json:"is_error"`
 }
 
 type NativeBlock struct {

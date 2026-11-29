@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
 	"claude2api/internal/config"
+	"claude2api/internal/repository"
 	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/google/uuid"
@@ -28,6 +30,20 @@ type claudeNativeBackend struct {
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
+
+func (b *claudeNativeBackend) retainedConversation() (string, string, []string) {
+	if b.deleteChat {
+		return "", "", nil
+	}
+	var enabled []string
+	for name, setting := range b.toolSettings {
+		if setting == true {
+			enabled = append(enabled, name)
+		}
+	}
+	slices.Sort(enabled)
+	return b.conversation, b.client.orgUUID, enabled
+}
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
 	b.completionID = ""
@@ -214,6 +230,14 @@ func (b *claudeNativeBackend) Abort(ctx context.Context) error {
 }
 
 func newNativeBackend(ctx context.Context, accountID, model string) (NativeBackend, error) {
+	return connectNativeBackend(ctx, accountID, model, nil)
+}
+
+func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuation) (NativeBackend, error) {
+	return connectNativeBackend(ctx, state.Account, state.Model, state)
+}
+
+func connectNativeBackend(ctx context.Context, accountID, model string, saved *repository.NativeContinuation) (NativeBackend, error) {
 	account, accountErr := AccountByEmailContext(ctx, accountID)
 	if accountErr != nil {
 		return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read the selected account from the database", RetryAfter: 5}
@@ -221,9 +245,13 @@ func newNativeBackend(ctx context.Context, accountID, model string) (NativeBacke
 	if account == nil {
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
+	cfg := config.Get()
+	if saved != nil && (cfg.ChatDelete || (account.OrgUUID != "" && account.OrgUUID != saved.OrganizationID)) {
+		return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
+	}
 	// NativeManager owns per-turn deadlines and cancellation. A client-wide
 	// timeout would include every local tool execution across the whole stream.
-	client := newClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, 0, account.OrgUUID)
+	client := newClaudeAI(SessionKey(account), cfg.Proxy, account.Email, 0, account.OrgUUID)
 	setupCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	client.requestContext = setupCtx
 	initialized := false
@@ -242,10 +270,23 @@ func newNativeBackend(ctx context.Context, accountID, model string) (NativeBacke
 			return nil, nativeSetupError(err, "organization lookup")
 		}
 	}
-	conv, err := client.CreateConversation(CanonicalModel(model), true)
-	if err != nil {
-		return nil, nativeSetupError(err, "conversation creation")
+	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
+	if saved != nil {
+		if _, err := uuid.Parse(saved.ConversationID); err != nil || client.orgUUID != saved.OrganizationID {
+			return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
+		}
+		backend.conversation = saved.ConversationID
+		backend.toolSettings = make(map[string]any, len(saved.EnabledSettings))
+		for _, name := range saved.EnabledSettings {
+			backend.toolSettings[name] = true
+		}
+	} else {
+		conv, err := client.CreateConversation(CanonicalModel(model), true)
+		if err != nil {
+			return nil, nativeSetupError(err, "conversation creation")
+		}
+		backend.conversation = conv
 	}
 	initialized = true
-	return &claudeNativeBackend{client: client, conversation: conv, deleteChat: config.Get().ChatDelete}, nil
+	return backend, nil
 }

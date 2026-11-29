@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.10-native.12` 修复镜像图标 401、Claude Code 原生工具续接及独立 JSON 输出。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本 `v1.3.11-native.13` 修复已完成会话的空闲追问、Claude Code 子代理恢复时的消息边界和工具错误标志。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -43,15 +43,15 @@ python scripts/verify_native.py --stream
 
 ## 能力边界
 
-- 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片；不承诺同轮并行批次。`tool_choice` 目前只接受 `auto`，不支持严格 schema 强制约束或 JSON 结构化输出格式，相关请求明确拒绝。服务端工具会继续读取同一条上游连接。
+- 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片。同轮交付以单个调用为单位，`tool_choice` 接受 `auto`。独立 JSON 对象输出使用结构化工具和本地 schema 校验。服务端工具会继续读取同一条上游连接。
 - 工具结果回传时允许新增工具、调整顺序与描述/缓存提示；新增定义在下一次上游 completion 生效。当前 completion 的 schema 和执行器保持原定义，删除或改变它们仍明确报错。新 completion 可替换或清空工具集合；省略 `tools` 继承保存的配置，显式 `[]` 清空。
 - 搜索已实现网页 `web_search_v0` 与会话开关转换；抓取和代码执行目前是版本化描述符透传加结果处理，是否需要其他网页配置仍待实测。可在部署环境中提供经验证的类型、会话设置和子工具名覆盖。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
-- 支持 API 请求结果中的原始调用 ID 自动续接。自定义客户端可额外携带响应头提供的 `X-Native-Session-ID`，在同一网页会话内继续普通用户消息。
+- 原始调用 ID 自动定位待回传结果。普通追问可使用历史中最近的工具 ID，或带上响应头提供的 `X-Native-Session-ID`。关闭自动删会话后，从空闲回收或重启中恢复也会继续使用原网页会话。
 - system 通过网页 `personalized_styles.prompt` 与首轮显式指令上下文传递，不创建 `context.txt`；网页协议无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 409，不将其转成提示词模拟。
-- 工具结果支持同轮附加文本和连续用户消息（包括 Claude Code 的尾随提醒）。网页续接只有 `/tool_result`，附加文本作为有标签的内容块追加到最后一个结果，并返回 `X-Tool-Compatibility: gateway-bridge`；结果 ID、原内容和 `is_error` 保留。附加图片/文档目前明确拒绝，结果内部的多模态块仍保留。
-- 已知网页沙箱工具留在上游处理，调用与结果仅保留在诊断记录；客户端同名工具优先按注册定义交付。客户端文件任务增加执行环境说明，但不能保证网页模型完全忽略自身沙箱技能。
-- 连接只在当前进程有效，Turso 保存持久数据，不保存或恢复 TCP/SSE 连接。每次 API 生成最多 20 分钟，已成功交付工具后保持上游连接，下一次回传重新计时；空闲会话 5 分钟清理。上游客户端工具等待期限仍独立存在（本次网页记录为 4 分钟）。完成任务可主动 DELETE 会话释放账号。
+- 工具结果的 ID、内容和显式 `is_error` 保持结构化。同轮附加文字以带标签的内容块提交，Claude Code 在成功交接后发来的独立消息会作为新用户轮次处理。结果内部的多模态块保留。
+- 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
+- 每次 API 生成最多 20 分钟，上游待回传流的空闲回收期限为 5 分钟，并受上游自身等待期限约束。已完成回合释放生成名额；开启保留网页会话时，SQLite/Turso 保存续接位置。冷恢复时重新发送已使用的工具定义和 system 指令。主动 DELETE 会话会撤销续接绑定。
 - Token 数是本地估算；未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
 - `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 
