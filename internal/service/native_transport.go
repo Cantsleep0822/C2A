@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/http"
+	"strconv"
 	"time"
 
 	"claude2api/internal/config"
@@ -134,7 +136,15 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
-		return nil, upstreamRejection(resp.StatusCode, action)
+		rejection := upstreamRejection(resp.StatusCode, action)
+		if failure, ok := rejection.(*NativeError); ok {
+			if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
+				failure.RetryAfter = min(seconds, 86400)
+			} else if until, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && until.After(time.Now()) {
+				failure.RetryAfter = min(86400, max(1, int(time.Until(until).Seconds()+0.999)))
+			}
+		}
+		return nil, rejection
 	}
 	if stream {
 		if header := resp.Header.Get("Content-Type"); header != "" {

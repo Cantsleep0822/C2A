@@ -33,11 +33,30 @@ type APILog struct {
 }
 
 func GetAPILog(id int64) (APILog, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var out APILog
-	if db.First(&out, id).Error != nil {
+	if db.WithContext(ctx).First(&out, id).Error != nil {
 		return APILog{}, false
 	}
 	return out, true
+}
+
+func LoadAPILogs(parent context.Context, limit, offset int) ([]APILog, int64, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	if limit <= 0 {
+		limit = 50
+	}
+	limit = min(limit, 200)
+	logs := []APILog{}
+	var total int64
+	conn := db.WithContext(ctx)
+	if err := conn.Model(&APILog{}).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	err := conn.Omit("Request", "Response").Order("id DESC").Limit(limit).Offset(max(0, offset)).Find(&logs).Error
+	return logs, total, err
 }
 
 // InsertAPILog 写入调用日志。
@@ -58,6 +77,9 @@ func InsertAPILog(l APILog) {
 
 // ListAPILogs 返回调用日志。
 func ListAPILogs(limit, offset int) []APILog {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	if limit <= 0 {
 		limit = 50
 	}
@@ -73,6 +95,9 @@ func ListAPILogs(limit, offset int) []APILog {
 
 // CountAPILogs 返回日志数。
 func CountAPILogs() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	var n int64
 	if err := db.Model(&APILog{}).Count(&n).Error; err != nil {
 		return 0
@@ -81,10 +106,16 @@ func CountAPILogs() int {
 }
 
 func DeleteAPILogs(ids []int64) int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	return db.Delete(&APILog{}, ids).RowsAffected
 }
 
 func TrimAPILogs(keep int) int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	if keep == 0 {
 		return db.Where("id > 0").Delete(&APILog{}).RowsAffected
 	}

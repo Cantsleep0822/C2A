@@ -62,7 +62,7 @@ func upstreamRejection(status int, stage string) error {
 	case 429:
 		code = "upstream_rate_limited"
 		message += "; account quota or upstream rate limit reached"
-	case 529:
+	case 503, 529:
 		code = "upstream_overloaded"
 		message += "; retry shortly"
 	}

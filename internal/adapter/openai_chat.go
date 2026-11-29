@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -12,11 +13,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func availableModels() []gin.H {
+func availableModels(ctx context.Context) ([]gin.H, error) {
 	now := time.Now().Unix()
 	data := make([]gin.H, 0)
 	seen := map[string]bool{}
-	for _, account := range repository.LoadAccounts() {
+	accounts, err := repository.LoadAccountsContext(ctx)
+	if err != nil {
+		return nil, &service.NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read account model records; check Turso connectivity", RetryAfter: 5}
+	}
+	for _, account := range accounts {
 		if !service.AccountUsable(&account) {
 			continue
 		}
@@ -28,11 +33,15 @@ func availableModels() []gin.H {
 			}
 		}
 	}
-	return data
+	return data, nil
 }
 
 func ListModels(c *gin.Context) {
-	data := availableModels()
+	data, err := availableModels(c.Request.Context())
+	if err != nil {
+		nativeAPIError(c, err)
+		return
+	}
 	var first, last any
 	if len(data) > 0 {
 		first, last = data[0]["id"], data[len(data)-1]["id"]
@@ -41,7 +50,12 @@ func ListModels(c *gin.Context) {
 }
 
 func GetModel(c *gin.Context) {
-	for _, model := range availableModels() {
+	models, err := availableModels(c.Request.Context())
+	if err != nil {
+		nativeAPIError(c, err)
+		return
+	}
+	for _, model := range models {
 		if model["id"] == service.CanonicalModel(c.Param("model")) {
 			c.JSON(http.StatusOK, model)
 			return

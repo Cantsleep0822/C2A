@@ -64,7 +64,11 @@ function initOverview(root, api, showMsg) {
 
   function renderTrend(rows) {
     if (chart) chart.destroy();
-    if (typeof Chart !== "function") throw new Error("图表加载失败，请刷新页面");
+    if (typeof Chart !== "function") {
+      $("#overview-chart-empty").classList.remove("hidden");
+      $("#overview-chart-empty").textContent = "图表组件加载失败；统计数据仍可查看。";
+      return;
+    }
     const dates = [];
     const byDay = new Map(rows.map((row) => [row.name, row]));
     const start = new Date();

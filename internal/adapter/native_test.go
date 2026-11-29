@@ -139,6 +139,50 @@ func TestNativeFailureDoesNotFallBack(t *testing.T) {
 	}
 }
 
+func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		code, typ string
+		retry     int
+	}{
+		{429, "native_accounts_busy", "rate_limit_error", 2},
+		{429, "native_accounts_cooling_down", "rate_limit_error", 60},
+		{404, "native_model_unavailable", "not_found_error", 0},
+		{503, "native_database_unavailable", "overloaded_error", 5},
+		{503, "native_accounts_missing", "overloaded_error", 0},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Set("request_id", "req-test")
+			err := &service.NativeError{Status: tc.status, Code: tc.code, Message: "diagnosis", RetryAfter: tc.retry, Details: map[string]int{"total": 1}}
+			nativeAPIError(c, err)
+			var response struct {
+				RequestID string `json:"request_id"`
+				Error     struct {
+					Type, Code, Message string
+					Details             map[string]int
+				}
+			}
+			if json.Unmarshal(w.Body.Bytes(), &response) != nil || w.Code != tc.status || response.Error.Type != tc.typ || response.Error.Code != tc.code || response.RequestID != "req-test" || response.Error.Details["total"] != 1 {
+				t.Fatalf("bad error: %d %s", w.Code, w.Body.String())
+			}
+			if (tc.retry > 0) != (w.Header().Get("Retry-After") != "") || w.Header().Get("X-Native-Error") != tc.code {
+				t.Fatalf("bad error headers: %v", w.Header())
+			}
+			for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				out := newNativeOutput(c, endpoint, "claude-sonnet-test")
+				out.fail(err)
+				if !strings.Contains(w.Body.String(), tc.typ) || !strings.Contains(w.Body.String(), tc.code) {
+					t.Fatalf("stream diagnosis lost: %s", w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestNativeResultsPreserveContentAndUserContext(t *testing.T) {
 	result := map[string]any{"type": "tool_result", "tool_use_id": "call-1", "content": []any{map[string]any{"type": "text", "text": "tool failed"}}, "is_error": true}
 	prepare := func(blocks []any) (service.NativeRequest, error) {

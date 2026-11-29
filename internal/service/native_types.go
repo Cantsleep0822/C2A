@@ -125,10 +125,36 @@ type NativeTurn struct {
 type NativeError struct {
 	Status        int
 	Code, Message string
+	RetryAfter    int
+	Details       map[string]int
 }
 
-func (e *NativeError) Error() string                     { return e.Message }
-func nativeError(status int, code, message string) error { return &NativeError{status, code, message} }
+func (e *NativeError) Error() string { return e.Message }
+func nativeError(status int, code, message string) error {
+	return &NativeError{Status: status, Code: code, Message: message}
+}
+
+// SDKs use the standard error type; code retains the precise gateway diagnosis.
+func (e *NativeError) APIType() string {
+	switch e.Status {
+	case 400, 409:
+		return "invalid_request_error"
+	case 401:
+		return "authentication_error"
+	case 403:
+		return "permission_error"
+	case 404:
+		return "not_found_error"
+	case 413:
+		return "request_too_large"
+	case 429:
+		return "rate_limit_error"
+	case 503, 529:
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
+}
 
 // NativeBackend is the cookie-authenticated Claude.ai transport. The stream
 // belongs to the session, not the short-lived public HTTP request.

@@ -44,6 +44,7 @@ func InitDB() error {
 		}
 		remote.SetMaxOpenConns(4)
 		remote.SetMaxIdleConns(2)
+		remote.SetConnMaxIdleTime(20 * time.Second)
 		remote.SetConnMaxLifetime(5 * time.Minute)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		err = remote.PingContext(ctx)
@@ -63,7 +64,10 @@ func InitDB() error {
 }
 
 func initDatabase(dialect gorm.Dialector, remote *sql.DB) error {
-	conn, err := gorm.Open(dialect, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	// Each repository mutation is a single atomic statement. libSQL's implicit
+	// COMMIT/ROLLBACK uses context.Background(), so skip GORM's extra transaction
+	// on remote connections to preserve query cancellation through completion.
+	conn, err := gorm.Open(dialect, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), SkipDefaultTransaction: remote != nil})
 	if err != nil {
 		if remote != nil {
 			remote.Close()
@@ -107,12 +111,18 @@ type AppSetting struct {
 }
 
 func ConfigureSettings() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var setting AppSetting
-	err := db.First(&setting, "key = ?", "runtime").Error
+	err := db.WithContext(ctx).First(&setting, "key = ?", "runtime").Error
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return fmt.Errorf("无法读取持久配置")
 	}
-	return config.ConfigurePersistence([]byte(setting.Value), func(data []byte) error { return db.Save(&AppSetting{Key: "runtime", Value: string(data)}).Error })
+	return config.ConfigurePersistence([]byte(setting.Value), func(data []byte) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return db.WithContext(ctx).Save(&AppSetting{Key: "runtime", Value: string(data)}).Error
+	})
 }
 
 func Ping(ctx context.Context) error {

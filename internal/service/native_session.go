@@ -26,11 +26,15 @@ type NativeManager struct {
 	busy          map[string]int
 	maxPerAccount int
 	cooldown      map[string]time.Time
-	accounts      func() []repository.Account
+	accounts      func(context.Context) ([]repository.Account, error)
 	backend       func(context.Context, string, string) (NativeBackend, error)
 	maxSessions   int
 	ttl           time.Duration
 	stop          chan struct{}
+	changed       chan struct{}
+	waitTimeout   time.Duration
+	refreshModels func(context.Context, repository.Account) bool
+	lastRefresh   map[string]time.Time
 }
 
 type nativeSession struct {
@@ -54,6 +58,8 @@ type nativeSession struct {
 	last                                      time.Time
 	closed                                    bool
 	reserved                                  bool
+	streamContext                             context.Context
+	readerDone                                <-chan struct{}
 }
 type nativePacket struct {
 	event nativeWireEvent
@@ -62,7 +68,7 @@ type nativePacket struct {
 }
 
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
-	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: accounts, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{})}
+	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -86,6 +92,8 @@ func DefaultNativeManager() *NativeManager {
 	defer nativeManagerMu.Unlock()
 	if defaultNativeManager == nil {
 		defaultNativeManager = NewNativeManager(repository.LoadAccounts, newNativeBackend)
+		defaultNativeManager.accounts = repository.LoadAccountsContext
+		defaultNativeManager.refreshModels = refreshNativeModels
 	}
 	return defaultNativeManager
 }
@@ -127,7 +135,13 @@ func (m *NativeManager) expire(now time.Time) {
 	m.mu.Unlock()
 	for _, s := range sessions {
 		if s.mu.TryLock() {
-			if now.Sub(s.last) > m.ttl {
+			dead := s.streamContext != nil && s.events != nil && s.streamContext.Err() != nil
+			select {
+			case <-s.readerDone:
+				dead = dead || len(s.pending) > 0
+			default:
+			}
+			if now.Sub(s.last) > m.ttl || dead {
 				m.drop(s)
 			}
 			s.mu.Unlock()
@@ -158,25 +172,79 @@ func (m *NativeManager) drop(s *nativeSession) {
 	for _, id := range s.callIDs {
 		delete(m.calls, s.owner+"\x00"+id)
 	}
+	m.notifyCapacity()
 	m.mu.Unlock()
 	if s.backend != nil {
 		go s.backend.Close()
 	}
 }
 
-func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
+// Called with m.mu held. Waiters sleep without polling Turso or holding a lock.
+func (m *NativeManager) notifyCapacity() {
+	close(m.changed)
+	m.changed = make(chan struct{})
+}
+
+func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSession, error) {
 	// Database access must not hold the global session lock: tool continuations
 	// and cancellation must remain available while Turso is slow.
 	var accounts []repository.Account
-	if r.ResumeID == "" && r.HistoryID == "" && len(r.Results) == 0 && !r.HasToolHistory {
-		m.reclaimIdleCapacity()
-		accounts = m.accounts()
+	newSession := r.ResumeID == "" && r.HistoryID == "" && len(r.Results) == 0 && !r.HasToolHistory
+	if newSession {
+		var err error
+		accounts, err = m.accounts(ctx)
+		if err != nil {
+			return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read account database; check Turso connectivity and credentials", RetryAfter: 5}
+		}
+		accounts, err = m.refreshMissingModels(ctx, accounts, r.Model)
+		if err != nil {
+			return nil, err
+		}
 	}
+	timer := time.NewTimer(m.waitTimeout)
+	defer timer.Stop()
+	for {
+		if ctx.Err() != nil {
+			return nil, nativeError(499, "request_cancelled", "Request cancelled while waiting for an account")
+		}
+		m.expire(time.Now())
+		if newSession {
+			m.reclaimIdleCapacity()
+		}
+		m.mu.Lock()
+		changed := m.changed
+		m.mu.Unlock()
+		s, err := m.tryLocate(r, accounts)
+		var ne *NativeError
+		if !errors.As(err, &ne) || (ne.Code != "native_accounts_busy" && ne.Code != "native_capacity") || m.waitTimeout <= 0 {
+			return s, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nativeError(499, "request_cancelled", "Request cancelled while waiting for an account")
+		case <-m.stop:
+			return nil, nativeError(503, "native_manager_closed", "Service is shutting down")
+		case <-timer.C:
+			return nil, err
+		case <-changed:
+		}
+	}
+}
+
+func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account) (*nativeSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	select {
+	case <-m.stop:
+		return nil, nativeError(503, "native_manager_closed", "Service is shutting down")
+	default:
+	}
 	id := r.ResumeID
 	if id == "" && len(r.Results) == 0 && r.HistoryID != "" {
 		id = m.calls[r.Owner+"\x00"+r.HistoryID]
+		if id == "" {
+			return nil, nativeError(409, "native_session_lost", "Native session for tool history is unavailable; start a new conversation")
+		}
 	}
 	for _, result := range r.Results {
 		found := m.calls[r.Owner+"\x00"+result.ID]
@@ -196,30 +264,11 @@ func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
 		return nil, nativeError(409, "native_session_lost", "Tool history cannot be replayed as text; send X-Native-Session-ID to continue the original conversation")
 	}
 	if len(m.sessions) >= m.maxSessions {
-		return nil, nativeError(503, "native_capacity", "Native session capacity reached; retry after existing sessions finish")
+		return nil, &NativeError{Status: 429, Code: "native_capacity", Message: "Native session capacity reached; retry after existing sessions finish", RetryAfter: 2}
 	}
-	var chosen string
-	for _, a := range accounts {
-		if m.busy[a.Email] >= m.maxPerAccount || time.Now().Before(m.cooldown[a.Email]) || !AccountUsable(&a) || !AccountSupportsModel(&a, r.Model) {
-			continue
-		}
-		if a.Usage != nil {
-			limited := false
-			for _, w := range a.Usage.Windows {
-				if w.Utilization >= 1 && w.ResetsAt > time.Now().Unix() {
-					limited = true
-				}
-			}
-			if limited {
-				continue
-			}
-		}
-		if chosen == "" || m.busy[a.Email] < m.busy[chosen] {
-			chosen = a.Email
-		}
-	}
-	if chosen == "" {
-		return nil, nativeError(503, "native_accounts_busy", "No eligible account has a free completion slot; check model access, account quota and active tool calls")
+	chosen, err := m.chooseAccount(accounts, r.Model, time.Now())
+	if err != nil {
+		return nil, err
 	}
 	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
 	m.sessions[s.id] = s
@@ -283,7 +332,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		}
 		out, err = m.runOnce(ctx, r, forward)
 		var unavailable *NativeError
-		if previousErr != nil && errors.As(err, &unavailable) && unavailable.Code == "native_accounts_busy" {
+		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded") {
 			return previousOut, previousErr
 		}
 		if err == nil || attempt >= retries || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
@@ -298,7 +347,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 }
 
 func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(NativeEvent)) (out NativeTurn, err error) {
-	s, err := m.locate(r)
+	s, err := m.locate(ctx, r)
 	if err != nil {
 		return out, err
 	}
@@ -306,6 +355,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		return out, nativeError(409, "native_session_busy", "Another request is already consuming this session")
 	}
 	defer s.mu.Unlock()
+	// New sessions reserve a slot before validation. Invalid container/continue
+	// requests must release it even when no backend has been opened yet.
+	defer func() {
+		if err != nil && s.backend == nil {
+			m.drop(s)
+		}
+	}()
 	out.SessionID = s.id
 	out.Account = s.account
 	if s.closed {
@@ -359,9 +415,17 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
 				return
 			}
-			if errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Code == "upstream_connection_error") {
+			if errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
+				delay := ne.RetryAfter
+				if delay <= 0 {
+					delay = 60
+					if ne.Status != 429 {
+						delay = 5
+					}
+				}
+				ne.RetryAfter = delay
 				m.mu.Lock()
-				m.cooldown[s.account] = time.Now().Add(time.Minute)
+				m.cooldown[s.account] = time.Now().Add(time.Duration(delay) * time.Second)
 				m.mu.Unlock()
 			}
 			m.drop(s)
@@ -373,6 +437,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 					delete(m.busy, s.account)
 				}
 				s.reserved = false
+				m.notifyCapacity()
 			}
 			m.mu.Unlock()
 		}
@@ -382,7 +447,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if m.busy[s.account] >= m.maxPerAccount {
 			m.mu.Unlock()
 			// Capacity is transient; do not destroy the saved conversation.
-			return out, nativeError(429, "native_account_capacity", "Account completion slots are busy; retry shortly")
+			return out, &NativeError{Status: 429, Code: "native_account_capacity", Message: "Account completion slots are busy; retry shortly", RetryAfter: 2}
 		}
 		m.busy[s.account]++
 		s.reserved = true
@@ -413,6 +478,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		r.System = s.system
 		streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		s.cancel = cancel
+		s.streamContext = streamCtx
 		// Opening must respect the current caller's cancellation. Once open,
 		// readTurn owns cancellation and a successful tool yield keeps it alive.
 		stopOpenCancel := context.AfterFunc(ctx, cancel)
@@ -424,7 +490,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if err != nil {
 			return out, err
 		}
-		s.events = readNativeEvents(streamCtx, s.stream)
+		done := make(chan struct{})
+		s.readerDone = done
+		s.events = readNativeEvents(streamCtx, s.stream, done)
 	}
 	if emit != nil {
 		emit(NativeEvent{Type: "ready", SessionID: s.id})
@@ -745,10 +813,13 @@ func nativeHasAnswer(blocks []NativeBlock) bool {
 
 // Event framing supports CRLF, multi-line data, comments and arbitrary network
 // chunk boundaries. The small channel applies backpressure while tools run.
-func readNativeEvents(ctx context.Context, body io.Reader) <-chan nativePacket {
+func readNativeEvents(ctx context.Context, body io.Reader, finished ...chan struct{}) <-chan nativePacket {
 	out := make(chan nativePacket, 2)
 	go func() {
 		defer close(out)
+		if len(finished) > 0 {
+			defer close(finished[0])
+		}
 		send := func(p nativePacket) bool {
 			select {
 			case out <- p:
@@ -789,6 +860,9 @@ func readNativeEvents(ctx context.Context, body io.Reader) <-chan nativePacket {
 			if event.Type == "" {
 				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})
 				return false
+			}
+			if event.Type == "ping" {
+				return true // Keepalive must not fill the buffer while a client tool runs.
 			}
 			return send(nativePacket{event: event, size: len(data)})
 		}

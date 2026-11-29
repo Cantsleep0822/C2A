@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Claude2API</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tom-select@2.6.2/dist/css/tom-select.css" />
+    <link rel="stylesheet" href="/static/vendor/tom-select.css" />
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
@@ -177,6 +177,7 @@
             <div class="model-strip-title">套餐可用模型</div>
             <div class="model-list" id="account-models">加载中…</div>
           </div>
+          <p id="account-capacity" class="overview-status" role="status"></p>
           <div class="filterbar">
             <div class="tabs" id="status-tabs">
               <button class="tab active" data-status="all">
@@ -695,10 +696,10 @@
     </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/tom-select@2.6.2/dist/js/tom-select.base.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/marked@18.1.2/lib/marked.umd.js"></script>
-    <script src="/static/overview.js"></script>
-    <script src="/static/app.js"></script>
+    <script defer src="/static/vendor/chart.umd.min.js"></script>
+    <script defer src="/static/vendor/tom-select.base.min.js"></script>
+    <script defer src="/static/vendor/marked.umd.js"></script>
+    <script defer src="/static/overview.js"></script>
+    <script defer src="/static/app.js"></script>
   </body>
 </html>

@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"gorm.io/gorm/clause"
@@ -32,7 +34,9 @@ type AccountModel struct {
 
 // AccountUsage 保存最近一次对话返回的额度窗口。
 type AccountUsage struct {
-	Windows map[string]UsageWindow `json:"windows"`
+	Type         string                 `json:"type,omitempty"`
+	OverageInUse bool                   `json:"overageInUse,omitempty"`
+	Windows      map[string]UsageWindow `json:"windows"`
 }
 
 type UsageWindow struct {
@@ -43,34 +47,49 @@ type UsageWindow struct {
 
 // LoadAccounts 读取全部账号。
 func LoadAccounts() []Account {
-	if db == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var out []Account
-	if err := db.WithContext(ctx).Order("id ASC").Find(&out).Error; err != nil {
-		return []Account{}
+	out, err := LoadAccountsContext(context.Background())
+	if err != nil {
+		slog.Warn("[账号] 数据库读取失败")
 	}
 	return out
 }
 
+// Keep a database failure distinct from an empty pool, and honor cancellation.
+func LoadAccountsContext(parent context.Context) ([]Account, error) {
+	if db == nil {
+		return nil, fmt.Errorf("account database unavailable")
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	out := []Account{}
+	err := db.WithContext(ctx).Order("id ASC").Find(&out).Error
+	return out, err
+}
+
 // AccountByEmail 按邮箱取账号。
 func AccountByEmail(email string) *Account {
+	account, _ := AccountByEmailContext(context.Background(), email)
+	return account
+}
+
+func AccountByEmailContext(parent context.Context, email string) (*Account, error) {
 	if email == "" || db == nil {
-		return nil
+		return nil, fmt.Errorf("account database or identifier unavailable")
 	}
 	var a Account
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	if db.WithContext(ctx).Where("email = ?", email).First(&a).Error != nil {
-		return nil
+	if err := db.WithContext(ctx).Where("email = ?", email).First(&a).Error; err != nil {
+		return nil, err
 	}
-	return &a
+	return &a, nil
 }
 
 // UpsertAccount 写入或更新账号。
 func UpsertAccount(a *Account) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "email"}},
 		DoUpdates: clause.AssignmentColumns([]string{"org_uuid", "cookies", "status", "subscription_plan", "updated_at", "models", "models_updated_at"}),
@@ -79,8 +98,15 @@ func UpsertAccount(a *Account) error {
 
 // UpdateAccount 修改指定账号。
 func UpdateAccount(email string, mutate func(*Account)) bool {
-	a := AccountByEmail(email)
-	if a == nil {
+	return UpdateAccountContext(context.Background(), email, mutate)
+}
+
+func UpdateAccountContext(parent context.Context, email string, mutate func(*Account)) bool {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
+	a, err := AccountByEmailContext(ctx, email)
+	if err != nil {
 		return false
 	}
 	mutate(a)
@@ -92,7 +118,9 @@ func UpdateAccountUsage(email string, usage *AccountUsage, capturedAt time.Time)
 	if db == nil {
 		return nil
 	}
-	return db.Model(&Account{}).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return db.WithContext(ctx).Model(&Account{}).
 		Where("email = ? AND (usage_updated_at IS NULL OR usage_updated_at < ?)", email, capturedAt).
 		Select("Usage", "UsageUpdatedAt").
 		UpdateColumns(&Account{Usage: usage, UsageUpdatedAt: &capturedAt}).Error
@@ -100,6 +128,9 @@ func UpdateAccountUsage(email string, usage *AccountUsage, capturedAt time.Time)
 
 // DeleteAccount 删除账号。
 func DeleteAccount(email string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	res := db.Where("email = ?", email).Delete(&Account{})
 	if res.Error != nil {
 		return 0
@@ -109,6 +140,9 @@ func DeleteAccount(email string) int {
 
 // DeleteAccountsByStatus 按状态删除账号。
 func DeleteAccountsByStatus(statuses []string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	removed := make([]string, 0)
 	for _, a := range LoadAccounts() {
 		for _, s := range statuses {

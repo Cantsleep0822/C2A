@@ -2,11 +2,13 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"testing"
 
 	"claude2api/internal/config"
+	"github.com/glebarez/sqlite"
 )
 
 func TestDatabasePersistsAccountsKeysAndSettings(t *testing.T) {
@@ -64,6 +66,32 @@ func TestTursoCredentialsEncodedAndNoInsecureURL(t *testing.T) {
 		if _, err = tursoDSN(target, "token"); err == nil {
 			t.Fatalf("unsafe URL accepted: %s", target)
 		}
+	}
+}
+
+func TestAccountAndLogDatabaseFailuresAreNotEmptySuccesses(t *testing.T) {
+	if err := initDatabase(sqlite.Open(":memory:"), nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CloseDB() })
+	accounts, err := LoadAccountsContext(context.Background())
+	if err != nil || len(accounts) != 0 {
+		t.Fatalf("empty pool: %v %v", accounts, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := LoadAccountsContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+	if _, _, err := LoadAPILogs(ctx, 10, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("log cancellation lost: %v", err)
+	}
+	CloseDB()
+	if _, err := LoadAccountsContext(context.Background()); err == nil {
+		t.Fatal("offline database looked like empty pool")
+	}
+	if _, _, err := LoadAPILogs(context.Background(), 10, 0); err == nil {
+		t.Fatal("offline database looked like empty logs")
 	}
 }
 

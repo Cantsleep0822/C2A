@@ -9,7 +9,29 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestNativeTransportPreservesRetryAfter(t *testing.T) {
+	for _, hint := range []string{"120", time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat)} {
+		t.Run(hint, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", hint)
+				w.WriteHeader(429)
+			}))
+			defer server.Close()
+			client := NewClaudeAI("test-only", "", "test", "org")
+			defer client.client.CloseIdleConnections()
+			backend := &claudeNativeBackend{baseURL: server.URL, client: client, conversation: "conv"}
+			_, err := backend.send(context.Background(), "completion", map[string]any{}, true, "POST")
+			requireNativeError(t, err, "upstream_rate_limited")
+			failure := err.(*NativeError)
+			if failure.RetryAfter < 85 || failure.RetryAfter > 120 {
+				t.Fatalf("upstream wait hint lost: %+v", failure)
+			}
+		})
+	}
+}
 
 // Exercise the actual HTTP transport, including keeping completion open while
 // POSTing a tool result through the same authenticated client.

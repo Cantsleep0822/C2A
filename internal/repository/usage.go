@@ -66,6 +66,9 @@ func InsertUsage(record UsageRecord) error {
 }
 
 func LoadUsage(days, timezoneOffset int, account, group string, offset, limit int) (UsageOverview, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	result := UsageOverview{Daily: []UsageGroup{}, Groups: []UsageGroup{}, Endpoints: []UsageGroup{}, Activity: []UsageGroup{}}
 	base := db.Model(&UsageRecord{})
 	if account != "" {

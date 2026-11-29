@@ -346,3 +346,243 @@ func TestNativeRetriesOnlyBeforeOutput(t *testing.T) {
 		t.Fatalf("tool continuation was retried: %v %v", attempts, err)
 	}
 }
+
+func TestNativePoolDistinguishesSelectionFailures(t *testing.T) {
+	m, _ := nativeFixture(t, 1)
+	m.waitTimeout = 0
+	accounts, _ := m.accounts(context.Background())
+	base := accounts[0]
+	now := time.Now()
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		mutate     func(*repository.Account)
+	}{
+		{"valid", "", 0, func(*repository.Account) {}},
+		{"missing credentials", "native_accounts_unusable", 503, func(a *repository.Account) { a.Cookies = nil }},
+		{"missing model record", "native_models_unsynced", 503, func(a *repository.Account) { a.Models = nil }},
+		{"different model", "native_model_unavailable", 404, func(a *repository.Account) { a.Models = []repository.AccountModel{{ID: "claude-haiku-test"}} }},
+		{"model specific quota", "", 0, func(a *repository.Account) {
+			a.UsageUpdatedAt = &now
+			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"7d_opus": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
+		}},
+		{"within limit", "", 0, func(a *repository.Account) {
+			a.UsageUpdatedAt = &now
+			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "within_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
+		}},
+		{"fresh global quota", "native_quota_exceeded", 429, func(a *repository.Account) {
+			a.UsageUpdatedAt = &now
+			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
+		}},
+		{"old quota", "", 0, func(a *repository.Account) {
+			old := now.Add(-10 * time.Minute)
+			a.UsageUpdatedAt = &old
+			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := base
+			tc.mutate(&a)
+			chosen, err := m.chooseAccount([]repository.Account{a}, nativeReq().Model, now)
+			if tc.code == "" {
+				if err != nil || chosen != a.Email {
+					t.Fatalf("usable account rejected: %q %v", chosen, err)
+				}
+				return
+			}
+			requireNativeError(t, err, tc.code)
+			ne := err.(*NativeError)
+			if ne.Status != tc.status || ne.Details["total"] != 1 {
+				t.Fatalf("missing diagnosis: %+v", ne)
+			}
+			if ne.Code == "native_quota_exceeded" && (ne.RetryAfter < 290 || ne.RetryAfter > 300) {
+				t.Fatalf("incorrect revalidation delay: %d", ne.RetryAfter)
+			}
+		})
+	}
+	_, err := m.chooseAccount(nil, nativeReq().Model, now)
+	requireNativeError(t, err, "native_accounts_missing")
+	m.cooldown[base.Email] = now.Add(time.Minute)
+	_, err = m.chooseAccount(accounts, nativeReq().Model, now)
+	requireNativeError(t, err, "native_accounts_cooling_down")
+	if err.(*NativeError).RetryAfter != 60 {
+		t.Fatal("cooldown retry hint is wrong")
+	}
+	m.accounts = func(context.Context) ([]repository.Account, error) { return nil, errors.New("db offline") }
+	_, err = m.Run(context.Background(), nativeReq(), nil)
+	requireNativeError(t, err, "native_database_unavailable")
+}
+
+func TestNativeCapacityWaitWakesWithoutDatabasePolling(t *testing.T) {
+	m, _ := nativeFixture(t, 1)
+	m.maxPerAccount = 1
+	m.waitTimeout = time.Second
+	first, err := m.locate(context.Background(), nativeReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := m.accounts
+	loaded := make(chan struct{}, 2)
+	m.accounts = func(ctx context.Context) ([]repository.Account, error) { loaded <- struct{}{}; return load(ctx) }
+	result := make(chan error, 1)
+	go func() { _, err := m.locate(context.Background(), nativeReq()); result <- err }()
+	<-loaded
+	select {
+	case err := <-result:
+		t.Fatalf("waiter returned before release: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	if err := m.Cancel(first.owner, first.id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("slot release did not wake waiter")
+	}
+	if len(loaded) != 0 {
+		t.Fatal("capacity wait polled the database")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-loaded; cancel() }()
+	_, err = m.locate(ctx, nativeReq())
+	requireNativeError(t, err, "request_cancelled")
+}
+
+func TestNativeFinishedAndDisconnectedStreamsReleaseSlots(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprint("broken=", broken), func(t *testing.T) {
+			m, backends := nativeFixture(t, 1)
+			m.maxPerAccount = 1
+			f := backends["account-0"]
+			events := finalEvents
+			if broken {
+				events = toolEvents("disconnected-call")
+			}
+			go f.send(t, events...)
+			turn, err := m.Run(context.Background(), nativeReq(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if broken {
+				f.mu.Lock()
+				f.writer.Close()
+				f.mu.Unlock()
+				m.mu.Lock()
+				done := m.sessions[turn.SessionID].readerDone
+				m.mu.Unlock()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("reader not finished")
+				}
+			}
+			status := m.Status(nil)
+			if status.ActiveCompletions != 0 || status.WaitingTools != 0 {
+				t.Fatalf("leaked completion slot: %+v", status)
+			}
+			if _, err := m.locate(context.Background(), nativeReq()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNativeKeepaliveCannotBlockDetectionOfClosedToolStream(t *testing.T) {
+	text := strings.Repeat("event: ping\ndata: {\"type\":\"ping\"}\n\n", 100)
+	done := make(chan struct{})
+	packets := readNativeEvents(context.Background(), strings.NewReader(text), done)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("keepalives filled tool stream buffer")
+	}
+	if _, ok := <-packets; ok {
+		t.Fatal("keepalive leaked into content buffer")
+	}
+}
+
+func TestNativeStaleModelMetadataRefreshIsThrottled(t *testing.T) {
+	m, _ := nativeFixture(t, 1)
+	accounts, _ := m.accounts(context.Background())
+	accounts[0].Models = nil
+	m.accounts = func(context.Context) ([]repository.Account, error) { return accounts, nil }
+	calls := 0
+	m.refreshModels = func(context.Context, repository.Account) bool { calls++; return false }
+	for i := 0; i < 2; i++ {
+		_, err := m.locate(context.Background(), nativeReq())
+		requireNativeError(t, err, "native_models_unsynced")
+	}
+	if calls != 1 {
+		t.Fatalf("model refresh was not throttled: %d", calls)
+	}
+	m.lastRefresh = nil
+	m.refreshModels = func(context.Context, repository.Account) bool {
+		accounts[0].Models = []repository.AccountModel{{ID: nativeReq().Model}}
+		return true
+	}
+	if _, err := m.locate(context.Background(), nativeReq()); err != nil {
+		t.Fatalf("refreshed model was not used: %v", err)
+	}
+}
+
+func TestNativeResumeAtSessionCapacityPreservesConversation(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	m.maxSessions = 1
+	go backends["account-0"].send(t, finalEvents...)
+	turn, err := m.Run(context.Background(), nativeReq(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := nativeReq()
+	r.ResumeID = turn.SessionID
+	s, err := m.locate(context.Background(), r)
+	if err != nil || s.id != turn.SessionID {
+		t.Fatalf("capacity eviction broke resume: %v", err)
+	}
+	// A new request may reclaim a completed idle session, but never a tool wait.
+	newSession, err := m.locate(context.Background(), nativeReq())
+	if err != nil || newSession.id == turn.SessionID {
+		t.Fatalf("completed session not reclaimed: %v", err)
+	}
+}
+
+func TestNativeInvalidNewSessionDoesNotLeakReservation(t *testing.T) {
+	for _, kind := range []string{"continue", "container"} {
+		t.Run(kind, func(t *testing.T) {
+			m, _ := nativeFixture(t, 1)
+			m.maxPerAccount = 1
+			r := nativeReq()
+			if kind == "continue" {
+				r.Continue = true
+			} else {
+				r.ContainerID = "unknown"
+			}
+			for i := 0; i < 5; i++ {
+				if _, err := m.Run(context.Background(), r, nil); err == nil {
+					t.Fatal("invalid request accepted")
+				}
+			}
+			status := m.Status(nil)
+			if status.ActiveCompletions != 0 || status.Sessions != 0 {
+				t.Fatalf("validation leaked capacity: %+v", status)
+			}
+		})
+	}
+}
+
+func TestNativeOverageAndCurrentOverallStatusOverrideWindowCache(t *testing.T) {
+	now := time.Now()
+	account := repository.Account{UsageUpdatedAt: &now, Usage: &repository.AccountUsage{OverageInUse: true, Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}}
+	if !nativeQuotaReset(account, now).IsZero() {
+		t.Fatal("paid overage was blocked by included quota")
+	}
+	account.Usage.OverageInUse = false
+	account.Usage.Type = "within_limit"
+	if !nativeQuotaReset(account, now).IsZero() {
+		t.Fatal("overall within_limit was ignored")
+	}
+}

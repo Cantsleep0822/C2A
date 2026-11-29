@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,14 +24,25 @@ var runNative = func(ctx context.Context, r service.NativeRequest, emit func(ser
 
 func nativeAPIError(c *gin.Context, err error) {
 	status, code, message := 502, "native_upstream_error", "Native upstream request failed; no prompt fallback was used"
+	typ, retryAfter := "api_error", 0
+	var details map[string]int
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
 		status, code, message = ne.Status, ne.Code, ne.Message
+		typ, retryAfter, details = ne.APIType(), ne.RetryAfter, ne.Details
 	}
-	if status == 429 || status == 503 || status == 529 {
-		c.Header("Retry-After", "2")
+	if retryAfter == 0 && (status == 429 || status == 529) {
+		retryAfter = 2
 	}
-	c.JSON(status, gin.H{"type": "error", "error": gin.H{"type": code, "message": message}, "request_id": c.GetString("request_id")})
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+	}
+	c.Header("X-Native-Error", code)
+	payload := gin.H{"type": typ, "code": code, "message": message}
+	if len(details) > 0 {
+		payload["details"] = details
+	}
+	c.JSON(status, gin.H{"type": "error", "error": payload, "request_id": c.GetString("request_id")})
 }
 
 func DeleteNativeSession(c *gin.Context) {
@@ -176,6 +188,10 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
 			entry.StatusCode, entry.Error = ne.Status, ne.Code+": "+ne.Message
+			if len(ne.Details) > 0 {
+				details, _ := json.Marshal(ne.Details)
+				entry.Error += " (accounts=" + string(details) + ")"
+			}
 		}
 		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
 	}
@@ -491,11 +507,18 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 	n.response.emit(event, gin.H{"response": obj})
 }
 func (n *nativeOutput) fail(err error) {
-	payload := gin.H{"type": "native_upstream_error", "message": "Native upstream stream failed; no prompt fallback was used"}
+	payload := gin.H{"type": "api_error", "code": "native_upstream_error", "message": "Native upstream stream failed; no prompt fallback was used"}
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
-		payload["type"] = ne.Code
+		payload["type"] = ne.APIType()
+		payload["code"] = ne.Code
 		payload["message"] = ne.Message
+		if ne.RetryAfter > 0 {
+			payload["retry_after"] = ne.RetryAfter
+		}
+		if len(ne.Details) > 0 {
+			payload["details"] = ne.Details
+		}
 	}
 	if n.message != nil {
 		n.message.event("error", gin.H{"type": "error", "error": payload})

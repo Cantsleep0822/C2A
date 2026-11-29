@@ -27,15 +27,23 @@ func GenerateAPIKey() (string, error) {
 
 // ListAPIKeys 返回全部密钥。
 func ListAPIKeys() []APIKey {
-	var out []APIKey
-	if err := db.Order("id ASC").Find(&out).Error; err != nil {
-		return []APIKey{}
-	}
+	out, _ := ListAPIKeysContext(context.Background())
 	return out
+}
+
+func ListAPIKeysContext(parent context.Context) ([]APIKey, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	out := []APIKey{}
+	err := db.WithContext(ctx).Order("id ASC").Find(&out).Error
+	return out, err
 }
 
 // CreateAPIKey 新建密钥。
 func CreateAPIKey(name, value string) (APIKey, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	if value == "" {
 		var err error
 		if value, err = GenerateAPIKey(); err != nil {
@@ -51,6 +59,9 @@ func CreateAPIKey(name, value string) (APIKey, error) {
 
 // DeleteAPIKey 删除密钥。
 func DeleteAPIKey(id int64) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db := db.WithContext(ctx)
 	res := db.Delete(&APIKey{}, id)
 	if res.Error != nil {
 		return 0

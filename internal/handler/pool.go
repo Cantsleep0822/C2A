@@ -13,7 +13,12 @@ import (
 func PoolList(c *gin.Context) {
 	current, _ := c.Cookie("pool_acct")
 	items := []gin.H{}
-	for _, account := range repository.LoadAccounts() {
+	accounts, err := repository.LoadAccountsContext(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号数据库读取失败或超时"})
+		return
+	}
+	for _, account := range accounts {
 		if !service.AccountUsable(&account) {
 			continue
 		}

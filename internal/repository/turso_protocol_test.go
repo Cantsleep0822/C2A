@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +34,16 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 	}
 	defer conn.Close()
 	var mu sync.Mutex
+	var slow atomic.Bool
+	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if r.URL.Path != "/v2/pipeline" || r.Header.Get("Authorization") != "Bearer test-token" {
@@ -135,6 +146,7 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"baton": "test-baton", "results": results})
 	}))
 	defer server.Close()
+	defer close(release)
 	t.Setenv("ADMIN_PASSWORD", "test-password")
 	config.Load()
 	// Use a loopback HTTP fixture without changing http.DefaultClient: the
@@ -172,6 +184,17 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 	var setting AppSetting
 	if err := db.First(&setting, "key = ?", "runtime").Error; err != nil || setting.Value == "" {
 		t.Fatalf("settings persistence failed: %v", err)
+	}
+	if !db.Config.SkipDefaultTransaction {
+		t.Fatal("remote writes still use uncancellable implicit COMMIT")
+	}
+	slow.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = LoadAccountsContext(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+		t.Fatalf("libSQL HTTP account query did not respect deadline: %v", err)
 	}
 }
 

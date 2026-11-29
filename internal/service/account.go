@@ -140,7 +140,7 @@ func AccountModels(account *repository.Account) []repository.AccountModel {
 func AccountSupportsModel(account *repository.Account, model string) bool {
 	base := strings.TrimSuffix(model, "-thinking")
 	for _, available := range AccountModels(account) {
-		if available.ID == base && (base == model || available.Thinking) {
+		if CanonicalModel(available.ID) == CanonicalModel(base) && (base == model || available.Thinking) {
 			return true
 		}
 	}

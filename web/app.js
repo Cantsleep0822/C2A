@@ -8,7 +8,7 @@ function esc(s) {
 }
 
 function usageWindowText(account, key) {
-  const window = account.usage?.windows[key];
+  const window = account.usage?.windows?.[key];
   if (!window) return "暂无记录";
   const percent = new Intl.NumberFormat("zh-CN", {
     style: "percent",
@@ -27,7 +27,7 @@ function accountPlanText(plan) {
 }
 
 function renderAccountUsage(account, key) {
-  const window = account.usage?.windows[key];
+  const window = account.usage?.windows?.[key];
   if (!window) return '<span class="account-usage-empty">暂无记录</span>';
   const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(window.utilization);
   const reset = new Date(window.resets_at * 1000);
@@ -58,12 +58,37 @@ function clearAuth() {
   localStorage.removeItem(AUTH_ROLE_KEY);
 }
 
+// Include response-body reads in the deadline; a stalled JSON body must not
+// leave a page permanently loading. Streaming completions use their own lifetime.
+async function requestJSON(path, options = {}, timeout = 30000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(path, { cache: "no-store", ...options, signal: controller.signal });
+    const body = await response.text();
+    if (response.status === 204 || response.status === 205) return { response, data: {} };
+    let data;
+    try { data = JSON.parse(body); }
+    catch { throw new Error(`服务返回了无效响应（HTTP ${response.status}），请稍后重试`); }
+    return { response, data };
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("请求超时，请检查服务或数据库连接后重试");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function errorMessage(data, status) {
+  return (typeof data.error === "string" ? data.error : data.error?.message) || `HTTP ${status}`;
+}
+
 function initAdmin(initialPage = "overview", currentRole = "admin") {
   const adminRoot = document.querySelector(".view-admin");
   const $ = (sel) => adminRoot.querySelector(sel);
 
   for (const select of adminRoot.querySelectorAll("select")) {
-    if (!select.tomselect) new TomSelect(select, {
+    if (typeof TomSelect === "function" && !select.tomselect) new TomSelect(select, {
       controlInput: null,
       copyClassesToDropdown: false,
       onDelete: () => false,
@@ -104,15 +129,16 @@ async function api(path, method = "GET", body = null, stream = false) {
     opt.headers["Content-Type"] = "application/json";
     opt.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opt);
+  const result = stream ? { response: await fetch(path, opt) } : await requestJSON(path, opt, method === "POST" ? 60000 : 30000);
+  const res = result.response;
   if (res.status === 401) {
     clearAuth();
     window.location.href = "/";
     throw new Error("未登录");
   }
   if (stream && res.ok) return res;
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  const data = result.data ?? await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(errorMessage(data, res.status));
   return data;
 }
 
@@ -338,19 +364,22 @@ async function loadAccounts() {
     const data = await api("/api/accounts");
     ACCOUNTS = data.accounts || [];
     rerender();
+    const capacity = data.native;
+    if (capacity) {
+      $("#account-capacity").textContent = `活动生成 / 工具流 ${capacity.active_completions} · 等待工具结果 ${capacity.waiting_tools} · 每账号最多 ${capacity.max_per_account} 路 · 会话 ${capacity.sessions}/${capacity.max_sessions}`;
+      if (!ACCOUNTS.length) $("#account-capacity").textContent += " · 请先导入账号";
+      const issues = (capacity.accounts || []).filter((a) => a.reason !== "ready");
+      if (issues.length) $("#account-capacity").textContent += " · " + issues.map((a) => `${a.email}：${a.message}`).join("；");
+    }
   } catch (e) {
+    $("#acc-body").innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}。点击刷新重试。</td></tr>`;
+    $("#account-capacity").textContent = "账号状态未能读取，不能据此判断账号是否可用。";
     showMsg("加载账号失败: " + e.message, "err");
   }
 }
 
 async function fetchModels() {
-  const res = await fetch("/v1/models", {
-    headers: {
-      Authorization: "Bearer " + authToken,
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+  const data = await api("/v1/models");
   return data.data || [];
 }
 
@@ -556,7 +585,7 @@ async function loadConfig() {
       const el = $("#cfg-" + k);
       if (!el) continue;
       const value = String(c[k] ?? CONFIG_DEFAULTS[k] ?? "");
-      if (el.tagName === "SELECT") el.tomselect.setValue(value, true);
+      if (el.tomselect) el.tomselect.setValue(value, true);
       else el.value = value;
     }
   } catch (e) {
@@ -653,6 +682,21 @@ function renderChat() {
 async function loadChatModels() {
   const select = $("#test-model");
   try {
+    if (typeof TomSelect !== "function") {
+      const names = modelNames(await fetchModels());
+      let list = $("#chat-model-options");
+      if (!list) {
+        list = document.createElement("datalist");
+        list.id = "chat-model-options";
+        select.after(list);
+        select.setAttribute("list", list.id);
+      }
+      list.innerHTML = names.map((id) => `<option value="${esc(id)}"></option>`).join("");
+      if (!names.includes(select.value)) select.value = names[0] || "";
+      select.disabled = !names.length;
+      select.placeholder = names.length ? "选择或输入模型" : "暂无可用模型";
+      return;
+    }
     if (!select.tomselect) new TomSelect(select, {
       maxItems: 1,
       valueField: "id",
@@ -1076,9 +1120,12 @@ function renderLogsPager() {
 }
 
 async function logout() {
-  await fetch("/api/logout", { method: "POST" });
-  clearAuth();
-  window.location.href = "/";
+  try {
+    const { response, data } = await requestJSON("/api/logout", { method: "POST" });
+    if (!response.ok) throw new Error(errorMessage(data, response.status));
+    clearAuth();
+    window.location.href = "/";
+  } catch (e) { showMsg("退出登录失败：" + e.message, "err"); }
 }
 
 $("#nav").addEventListener("click", (e) => {
@@ -1267,7 +1314,9 @@ $("#acc-body").addEventListener("click", (e) => {
   else if (e.target.classList.contains("act-del")) deleteOne(email);
 });
 
-const overview = initOverview($("#page-overview"), api, showMsg);
+const overview = typeof initOverview === "function" ? initOverview($("#page-overview"), api, showMsg) : {
+  load() { $("#overview-status").textContent = "概览组件加载失败，请刷新；其他页面仍可使用。"; },
+};
 const pool = initPool($("#page-pool"));
 if (currentRole !== "admin") {
   adminRoot
@@ -1289,7 +1338,7 @@ function initLogin() {
     errEl.textContent = "";
     btn.disabled = true;
     try {
-      const res = await fetch("/api/login", {
+      const { response: res, data } = await requestJSON("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1297,13 +1346,12 @@ function initLogin() {
         }),
       });
       if (res.ok) {
-        const { role } = await res.json();
+        const { role } = data;
         saveAuth(credentialEl.value, role);
         boot();
         return;
       }
-      const data = await res.json().catch(() => ({}));
-      errEl.textContent = data.error || "登录失败";
+      errEl.textContent = errorMessage(data, res.status);
     } catch (e) {
       errEl.textContent = "网络错误：" + e.message;
     } finally {
@@ -1404,7 +1452,7 @@ function initPool(poolRoot) {
   async function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers);
     if (poolKey) headers.Authorization = "Bearer " + poolKey;
-    const res = await fetch(
+    const { response: res, data } = await requestJSON(
       url,
       Object.assign({ cache: "no-store" }, opts, { headers }),
     );
@@ -1414,7 +1462,8 @@ function initPool(poolRoot) {
       showKeyPrompt("请输入有效的访问密钥");
       throw new Error("unauthorized");
     }
-    return res;
+    if (!res.ok) throw new Error(errorMessage(data, res.status));
+    return data;
   }
 
   function showKeyPrompt(msg) {
@@ -1430,7 +1479,7 @@ function initPool(poolRoot) {
       return;
     }
     try {
-      const res = await fetch("/api/login", {
+      const { response: res, data } = await requestJSON("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ credential: val }),
@@ -1439,7 +1488,8 @@ function initPool(poolRoot) {
         keyErr.textContent = "密钥无效";
         return;
       }
-      const { role } = await res.json();
+      if (!res.ok) throw new Error(errorMessage(data, res.status));
+      const { role } = data;
       poolKey = val;
       saveAuth(val, role);
       if (role === "admin") {
@@ -1455,8 +1505,7 @@ function initPool(poolRoot) {
 
   async function load() {
     try {
-      const res = await apiFetch("/pool/api/list");
-      const data = await res.json();
+      const data = await apiFetch("/pool/api/list");
       accounts = data.accounts || [];
       current = data.current || "";
       render();
@@ -1537,9 +1586,8 @@ async function loadAppVersion() {
   check.textContent = "检查中…";
   check.classList.remove("is-update");
   try {
-    const response = await fetch("/api/version", { cache: "no-store" });
+    const { response, data: version } = await requestJSON("/api/version");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const version = await response.json();
     document.querySelector("#app-version-text").textContent = version.version;
     document.querySelector("#version-update-dot").classList.toggle("hidden", !version.update_available);
     status.classList.toggle("hidden", !version.update_available);
@@ -1571,11 +1619,17 @@ async function openVersionHistory() {
   dialog.showModal();
   loadAppVersion();
   try {
-    const response = await fetch("/api/changelog", { cache: "no-store" });
+    const response = await fetch("/api/changelog", { cache: "no-store", signal: AbortSignal.timeout(30000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const markdown = await response.text();
+    if (typeof marked === "undefined") {
+      history.style.whiteSpace = "pre-wrap";
+      history.textContent = markdown;
+      return;
+    }
     const releases = [];
     let kind;
-    for (const token of marked.lexer(await response.text())) {
+    for (const token of marked.lexer(markdown)) {
       if (token.type === "heading" && token.depth === 2) {
         const [version, date] = token.text.split(" · ");
         releases.push({ version, date, changes: [] });

@@ -1,0 +1,34 @@
+[
+  {
+    "package": "tom-select",
+    "version": "2.6.2",
+    "file": "tom-select.base.min.js",
+    "sha256": "75fd733a8dcbeda6fc258e341b234561fd0be3ec850f65cf3f035277980d2cc7",
+    "source": "https://registry.npmjs.org/tom-select/-/tom-select-2.6.2.tgz",
+    "integrity": "sha512-eiXIkk82XzzUTOVQDFpy+ZGejuqdTvMukyUyeZBQaKnqW42UoTiTZnrod/eX0rkqJEc4rZY9DZ3zdjV07i29wQ=="
+  },
+  {
+    "package": "tom-select",
+    "version": "2.6.2",
+    "file": "tom-select.css",
+    "sha256": "9927adfdda16f802eed295c3dd0f4845cfb3db2038b62324546a3b6a96a15624",
+    "source": "https://registry.npmjs.org/tom-select/-/tom-select-2.6.2.tgz",
+    "integrity": "sha512-eiXIkk82XzzUTOVQDFpy+ZGejuqdTvMukyUyeZBQaKnqW42UoTiTZnrod/eX0rkqJEc4rZY9DZ3zdjV07i29wQ=="
+  },
+  {
+    "package": "chart.js",
+    "version": "4.6.1",
+    "file": "chart.umd.min.js",
+    "sha256": "87364cc2b2a76a6684929e7d6b80b18a897794db38400caff1fcf1791c6925d2",
+    "source": "https://registry.npmjs.org/chart.js/-/chart.js-4.6.1.tgz",
+    "integrity": "sha512-hJyniucsFmq//EvXYvJ6c6mahPoI3kaxdjVH8awTaJ/fDNWeSqqqArixMJWkWNN6fcYvPU3HneSANFNYtRi61g=="
+  },
+  {
+    "package": "marked",
+    "version": "18.1.2",
+    "file": "marked.umd.js",
+    "sha256": "9eb730d2362ae1a8c6201698f17009e16671be6946d3d06503ddc0575283db7c",
+    "source": "https://registry.npmjs.org/marked/-/marked-18.1.2.tgz",
+    "integrity": "sha512-DfOnvLAQ6WYeWxWO1u4RyFOeqyHup6dks5PPqnoFiooU7ipRvidO/2j8plhAHIiZg574E9ZlzSjUiPMLAzFkgg=="
+  }
+]

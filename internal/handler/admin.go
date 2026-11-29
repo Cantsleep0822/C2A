@@ -18,7 +18,17 @@ import (
 )
 
 func AdminAccounts(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"accounts": service.PublicAccounts()})
+	accounts, err := repository.LoadAccountsContext(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号数据库读取失败或超时，请检查 Turso 连接"})
+		return
+	}
+	public := make([]service.PublicAccount, 0, len(accounts))
+	for i := range accounts {
+		public = append(public, *service.PublicAccountView(&accounts[i]))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"accounts": public, "native": service.DefaultNativeManager().Status(accounts)})
 }
 
 // AdminImportAccounts 批量导入账号。
@@ -161,7 +171,12 @@ func AdminDeleteExpired(c *gin.Context) {
 }
 
 func AdminListKeys(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"keys": repository.ListAPIKeys()})
+	keys, err := repository.ListAPIKeysContext(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "密钥列表读取失败或超时，请检查数据库连接"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"keys": keys})
 }
 
 func AdminCreateKey(c *gin.Context) {
@@ -192,10 +207,12 @@ func AdminDeleteKey(c *gin.Context) {
 func AdminListLogs(c *gin.Context) {
 	limit := atoiDefault(c.Query("limit"), 50)
 	offset := atoiDefault(c.Query("offset"), 0)
-	c.JSON(http.StatusOK, gin.H{
-		"logs":  repository.ListAPILogs(limit, offset),
-		"total": repository.CountAPILogs(),
-	})
+	logs, total, err := repository.LoadAPILogs(c.Request.Context(), limit, offset)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "调用日志读取失败或超时，请检查 Turso 连接"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"logs": logs, "total": total})
 }
 
 func AdminGetLog(c *gin.Context) {

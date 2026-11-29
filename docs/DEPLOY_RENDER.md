@@ -1,5 +1,7 @@
 # Render 免费 Web Service + Turso
 
+`native.7` 修复后台 CDN 依赖卡死及账号调度误报，新增并发/工具等待状态和具体错误码。升级、重试规则与验证边界见 [native.7 修复记录](FIXES_NATIVE_7.md)。升级需要重新构建部署，随后强制刷新页面；无需更换仍有效的 sessionKey。
+
 本版本部署一个 Go 容器。账号、sessionKey、API 密钥、运行配置和日志写入 Turso 的 **libSQL 数据库**，无需 Render 持久磁盘。本次没有执行云端部署，也没有验证你的免费账号；下面的脚本供部署后验收。
 
 ## 1. 准备数据库
