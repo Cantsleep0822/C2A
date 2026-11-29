@@ -27,7 +27,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	if errors.As(err, &ne) {
 		status, code, message = ne.Status, ne.Code, ne.Message
 	}
-	if status == 429 || status == 503 {
+	if status == 429 || status == 503 || status == 529 {
 		c.Header("Retry-After", "2")
 	}
 	c.JSON(status, gin.H{"type": "error", "error": gin.H{"type": code, "message": message}, "request_id": c.GetString("request_id")})
@@ -201,7 +201,7 @@ func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.Tex
 	}
 	for _, b := range out.Blocks {
 		u.OutputTokens += utils.EstimateTokens(b.Text) + utils.EstimateTokens(string(b.Input))
-		u.ThinkingTokens += utils.EstimateTokens(b.Thinking)
+		u.ThinkingTokens += utils.EstimateTokens(b.ReasoningText())
 	}
 	return u
 }
@@ -220,15 +220,19 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 				usage[key] = value
 			}
 		}
-		obj := gin.H{"id": "msg_" + id, "type": "message", "role": "assistant", "model": model, "content": out.Blocks, "stop_reason": out.StopReason, "stop_sequence": nil, "usage": usage}
+		obj := gin.H{"id": "msg_" + id, "type": "message", "role": "assistant", "model": model, "content": anthropicNativeContent(out.Blocks), "stop_reason": out.StopReason, "stop_sequence": out.StopSequence, "usage": usage}
 		for key, value := range out.Metadata {
 			obj[key] = value
 		}
 		return obj
 	case "chat/completions":
 		var texts []string
+		var reasoning []string
 		calls := []gin.H{}
 		for _, b := range out.Blocks {
+			if b.Type == "thinking" && b.ReasoningText() != "" {
+				reasoning = append(reasoning, b.ReasoningText())
+			}
 			if b.Type == "text" {
 				texts = append(texts, b.Text)
 			}
@@ -241,13 +245,16 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 			}
 		}
 		message := gin.H{"role": "assistant", "content": strings.Join(texts, "")}
+		if len(reasoning) > 0 {
+			message["reasoning_content"] = strings.Join(reasoning, "\n\n")
+		}
 		message["native_content"] = out.Blocks
 		finish := "stop"
 		if len(calls) > 0 {
 			message["tool_calls"] = calls
 			finish = "tool_calls"
 		}
-		if out.StopReason == "max_tokens" {
+		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
 			finish = "length"
 		}
 		return gin.H{"id": "chatcmpl-" + id, "object": "chat.completion", "created": created, "model": model, "choices": []gin.H{{"index": 0, "message": message, "finish_reason": finish}}, "usage": gin.H{"prompt_tokens": u.InputTokens, "completion_tokens": u.OutputTokens + u.ThinkingTokens, "total_tokens": u.InputTokens + u.OutputTokens + u.ThinkingTokens}}
@@ -259,6 +266,10 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 			}
 		}
 		obj := responseObject("resp_"+id, model, "completed", text.String(), created)
+		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
+			obj["status"] = "incomplete"
+			obj["incomplete_details"] = gin.H{"reason": "max_output_tokens"}
+		}
 		obj["output"] = responseNativeItems(out)
 		obj["native_content"] = out.Blocks
 		usage["total_tokens"] = u.InputTokens + u.OutputTokens + u.ThinkingTokens
@@ -280,18 +291,19 @@ type nativeOutput struct {
 	toolIndexes         map[int]int
 	toolCount           int
 	argumentsSent       map[int]bool
+	messageIndexes      map[int]int
 	serverItems         map[string]int
 }
 
 func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[string]json.RawMessage) *nativeOutput {
-	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, serverItems: map[string]int{}}
+	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, messageIndexes: map[int]int{}, serverItems: map[string]int{}}
 	if len(metadata) > 0 {
 		n.metadata = metadata[0]
 	}
 	switch endpoint {
 	case "messages":
 		n.message = &messageStream{newSSE(c), -1}
-		msg := gin.H{"id": "msg_" + n.id, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "usage": gin.H{"input_tokens": 0, "output_tokens": 0}}
+		msg := gin.H{"id": "msg_" + n.id, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": gin.H{"input_tokens": 0, "output_tokens": 0}}
 		if len(metadata) > 0 {
 			for key, value := range metadata[0] {
 				msg[key] = value
@@ -317,26 +329,11 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 	}
 	b := n.blocks[e.Index]
 	if n.message != nil {
-		switch e.Type {
-		case "start":
-			data, _ := json.Marshal(e.Block)
-			var block gin.H
-			_ = json.Unmarshal(data, &block)
-			if e.Block.Type == "text" {
-				block["text"] = e.Block.Text
-			}
-			if (e.Block.Type == "tool_use" || e.Block.Type == "server_tool_use" || e.Block.Type == "mcp_tool_use") && block["input"] == nil {
-				block["input"] = gin.H{}
-			}
-			if e.Block.Type == "thinking" {
-				block["thinking"] = e.Block.Thinking
-			}
-			n.message.open(block)
-		case "delta":
-			n.message.delta(gin.H(e.Delta))
-		case "stop":
-			n.message.close()
-		}
+		n.messageEvent(e, b)
+		return
+	}
+	if b.Type == "thinking" || b.Type == "redacted_thinking" {
+		n.reasoningEvent(e, b)
 		return
 	}
 	if n.serverEvent(e) {
@@ -366,7 +363,9 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 			}
 			if e.Delta["type"] == "input_json_delta" && !b.Freeform {
 				n.chat.send(gin.H{"tool_calls": []gin.H{{"index": n.toolIndexes[e.Index], "function": gin.H{"arguments": e.Delta["partial_json"]}}}}, nil)
-				n.argumentsSent[e.Index] = true
+				if strValue(e.Delta["partial_json"]) != "" {
+					n.argumentsSent[e.Index] = true
+				}
 			}
 		case "stop":
 			if b.Type == "tool_use" && b.Freeform {
@@ -377,9 +376,6 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 				n.chat.send(gin.H{"tool_calls": []gin.H{{"index": n.toolIndexes[e.Index], "function": gin.H{"arguments": string(e.Block.Input)}}}}, nil)
 			}
 		}
-		return
-	}
-	if b.Type == "thinking" || b.Type == "redacted_thinking" {
 		return
 	}
 	switch e.Type {
@@ -416,6 +412,9 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 		if e.Delta["type"] == "input_json_delta" && !b.Freeform {
 			p["delta"] = e.Delta["partial_json"]
 			n.response.emit("response.function_call_arguments.delta", p)
+			if strValue(e.Delta["partial_json"]) != "" {
+				n.argumentsSent[e.Index] = true
+			}
 		}
 	case "stop":
 		item := n.items[e.Index]
@@ -428,6 +427,9 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 				n.response.emit("response.custom_tool_call_input.done", gin.H{"output_index": idx, "item_id": item["id"], "input": item["input"]})
 			} else {
 				item["arguments"] = string(e.Block.Input)
+				if !n.argumentsSent[e.Index] {
+					n.response.emit("response.function_call_arguments.delta", gin.H{"output_index": idx, "item_id": item["id"], "delta": item["arguments"]})
+				}
 				n.response.emit("response.function_call_arguments.done", gin.H{"output_index": idx, "item_id": item["id"], "arguments": item["arguments"]})
 			}
 		} else {
@@ -452,7 +454,7 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 				usage[key] = value
 			}
 		}
-		delta := gin.H{"stop_reason": out.StopReason, "stop_sequence": nil}
+		delta := gin.H{"stop_reason": out.StopReason, "stop_sequence": out.StopSequence}
 		for key, value := range out.Metadata {
 			delta[key] = value
 		}
@@ -465,7 +467,7 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 		if out.StopReason == "tool_use" {
 			reason = "tool_calls"
 		}
-		if out.StopReason == "max_tokens" {
+		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
 			reason = "length"
 		}
 		n.chat.finish(reason, u, includeUsage)
@@ -477,7 +479,11 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 		items[n.toolIndexes[key]] = item
 	}
 	obj["output"] = items
-	n.response.emit("response.completed", gin.H{"response": obj})
+	event := "response.completed"
+	if obj["status"] == "incomplete" {
+		event = "response.incomplete"
+	}
+	n.response.emit(event, gin.H{"response": obj})
 }
 func (n *nativeOutput) fail(err error) {
 	payload := gin.H{"type": "native_upstream_error", "message": "Native upstream stream failed; no prompt fallback was used"}

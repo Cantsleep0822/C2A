@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,7 @@ type nativeSession struct {
 type nativePacket struct {
 	event nativeWireEvent
 	err   error
+	size  int
 }
 
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
@@ -287,7 +289,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			return out, err
 		}
 		var ne *NativeError
-		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited") {
+		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded") {
 			return out, err
 		}
 		previousOut, previousErr = out, err
@@ -356,7 +358,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
 				return
 			}
-			if errors.As(err, &ne) && (ne.Status == 429 || ne.Code == "upstream_connection_error") {
+			if errors.As(err, &ne) && (ne.Status == 429 || ne.Status == 529 || ne.Code == "upstream_connection_error") {
 				m.mu.Lock()
 				m.cooldown[s.account] = time.Now().Add(time.Minute)
 				m.mu.Unlock()
@@ -434,8 +436,10 @@ func sameJSON(a, b any) bool {
 
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent)) (NativeTurn, error) {
 	indexes := map[int]int{}
-	partial := map[int]string{}
+	partial := map[int]*strings.Builder{}
 	skipped := map[int]bool{}
+	seen := map[int]bool{}
+	ignored := map[string]bool{}
 	turnBytes := 0
 	managedCalls := 0
 	out.Metadata = map[string]json.RawMessage{}
@@ -452,17 +456,20 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				return out, nativeProtocolError("stream ended before message_stop")
 			}
 			if packet.err != nil {
+				var protocolErr *NativeError
+				if errors.As(packet.err, &protocolErr) {
+					return out, protocolErr
+				}
 				return out, nativeProtocolError("upstream stream interrupted")
 			}
 			e := packet.event
-			encoded, _ := json.Marshal(e)
-			turnBytes += len(encoded)
+			turnBytes += packet.size
 			if turnBytes > 8<<20 {
 				return out, nativeProtocolError("turn exceeded 8 MiB")
 			}
 			switch e.Type {
 			case "error":
-				return out, nativeProtocolError("upstream returned an error event")
+				return out, nativeStreamError(e.Error.Type)
 			case "message_start":
 				if e.Message.UUID != "" {
 					s.parent = e.Message.UUID
@@ -483,6 +490,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					_ = repository.UpdateAccountUsage(s.account, &usage, time.Now().UTC())
 				}
 			case "content_block_start":
+				if e.Index < 0 || seen[e.Index] {
+					return out, nativeProtocolError("duplicate or negative content block index")
+				}
+				seen[e.Index] = true
 				b := e.ContentBlock
 				if b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
@@ -492,7 +503,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 				}
 				if b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking" && b.Type != "tool_use" && b.Type != "server_tool_use" && b.Type != "tool_result" && !ServerResultType(b.Type) {
-					return out, nativeProtocolError("unsupported content block " + b.Type)
+					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
 					known := false
@@ -527,6 +538,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 				}
 				indexes[e.Index] = len(out.Blocks)
+				partial[len(out.Blocks)] = &strings.Builder{}
 				out.Blocks = append(out.Blocks, b)
 				if emit != nil {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
@@ -540,29 +552,21 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					return out, nativeProtocolError("delta without content block")
 				}
 				b := &out.Blocks[i]
-				switch e.Delta["type"] {
-				case "text_delta":
-					v, _ := e.Delta["text"].(string)
-					b.Text += v
-				case "thinking_delta":
-					v, _ := e.Delta["thinking"].(string)
-					b.Thinking += v
-				case "signature_delta":
-					v, _ := e.Delta["signature"].(string)
-					b.Signature += v
-				case "input_json_delta":
-					v, _ := e.Delta["partial_json"].(string)
-					partial[i] += v
-				case "citations_delta":
-					var citations []any
-					_ = json.Unmarshal(b.Extra["citations"], &citations)
-					citations = append(citations, e.Delta["citation"])
-					b.Set("citations", citations)
-				default:
-					return out, nativeProtocolError("unsupported content delta")
+				delta, err := applyNativeDelta(b, e.Delta, partial[i])
+				if err != nil {
+					return out, err
+				}
+				if delta == nil {
+					kind, _ := e.Delta["type"].(string)
+					label := protocolLabel(kind)
+					if kind != "thinking_summary_delta" && !ignored[label] {
+						slog.Debug("[native] ignored web display delta", "delta_type", label, "block_type", protocolLabel(b.Type), "index", e.Index)
+						ignored[label] = true
+					}
+					continue
 				}
 				if emit != nil {
-					emit(NativeEvent{Type: "delta", Index: i, Delta: e.Delta})
+					emit(NativeEvent{Type: "delta", Index: i, Delta: delta})
 				}
 			case "content_block_stop":
 				if skipped[e.Index] {
@@ -579,8 +583,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					delete(s.serverPending, id)
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
-					if partial[i] != "" {
-						b.Input = json.RawMessage(partial[i])
+					if partial[i].Len() > 0 {
+						b.Input = json.RawMessage(partial[i].String())
 					}
 					if len(b.Input) == 0 {
 						b.Input = json.RawMessage(`{}`)
@@ -606,6 +610,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						return out, nativeProtocolError("duplicate upstream tool ID")
 					}
 					if b.Type == "tool_use" {
+						if len(indexes) != 1 {
+							return out, nativeProtocolError("tool call completed with unfinished content blocks")
+						}
 						s.pending[b.ID] = true
 					}
 				}
@@ -613,6 +620,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					emit(NativeEvent{Type: "stop", Index: i, Block: *b})
 				}
 				delete(indexes, e.Index)
+				delete(partial, i)
 				if b.Type == "mcp_tool_use" {
 					managedCalls++
 					if managedCalls > 16 {
@@ -652,6 +660,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				if reason, ok := e.Delta["stop_reason"].(string); ok {
 					out.StopReason = reason
+				}
+				if sequence, ok := e.Delta["stop_sequence"].(string); ok {
+					out.StopSequence = &sequence
 				}
 			case "message_stop":
 				if len(indexes) > 0 {
@@ -694,24 +705,56 @@ func readNativeEvents(ctx context.Context, body io.Reader) <-chan nativePacket {
 		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 4096), 1<<20)
 		var lines []string
+		eventName := ""
 		eventBytes := 0
 		flush := func() bool {
+			name := eventName
+			eventName = ""
 			if len(lines) == 0 {
 				return true
 			}
 			data := strings.Join(lines, "\n")
 			lines = nil
 			eventBytes = 0
+			if strings.TrimSpace(data) == "" {
+				return true
+			}
+			if strings.TrimSpace(data) == "[DONE]" {
+				send(nativePacket{err: nativeProtocolError("upstream stream ended before message_stop")})
+				return false
+			}
 			var event nativeWireEvent
 			if err := json.Unmarshal([]byte(data), &event); err != nil {
-				return send(nativePacket{err: err})
+				send(nativePacket{err: nativeProtocolError("invalid JSON in upstream SSE event")})
+				return false
 			}
-			return send(nativePacket{event: event})
+			if event.Type == "" {
+				event.Type = name
+			}
+			if event.Type == "" {
+				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})
+				return false
+			}
+			return send(nativePacket{event: event, size: len(data)})
 		}
+		firstLine := true
 		for scanner.Scan() {
 			line := scanner.Text()
+			if firstLine {
+				line = strings.TrimPrefix(line, "\uFEFF")
+				firstLine = false
+			}
 			if line == "" {
 				if !flush() {
+					return
+				}
+			} else if name, ok := strings.CutPrefix(line, "event:"); ok {
+				eventName = strings.TrimSpace(name)
+			} else if line == "data" {
+				lines = append(lines, "")
+				eventBytes++
+				if eventBytes > 1<<20 {
+					send(nativePacket{err: nativeProtocolError("SSE event exceeded 1 MiB")})
 					return
 				}
 			} else if data, ok := strings.CutPrefix(line, "data:"); ok {

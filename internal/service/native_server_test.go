@@ -138,6 +138,7 @@ func TestNativeWebSearchConfigurationUsesWebProtocol(t *testing.T) {
 		if tool["type"] != "web_search_v0" || tool["max_uses"] != float64(2) {
 			t.Errorf("wrong search descriptor: %v", tool)
 		}
+		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
 	}))
 	defer server.Close()

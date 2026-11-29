@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.1-native.3`：修复连续调用占用与失败日志，完善镜像连接转发，统一模型名称并传递思考等级。详见 [修改记录与部署后检查](docs/FIXES_2026-11-28.md)。
+当前版本 `v1.3.2-native.4`：修复网页思考摘要触发的 502、Claude Code 标题响应兼容和工具参数流式输出，完善错误分类与 SSE 处理。详见 [本次修改记录与部署后检查](docs/FIXES_2026-11-29.md)；上一版连接与账号修复见 [native.3 记录](docs/FIXES_2026-11-28.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

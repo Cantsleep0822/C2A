@@ -1,0 +1,147 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+func nativeToolBlock(kind string) bool {
+	return kind == "tool_use" || kind == "server_tool_use" || kind == "mcp_tool_use"
+}
+
+// Web thinking summaries are display metadata, not signed API thinking text.
+// Keep them separate so a signature is never paired with rewritten content.
+func summaryText(value any) string {
+	for depth := 0; depth < 4; depth++ {
+		switch v := value.(type) {
+		case string:
+			return v
+		case map[string]any:
+			if nested, ok := v["summary"]; ok {
+				value = nested
+			} else {
+				value = v["text"]
+			}
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// ReasoningText exposes only text supplied by the upstream, including the
+// short public summaries used by the web UI when thinking text is unavailable.
+func (b NativeBlock) ReasoningText() string {
+	if b.Thinking != "" {
+		return b.Thinking
+	}
+	var summaries []any
+	_ = json.Unmarshal(b.Extra["summaries"], &summaries)
+	parts := make([]string, 0, len(summaries))
+	for _, summary := range summaries {
+		if text := summaryText(summary); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// applyNativeDelta validates semantic deltas, and accepts additive web display
+// metadata without sending those unknown delta types to public API clients.
+// Unknown tool deltas fail closed: discarding one could corrupt executable input.
+func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Builder) (map[string]any, error) {
+	kind, ok := delta["type"].(string)
+	if !ok || kind == "" {
+		return nil, nativeProtocolError("content delta is missing its type")
+	}
+	readString := func(field string, valid bool) (string, error) {
+		value, ok := delta[field].(string)
+		if !valid || !ok {
+			return "", nativeProtocolError(fmt.Sprintf("invalid %s for %s block (expected string %s)", protocolLabel(kind), protocolLabel(b.Type), field))
+		}
+		return value, nil
+	}
+	switch kind {
+	case "text_delta":
+		value, err := readString("text", b.Type == "text")
+		if err != nil {
+			return nil, err
+		}
+		b.Text += value
+	case "thinking_delta":
+		value, err := readString("thinking", b.Type == "thinking")
+		if err != nil {
+			return nil, err
+		}
+		b.Thinking += value
+	case "signature_delta":
+		value, err := readString("signature", b.Type == "thinking")
+		if err != nil {
+			return nil, err
+		}
+		b.Signature += value
+	case "thinking_summary_delta":
+		if b.Type != "thinking" {
+			return nil, nativeProtocolError("thinking summary outside a thinking block")
+		}
+		// Observed web shape: {summary: {summary: "..."}}. Some
+		// versions supply a string instead. Unknown shapes remain metadata.
+		var summaries []any
+		_ = json.Unmarshal(b.Extra["summaries"], &summaries)
+		if summary, exists := delta["summary"]; exists {
+			b.Set("summaries", append(summaries, summary))
+		}
+		return nil, nil
+	case "input_json_delta":
+		value, err := readString("partial_json", nativeToolBlock(b.Type))
+		if err != nil {
+			return nil, err
+		}
+		partial.WriteString(value)
+	case "citations_delta":
+		citation, ok := delta["citation"].(map[string]any)
+		if b.Type != "text" || !ok || citation == nil {
+			return nil, nativeProtocolError("invalid citation delta")
+		}
+		var citations []any
+		_ = json.Unmarshal(b.Extra["citations"], &citations)
+		b.Set("citations", append(citations, citation))
+	default:
+		if (b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking") || delta["partial_json"] != nil {
+			return nil, nativeProtocolError(fmt.Sprintf("unsupported content delta %s for %s block", protocolLabel(kind), protocolLabel(b.Type)))
+		}
+		return nil, nil
+	}
+	return delta, nil
+}
+
+// Error/log labels must never include arbitrary upstream content or identifiers.
+func protocolLabel(value string) string {
+	if value == "" || len(value) > 80 {
+		return "unknown"
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return "unknown"
+		}
+	}
+	return value
+}
+
+func nativeStreamError(kind string) error {
+	switch kind {
+	case "rate_limit_error", "rate_limit_exceeded", "message_limit_error", "usage_limit_error":
+		return nativeError(429, "upstream_rate_limited", "Claude.ai account quota or upstream rate limit reached")
+	case "overloaded_error":
+		return nativeError(529, "upstream_overloaded", "Claude.ai is temporarily overloaded; retry shortly")
+	case "authentication_error":
+		return nativeError(401, "upstream_session_expired", "Claude.ai session expired; refresh the account session")
+	case "permission_error":
+		return nativeError(403, "upstream_access_denied", "Claude.ai denied access to this model or conversation")
+	case "invalid_request_error":
+		return nativeError(400, "native_upstream_rejected", "Claude.ai rejected the completion parameters")
+	default:
+		return nativeError(502, "native_upstream_error", "Claude.ai returned an error event ("+protocolLabel(kind)+")")
+	}
+}

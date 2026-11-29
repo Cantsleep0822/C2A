@@ -111,12 +111,13 @@ type NativeEvent struct {
 }
 
 type NativeTurn struct {
-	SessionID  string
-	Account    string
-	Blocks     []NativeBlock
-	StopReason string
-	Metadata   map[string]json.RawMessage
-	Usage      map[string]json.RawMessage
+	SessionID    string
+	Account      string
+	Blocks       []NativeBlock
+	StopReason   string
+	StopSequence *string
+	Metadata     map[string]json.RawMessage
+	Usage        map[string]json.RawMessage
 }
 
 type NativeError struct {
@@ -151,5 +152,5 @@ type nativeWireEvent struct {
 }
 
 func nativeProtocolError(message string) error {
-	return nativeError(502, "native_protocol_error", fmt.Sprintf("Claude.ai native tool protocol: %s; no prompt fallback was used", message))
+	return nativeError(502, "native_protocol_error", fmt.Sprintf("Claude.ai native stream protocol: %s; no prompt fallback was used", message))
 }

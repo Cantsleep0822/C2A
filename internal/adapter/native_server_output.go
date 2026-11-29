@@ -113,6 +113,10 @@ func responseNativeItems(out service.NativeTurn) []gin.H {
 	servers := map[string]gin.H{}
 	for _, b := range out.Blocks {
 		switch {
+		case b.Type == "thinking":
+			if text := b.ReasoningText(); text != "" {
+				items = append(items, gin.H{"id": "rs_" + shortID(), "type": "reasoning", "summary": []gin.H{{"type": "summary_text", "text": text}}})
+			}
 		case b.Type == "tool_use":
 			if b.Freeform {
 				items = append(items, gin.H{"id": "ct_" + shortID(), "type": "custom_tool_call", "call_id": b.ID, "name": b.Name, "input": freeText(b)})

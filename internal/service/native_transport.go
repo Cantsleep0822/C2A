@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"time"
 
 	"claude2api/internal/config"
@@ -112,6 +113,15 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
 		return nil, upstreamRejection(resp.StatusCode, action)
+	}
+	if stream {
+		if header := resp.Header.Get("Content-Type"); header != "" {
+			mediaType, _, parseErr := mime.ParseMediaType(header)
+			if parseErr != nil || mediaType != "text/event-stream" {
+				resp.Body.Close()
+				return nil, nativeProtocolError("completion returned a non-SSE response; check upstream authentication or proxy routing")
+			}
+		}
 	}
 	return resp.Body, nil
 }

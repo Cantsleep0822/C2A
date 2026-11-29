@@ -168,7 +168,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	case "messages":
 		var req anthropicRequest
 		_ = json.Unmarshal(raw, &req)
-		messages, images = normalizeAnthropicMessages(req.Messages)
+		messages, images = normalizeAnthropicNativeMessages(req.Messages)
 		r.System, _ = flattenContent(req.System)
 		// Claude Code adds a changing transport/billing header to the system
 		// blocks. It is not an instruction or part of session identity.
@@ -267,7 +267,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		case "messages":
 			var req anthropicRequest
 			_ = json.Unmarshal(raw, &req)
-			_, images = normalizeAnthropicMessages(req.Messages[len(req.Messages)-1:])
+			_, images = normalizeAnthropicNativeMessages(req.Messages[len(req.Messages)-1:])
 		case "chat/completions":
 			var req openAIChatRequest
 			_ = json.Unmarshal(raw, &req)
@@ -293,4 +293,31 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	r.Images, err = prepareImages(images)
 	return r, err
+}
+
+// Historical signed thinking is retained by the existing web conversation.
+// Never turn it into assistant answer text when importing a fresh history.
+func normalizeAnthropicNativeMessages(input []anthropicMessage) ([]Message, []string) {
+	messages := append([]anthropicMessage(nil), input...)
+	for i, message := range messages {
+		if message.Role != "assistant" {
+			continue
+		}
+		var blocks []json.RawMessage
+		if json.Unmarshal(message.Content, &blocks) != nil {
+			continue
+		}
+		kept := make([]json.RawMessage, 0, len(blocks))
+		for _, block := range blocks {
+			var header struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(block, &header)
+			if header.Type != "thinking" && header.Type != "redacted_thinking" {
+				kept = append(kept, block)
+			}
+		}
+		messages[i].Content, _ = json.Marshal(kept)
+	}
+	return normalizeAnthropicMessages(messages)
 }
