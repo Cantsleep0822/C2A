@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"claude2api/internal/config"
@@ -44,10 +43,13 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		parent = "00000000-0000-4000-8000-000000000000"
 	}
 	payload := map[string]any{
-		"prompt": r.Text, "model": strings.TrimSuffix(r.Model, "-thinking"),
+		"prompt": r.Text, "model": CanonicalModel(r.Model),
 		"tools": tools, "parent_message_uuid": parent,
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
+	}
+	if r.Thinking.Effort != "" {
+		payload["effort"] = r.Thinking.Effort
 	}
 	if files == nil {
 		payload["files"] = []any{}
@@ -102,18 +104,14 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 	if stream {
 		req.Header.Set("accept", "text/event-stream")
 	}
-	resp, err := b.client.client.Do(req)
+	resp, err := doUpstream(b.client.client, req)
 	if err != nil {
 		return nil, nativeError(502, "upstream_connection_error", "Claude.ai connection failed")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
-		code := "native_upstream_rejected"
-		if resp.StatusCode == 429 {
-			code = "upstream_rate_limited"
-		}
-		return nil, nativeError(resp.StatusCode, code, fmt.Sprintf("Claude.ai rejected native %s (HTTP %d); no prompt fallback was used", action, resp.StatusCode))
+		return nil, upstreamRejection(resp.StatusCode, action)
 	}
 	return resp.Body, nil
 }
@@ -142,16 +140,16 @@ func newNativeBackend(ctx context.Context, accountID, model string) (NativeBacke
 		}
 	}()
 	if err := client.WarmUp(); err != nil {
-		return nil, nativeError(502, "upstream_connection_error", "Claude.ai session initialization failed")
+		return nil, nativeSetupError(err, "session initialization")
 	}
 	if client.orgUUID == "" {
 		if _, err := client.GetUserInfo(); err != nil {
-			return nil, nativeError(502, "upstream_connection_error", "Claude.ai organization lookup failed")
+			return nil, nativeSetupError(err, "organization lookup")
 		}
 	}
-	conv, err := client.CreateConversation(strings.TrimSuffix(model, "-thinking"), strings.HasSuffix(model, "-thinking"))
+	conv, err := client.CreateConversation(CanonicalModel(model), true)
 	if err != nil {
-		return nil, nativeError(502, "upstream_connection_error", "Claude.ai conversation creation failed")
+		return nil, nativeSetupError(err, "conversation creation")
 	}
 	initialized = true
 	return &claudeNativeBackend{client: client, conversation: conv, deleteChat: config.Get().ChatDelete}, nil

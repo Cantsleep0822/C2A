@@ -52,6 +52,11 @@ func OpenAIResponses(c *gin.Context) {
 		return
 	}
 	prompt.RawRequest = raw
+	prompt.Thinking, err = service.ParseThinking(raw, model)
+	if err != nil {
+		apiError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	prompt.MaxTokens, prompt.Temperature, prompt.TopP = req.MaxTokens, req.Temperature, req.TopP
 	if len(tools) > 0 {
 		if req.Stream {

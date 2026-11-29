@@ -112,8 +112,8 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			lease.ready = true
 		}
 
-		think := strings.HasSuffix(reqModel, "-thinking")
-		model := strings.TrimSuffix(reqModel, "-thinking")
+		think := prompt.Thinking.Type != "disabled"
+		model := CanonicalModel(reqModel)
 
 		if acct.OrgUUID == "" {
 			info, err := client.GetUserInfo()

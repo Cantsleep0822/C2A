@@ -1,7 +1,9 @@
 package service
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 
 	"claude2api/internal/config"
@@ -13,38 +15,64 @@ import (
 
 type ProxyRoundTripper struct {
 	hc    tlsclient.HttpClient
+	ws    tlsclient.HttpClient
 	mu    sync.Mutex
 	proxy string
 }
 
-func NewProxyRoundTripper() *ProxyRoundTripper {
-	hc, _ := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
-		tlsclient.WithClientProfile(profiles.Chrome_146),
-		// 长超时避免镜像 SSE 被代理 CONNECT 截断。
-		tlsclient.WithTimeoutSeconds(3600),
-		tlsclient.WithInsecureSkipVerify(),
-		tlsclient.WithNotFollowRedirects())
-	hc.SetCookieJar(nil)
-	p := &ProxyRoundTripper{hc: hc, proxy: config.Get().Proxy}
-	_ = hc.SetProxy(p.proxy)
-	return p
+func NewProxyRoundTripper() *ProxyRoundTripper { return &ProxyRoundTripper{} }
+
+func proxyClient(proxy string, websocket bool) (tlsclient.HttpClient, error) {
+	options := []tlsclient.HttpClientOption{tlsclient.WithClientProfile(profiles.Chrome_146), tlsclient.WithProxyUrl(proxy), tlsclient.WithNotFollowRedirects(), tlsclient.WithTimeoutSeconds(3600)}
+	if websocket {
+		options = append(options, tlsclient.WithForceHttp1(), tlsclient.WithTimeoutSeconds(0))
+	}
+	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), options...)
+	if err != nil {
+		return nil, fmt.Errorf("invalid outbound proxy configuration")
+	}
+	client.SetCookieJar(nil)
+	return client, nil
 }
 
 func (p *ProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	p.mu.Lock()
-	if proxy := config.Get().Proxy; proxy != p.proxy {
-		_ = p.hc.SetProxy(proxy)
-		p.proxy = proxy
+	proxy := config.Get().Proxy
+	if p.hc == nil || proxy != p.proxy {
+		hc, err := proxyClient(proxy, false)
+		if err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		ws, err := proxyClient(proxy, true)
+		if err != nil {
+			hc.CloseIdleConnections()
+			p.mu.Unlock()
+			return nil, err
+		}
+		// Replace clients instead of mutating the transport used by active SSE.
+		if p.hc != nil {
+			p.hc.CloseIdleConnections()
+			p.ws.CloseIdleConnections()
+		}
+		p.hc, p.ws, p.proxy = hc, ws, proxy
+	}
+	client := p.hc
+	if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
+		client = p.ws
 	}
 	p.mu.Unlock()
-	fr, _ := fhttp.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), req.Body)
+	fr, err := fhttp.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), req.Body)
+	if err != nil {
+		return nil, err
+	}
 	for k, values := range req.Header {
 		for _, value := range values {
 			fr.Header.Add(k, value)
 		}
 	}
 	fr.Host, fr.ContentLength = req.Host, req.ContentLength
-	resp, err := p.hc.Do(fr)
+	resp, err := doUpstream(client, fr)
 	if err != nil {
 		return nil, err
 	}

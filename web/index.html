@@ -425,6 +425,13 @@
                     <div class="chat-model-picker">
                       <input id="test-model" class="inp" aria-label="选择模型" placeholder="加载模型中…" disabled />
                     </div>
+                    <select id="test-effort" aria-label="思考等级">
+                      <option value="low">思考：低</option>
+                      <option value="medium">思考：中</option>
+                      <option value="high" selected>思考：高</option>
+                      <option value="xhigh">思考：极高</option>
+                      <option value="max">思考：最高</option>
+                    </select>
                     <label class="btn chat-upload"
                       >图片
                       <input
@@ -593,7 +600,9 @@
                 保存设置
               </button>
               <span class="cfg-hint">保存后即时生效，无需重启</span>
+              <button id="btn-connection-check" class="btn">连接诊断</button>
             </div>
+            <div id="connection-check-result" role="status" aria-live="polite"></div>
           </div>
 
         </section>

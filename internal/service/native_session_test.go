@@ -167,6 +167,7 @@ func TestNativeRejectsCrossTenantDuplicateAndChangedTools(t *testing.T) {
 
 func TestNativePoolIsolationAndExpiry(t *testing.T) {
 	m, backends := nativeFixture(t, 2)
+	m.maxPerAccount = 1
 	go backends["account-0"].send(t, toolEvents("call-a")...)
 	a, err := m.Run(context.Background(), nativeReq(), nil)
 	if err != nil {

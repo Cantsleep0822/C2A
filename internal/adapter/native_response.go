@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"claude2api/internal/utils"
@@ -24,7 +27,10 @@ func nativeAPIError(c *gin.Context, err error) {
 	if errors.As(err, &ne) {
 		status, code, message = ne.Status, ne.Code, ne.Message
 	}
-	c.JSON(status, gin.H{"type": "error", "error": gin.H{"type": code, "message": message}})
+	if status == 429 || status == 503 {
+		c.Header("Retry-After", "2")
+	}
+	c.JSON(status, gin.H{"type": "error", "error": gin.H{"type": code, "message": message}, "request_id": c.GetString("request_id")})
 }
 
 func DeleteNativeSession(c *gin.Context) {
@@ -36,9 +42,17 @@ func DeleteNativeSession(c *gin.Context) {
 }
 
 func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool) {
+	started := time.Now()
+	var out service.NativeTurn
+	var firstTokenMs int64
 	r, err := prepareNative(c, raw, endpoint, model)
+	defer func() {
+		c.Set("api_logged", true)
+		logNative(c, raw, endpoint, model, stream, r, out, err, started, firstTokenMs)
+	}()
 	if err != nil {
-		c.JSON(400, gin.H{"error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+		err = &service.NativeError{Status: 400, Code: "invalid_request_error", Message: err.Error()}
+		nativeAPIError(c, err)
 		return
 	}
 	c.Header("X-Tool-Protocol", "native-web")
@@ -46,7 +60,6 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	if len(r.Freeform) > 0 || len(r.Managed) > 0 {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
-	started := time.Now()
 	var wire *nativeOutput
 	var metadata map[string]json.RawMessage
 	var emit func(service.NativeEvent)
@@ -62,27 +75,36 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				return
 			}
 			if wire == nil {
+				firstTokenMs = max(1, time.Since(started).Milliseconds())
 				wire = newNativeOutput(c, endpoint, model, metadata)
 			}
 			wire.event(e)
 		}
 	}
-	out, err := runNative(c.Request.Context(), r, emit)
+	if stream {
+		out, err = runNativeWithHeartbeat(c.Request.Context(), r, emit, func() {
+			newSSE(c)
+			_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
+			c.Writer.Flush()
+		})
+	} else {
+		out, err = runNative(c.Request.Context(), r, nil)
+	}
 	if wire == nil && out.SessionID != "" {
 		c.Header("X-Native-Session-ID", out.SessionID)
 	}
 	if err != nil {
-		if wire == nil {
+		if wire == nil && !c.Writer.Written() {
 			nativeAPIError(c, err)
 		} else {
+			if wire == nil {
+				wire = newNativeOutput(c, endpoint, model, metadata)
+			}
 			wire.fail(err)
 		}
 		return
 	}
 	usage := nativeUsage(r, out)
-	record := repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: started, Success: true, DurationMs: time.Since(started).Milliseconds(), TextUsage: usage}
-	_ = repository.InsertUsage(record)
-	repository.InsertAPILog(repository.APILog{Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: true, StatusCode: 200, DurationMs: record.DurationMs, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens + usage.ThinkingTokens})
 	if stream {
 		if wire == nil {
 			wire = newNativeOutput(c, endpoint, model)
@@ -91,6 +113,83 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		return
 	}
 	c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
+}
+
+var nativeHeartbeatInterval = 15 * time.Second
+
+// Only the HTTP handler goroutine writes to Gin. Slow initialization and long
+// thinking phases still send heartbeats; fast failures keep their HTTP status.
+func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit func(service.NativeEvent), heartbeat func()) (service.NativeTurn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type notification struct {
+		event    service.NativeEvent
+		consumed chan struct{}
+	}
+	events := make(chan notification)
+	type result struct {
+		out service.NativeTurn
+		err error
+	}
+	done := make(chan result, 1)
+	run := runNative
+	go func() {
+		out, err := run(ctx, r, func(e service.NativeEvent) {
+			n := notification{e, make(chan struct{})}
+			select {
+			case events <- n:
+				select {
+				case <-n.consumed:
+				case <-ctx.Done():
+				}
+			case <-ctx.Done():
+			}
+		})
+		done <- result{out, err}
+	}()
+	ticker := time.NewTicker(nativeHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case e := <-events:
+			emit(e.event)
+			close(e.consumed)
+		case v := <-done:
+			return v.out, v.err
+		case <-ticker.C:
+			heartbeat()
+		case <-ctx.Done():
+			return service.NativeTurn{}, &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client cancelled the request"}
+		}
+	}
+}
+
+func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream bool, r service.NativeRequest, out service.NativeTurn, err error, started time.Time, firstTokenMs int64) {
+	u := nativeUsage(r, out)
+	requestID := c.GetString("request_id")
+	entry := repository.APILog{Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200, DurationMs: time.Since(started).Milliseconds(), FirstTokenMs: firstTokenMs, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens}
+	entry.RequestID = requestID
+	if err != nil {
+		entry.StatusCode = 502
+		entry.Error = "Native upstream request failed"
+		var ne *service.NativeError
+		if errors.As(err, &ne) {
+			entry.StatusCode, entry.Error = ne.Status, ne.Code+": "+ne.Message
+		}
+		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
+	}
+	if config.Get().DetailedAPILog {
+		entry.Request, _ = utils.RequestLog(raw)
+		data, _ := json.Marshal(out.Blocks)
+		entry.Response = utils.RedactMedia(string(data)).(string)
+	}
+	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 {
+		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
+	}
+	repository.InsertAPILog(entry)
+	if saveErr := repository.InsertUsage(repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u}); saveErr != nil {
+		slog.Error("[用量统计] 数据库写入失败", "request_id", c.GetString("request_id"))
+	}
 }
 
 func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.TextUsage {

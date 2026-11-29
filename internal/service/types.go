@@ -67,6 +67,7 @@ type SseEvent struct {
 
 // Prompt 是协议适配层交给上游实现的输入。
 type Prompt struct {
+	Thinking    ThinkingOptions
 	Text        string
 	Images      []string
 	RawRequest  json.RawMessage

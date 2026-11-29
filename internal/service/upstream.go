@@ -1,0 +1,72 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
+	tlsclient "github.com/bogdanfinn/tls-client"
+)
+
+var upstreamHeaderTimeout = 45 * time.Second
+
+type upstreamBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *upstreamBody) Close() error { b.cancel(); return b.ReadCloser.Close() }
+
+type upstreamDuplex struct {
+	io.ReadWriteCloser
+	cancel context.CancelFunc
+}
+
+func (b *upstreamDuplex) Close() error { b.cancel(); return b.ReadWriteCloser.Close() }
+
+// Bound connection/response-header waiting without limiting an active SSE or
+// WebSocket to that deadline. A 101 body must keep its Writer implementation.
+func doUpstream(client tlsclient.HttpClient, req *fhttp.Request) (*fhttp.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	timer := time.AfterFunc(upstreamHeaderTimeout, cancel)
+	resp, err := client.Do(req.WithContext(ctx))
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if duplex, ok := resp.Body.(io.ReadWriteCloser); ok {
+		resp.Body = &upstreamDuplex{duplex, cancel}
+	} else {
+		resp.Body = &upstreamBody{resp.Body, cancel}
+	}
+	return resp, nil
+}
+
+func upstreamRejection(status int, stage string) error {
+	code := "native_upstream_rejected"
+	message := fmt.Sprintf("Claude.ai %s rejected (HTTP %d)", stage, status)
+	switch status {
+	case 401:
+		code = "upstream_session_expired"
+		message += "; refresh the account session"
+	case 403:
+		code = "upstream_access_denied"
+		message += "; check account access and Render outbound connectivity"
+	case 429:
+		code = "upstream_rate_limited"
+		message += "; account quota or upstream rate limit reached"
+	}
+	return nativeError(status, code, message)
+}
+
+func nativeSetupError(err error, stage string) error {
+	var ne *NativeError
+	if errors.As(err, &ne) {
+		return err
+	}
+	return nativeError(502, "upstream_connection_error", "Claude.ai "+stage+" failed; check outbound DNS/TLS/proxy connectivity")
+}

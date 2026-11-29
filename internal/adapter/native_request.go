@@ -154,6 +154,10 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		}
 	}
 	var err error
+	r.Thinking, err = service.ParseThinking(raw, model)
+	if err != nil {
+		return r, err
+	}
 	r.Tools, r.Managed, r.Freeform, err = prepareNativeTools(c.Request.Context(), body, endpoint)
 	if err != nil {
 		return r, err
@@ -166,6 +170,16 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		_ = json.Unmarshal(raw, &req)
 		messages, images = normalizeAnthropicMessages(req.Messages)
 		r.System, _ = flattenContent(req.System)
+		// Claude Code adds a changing transport/billing header to the system
+		// blocks. It is not an instruction or part of session identity.
+		lines := strings.Split(r.System, "\n")
+		kept := lines[:0]
+		for _, line := range lines {
+			if !strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
+				kept = append(kept, line)
+			}
+		}
+		r.System = strings.TrimSpace(strings.Join(kept, "\n"))
 		// Preserve complete result blocks, including images and is_error.
 		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "user" {
 			var blocks []map[string]any

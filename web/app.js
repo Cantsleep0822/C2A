@@ -583,6 +583,23 @@ async function saveConfig() {
   }
 }
 
+async function checkConnection() {
+  const btn = $("#btn-connection-check");
+  const result = $("#connection-check-result");
+  btn.disabled = true;
+  result.textContent = "正在检查数据库和上游连接，最多约 25 秒…";
+  try {
+    const data = await api("/api/diagnostics");
+    result.innerHTML = [
+      ["数据库", data.database], ["Claude 上游", data.upstream],
+    ].map(([name, probe]) => `<p><b>${esc(name)}</b>：${esc(probe.message)}${probe.http_status ? ` · HTTP ${Number(probe.http_status)}` : ""} · ${Number(probe.duration_ms)} ms</p>`).join("") + `<p>${esc(data.artifacts)}</p>`;
+  } catch (e) {
+    result.textContent = "诊断请求失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 let chatHistory = [];
 let chatImages = [];
 
@@ -729,6 +746,7 @@ async function sendTestChat() {
       body: JSON.stringify({
         model,
         stream: true,
+        reasoning_effort: $("#test-effort").value,
         messages: chatHistory.slice(0, -1),
       }),
     });
@@ -750,6 +768,7 @@ async function sendTestChat() {
         const raw = line.slice(6).trim();
         if (raw === "[DONE]") continue;
         const data = JSON.parse(raw);
+        if (data.error) throw new Error(data.error.message || data.error.type || "流式请求失败");
         const delta = data.choices?.[0]?.delta?.content || "";
         chatHistory[chatHistory.length - 1].content += delta;
         renderChat();
@@ -937,6 +956,7 @@ async function showLogDetail(id) {
       <div class="log-detail-meta">
         <div class="log-meta-item"><small>请求</small><b>${esc(l.endpoint)}</b><span class="model-icon-label">${esc(l.model || "—")}</span></div>
         ${logMeta("账号", l.account || "—")}
+        ${logMeta("请求 ID", l.request_id || "—")}
         ${logMeta("结果", `${l.success ? "成功" : "失败"} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
         ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} 首字`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
@@ -1077,6 +1097,7 @@ $("#import-mask").addEventListener("click", (e) => {
 });
 $("#btn-del-expired").addEventListener("click", deleteExpired);
 $("#btn-cfg-save").addEventListener("click", saveConfig);
+$("#btn-connection-check").addEventListener("click", checkConnection);
 $("#btn-logout").addEventListener("click", logout);
 $("#btn-key-create").addEventListener("click", createKey);
 $("#btn-test-send").addEventListener("click", sendTestChat);

@@ -19,19 +19,21 @@ import (
 // exchange to separate API turns, following Clove's web protocol. Live
 // connections intentionally stay in memory; a database cannot restore them.
 type NativeManager struct {
-	mu          sync.Mutex
-	sessions    map[string]*nativeSession
-	calls       map[string]string
-	busy        map[string]bool
-	cooldown    map[string]time.Time
-	accounts    func() []repository.Account
-	backend     func(context.Context, string, string) (NativeBackend, error)
-	maxSessions int
-	ttl         time.Duration
-	stop        chan struct{}
+	mu            sync.Mutex
+	sessions      map[string]*nativeSession
+	calls         map[string]string
+	busy          map[string]int
+	maxPerAccount int
+	cooldown      map[string]time.Time
+	accounts      func() []repository.Account
+	backend       func(context.Context, string, string) (NativeBackend, error)
+	maxSessions   int
+	ttl           time.Duration
+	stop          chan struct{}
 }
 
 type nativeSession struct {
+	thinking                                  ThinkingOptions
 	serverPending                             map[string]bool
 	metadata                                  map[string]json.RawMessage
 	paused                                    bool
@@ -49,6 +51,7 @@ type nativeSession struct {
 	callIDs                                   []string
 	last                                      time.Time
 	closed                                    bool
+	reserved                                  bool
 }
 type nativePacket struct {
 	event nativeWireEvent
@@ -56,7 +59,7 @@ type nativePacket struct {
 }
 
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
-	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]bool{}, cooldown: map[string]time.Time{}, accounts: accounts, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{})}
+	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: accounts, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{})}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -86,6 +89,7 @@ func DefaultNativeManager() *NativeManager {
 func CloseNativeSessions() {
 	nativeManagerMu.Lock()
 	m := defaultNativeManager
+	defaultNativeManager = nil
 	nativeManagerMu.Unlock()
 	if m != nil {
 		m.Close()
@@ -141,7 +145,13 @@ func (m *NativeManager) drop(s *nativeSession) {
 	}
 	m.mu.Lock()
 	delete(m.sessions, s.id)
-	delete(m.busy, s.account)
+	if s.reserved {
+		m.busy[s.account]--
+		if m.busy[s.account] == 0 {
+			delete(m.busy, s.account)
+		}
+		s.reserved = false
+	}
 	for _, id := range s.callIDs {
 		delete(m.calls, s.owner+"\x00"+id)
 	}
@@ -152,6 +162,13 @@ func (m *NativeManager) drop(s *nativeSession) {
 }
 
 func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
+	// Database access must not hold the global session lock: tool continuations
+	// and cancellation must remain available while Turso is slow.
+	var accounts []repository.Account
+	if r.ResumeID == "" && r.HistoryID == "" && len(r.Results) == 0 && !r.HasToolHistory {
+		m.reclaimIdleCapacity()
+		accounts = m.accounts()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := r.ResumeID
@@ -179,8 +196,8 @@ func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
 		return nil, nativeError(503, "native_capacity", "Native session capacity reached; retry after existing sessions finish")
 	}
 	var chosen string
-	for _, a := range m.accounts() {
-		if m.busy[a.Email] || time.Now().Before(m.cooldown[a.Email]) || !AccountUsable(&a) || !AccountSupportsModel(&a, r.Model) {
+	for _, a := range accounts {
+		if m.busy[a.Email] >= m.maxPerAccount || time.Now().Before(m.cooldown[a.Email]) || !AccountUsable(&a) || !AccountSupportsModel(&a, r.Model) {
 			continue
 		}
 		if a.Usage != nil {
@@ -194,26 +211,63 @@ func (m *NativeManager) locate(r NativeRequest) (*nativeSession, error) {
 				continue
 			}
 		}
-		chosen = a.Email
-		break
+		if chosen == "" || m.busy[a.Email] < m.busy[chosen] {
+			chosen = a.Email
+		}
 	}
 	if chosen == "" {
-		return nil, nativeError(503, "native_accounts_busy", "No available account supports this model; active native conversations keep their account reserved")
+		return nil, nativeError(503, "native_accounts_busy", "No eligible account has a free completion slot; check model access, account quota and active tool calls")
 	}
 	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
 	m.sessions[s.id] = s
-	m.busy[chosen] = true
+	m.busy[chosen]++
+	s.reserved = true
 	return s, nil
+}
+
+// Idle completed conversations are resumable until expiry or capacity pressure.
+// Never evict a running request, pause_turn or a pending tool-result stream.
+func (m *NativeManager) reclaimIdleCapacity() {
+	m.mu.Lock()
+	if len(m.sessions) < m.maxSessions {
+		m.mu.Unlock()
+		return
+	}
+	sessions := make([]*nativeSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	var oldest *nativeSession
+	var oldestTime time.Time
+	for _, s := range sessions {
+		if !s.mu.TryLock() {
+			continue
+		}
+		if !s.closed && !s.reserved && !s.paused && s.events == nil && len(s.pending) == 0 && (oldest == nil || s.last.Before(oldestTime)) {
+			oldest, oldestTime = s, s.last
+		}
+		s.mu.Unlock()
+	}
+	if oldest != nil && oldest.mu.TryLock() {
+		if !oldest.closed && !oldest.reserved && !oldest.paused && oldest.events == nil && len(oldest.pending) == 0 {
+			m.drop(oldest)
+		}
+		oldest.mu.Unlock()
+	}
 }
 
 // Run serializes each session. Each custom tool is yielded as soon as its
 // structured block completes, like Clove. Parallel results not issued by this
 // session are rejected before any upstream write.
 func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(NativeEvent)) (out NativeTurn, err error) {
+	r.Model = CanonicalModel(r.Model)
 	retries := config.Get().RetryCount
 	if retries > 8 {
 		retries = 8
 	}
+	var previousOut NativeTurn
+	var previousErr error
 	for attempt := 0; ; attempt++ {
 		visible := false
 		forward := func(e NativeEvent) {
@@ -225,6 +279,10 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			}
 		}
 		out, err = m.runOnce(ctx, r, forward)
+		var unavailable *NativeError
+		if previousErr != nil && errors.As(err, &unavailable) && unavailable.Code == "native_accounts_busy" {
+			return previousOut, previousErr
+		}
 		if err == nil || attempt >= retries || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
 			return out, err
 		}
@@ -232,6 +290,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited") {
 			return out, err
 		}
+		previousOut, previousErr = out, err
 	}
 }
 
@@ -251,6 +310,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if r.Model != s.model {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
+	}
+	if s.events != nil && r.Thinking.Explicit && r.Thinking.Effort != s.thinking.Effort {
+		return out, nativeError(409, "native_thinking_in_progress", "Cannot change effort while the existing upstream completion is waiting for tool results; change it on the next user turn")
 	}
 	if r.Continue && !s.paused {
 		return out, nativeError(409, "native_not_paused", "Only pause_turn responses can be continued without a new user message")
@@ -291,14 +353,38 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.last = time.Now()
 		if err != nil {
 			var ne *NativeError
+			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
+				return
+			}
 			if errors.As(err, &ne) && (ne.Status == 429 || ne.Code == "upstream_connection_error") {
 				m.mu.Lock()
 				m.cooldown[s.account] = time.Now().Add(time.Minute)
 				m.mu.Unlock()
 			}
 			m.drop(s)
+		} else if s.events == nil && len(s.pending) == 0 {
+			m.mu.Lock()
+			if s.reserved {
+				m.busy[s.account]--
+				if m.busy[s.account] == 0 {
+					delete(m.busy, s.account)
+				}
+				s.reserved = false
+			}
+			m.mu.Unlock()
 		}
 	}()
+	if !s.reserved {
+		m.mu.Lock()
+		if m.busy[s.account] >= m.maxPerAccount {
+			m.mu.Unlock()
+			// Capacity is transient; do not destroy the saved conversation.
+			return out, nativeError(429, "native_account_capacity", "Account completion slots are busy; retry shortly")
+		}
+		m.busy[s.account]++
+		s.reserved = true
+		m.mu.Unlock()
+	}
 	if s.backend == nil {
 		s.backend, err = m.backend(ctx, s.account, s.model)
 		if err != nil {
@@ -312,6 +398,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		delete(s.pending, result.ID)
 	}
 	if s.events == nil {
+		s.thinking = r.Thinking
 		if r.Text == "" && len(r.Images) == 0 && !r.Continue {
 			return out, nativeError(400, "invalid_request_error", "A user message is required")
 		}

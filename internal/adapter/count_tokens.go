@@ -1,0 +1,26 @@
+package adapter
+
+import (
+	"claude2api/internal/utils"
+	"encoding/json"
+	"github.com/gin-gonic/gin"
+	"net/http"
+)
+
+// The web backend has no official tokenizer endpoint. Make the estimate
+// explicit instead of sending Claude Code to the mirror/login fallback.
+func CountTokens(c *gin.Context) {
+	var request anthropicRequest
+	_, err := bindRequest(c, &request)
+	if err != nil || len(request.Messages) == 0 {
+		apiError(c, http.StatusBadRequest, "messages must be a nonempty array")
+		return
+	}
+	data, _ := json.Marshal(struct {
+		System   json.RawMessage    `json:"system,omitempty"`
+		Messages []anthropicMessage `json:"messages"`
+		Tools    json.RawMessage    `json:"tools,omitempty"`
+	}{request.System, request.Messages, request.Tools})
+	c.Header("X-Usage-Source", "estimated")
+	c.JSON(200, gin.H{"input_tokens": utils.EstimateTokens(string(data))})
+}

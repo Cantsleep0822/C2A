@@ -71,6 +71,11 @@ func AnthropicMessages(c *gin.Context) {
 	prompt.ForceInline = true
 	prompt.Text += "\n\nContinue the conversation above with only the assistant's next response."
 	prompt.RawRequest = raw
+	prompt.Thinking, err = service.ParseThinking(raw, model)
+	if err != nil {
+		apiError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	prompt.MaxTokens, prompt.Temperature, prompt.TopP, prompt.Stop = req.MaxTokens, req.Temperature, req.TopP, req.StopSequences
 	if len(tools) > 0 {
 		if req.Stream {

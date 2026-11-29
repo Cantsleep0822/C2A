@@ -12,7 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func ListModels(c *gin.Context) {
+func availableModels() []gin.H {
 	now := time.Now().Unix()
 	data := make([]gin.H, 0)
 	seen := map[string]bool{}
@@ -21,19 +21,33 @@ func ListModels(c *gin.Context) {
 			continue
 		}
 		for _, model := range service.AccountModels(&account) {
-			ids := []string{model.ID}
-			if model.Thinking {
-				ids = append(ids, model.ID+"-thinking")
-			}
-			for _, id := range ids {
-				if !seen[id] {
-					seen[id] = true
-					data = append(data, gin.H{"id": id, "object": "model", "created": now, "owned_by": "anthropic", "name": model.Name, "context_window": model.ContextWindow})
-				}
+			id := service.CanonicalModel(model.ID)
+			if !seen[id] {
+				seen[id] = true
+				data = append(data, gin.H{"id": id, "object": "model", "type": "model", "created": now, "created_at": time.Unix(now, 0).UTC().Format(time.RFC3339), "owned_by": "anthropic", "name": model.Name, "display_name": model.Name, "context_window": model.ContextWindow})
 			}
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
+	return data
+}
+
+func ListModels(c *gin.Context) {
+	data := availableModels()
+	var first, last any
+	if len(data) > 0 {
+		first, last = data[0]["id"], data[len(data)-1]["id"]
+	}
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data, "has_more": false, "first_id": first, "last_id": last})
+}
+
+func GetModel(c *gin.Context) {
+	for _, model := range availableModels() {
+		if model["id"] == service.CanonicalModel(c.Param("model")) {
+			c.JSON(http.StatusOK, model)
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, gin.H{"type": "error", "error": gin.H{"type": "not_found_error", "message": "Model is not available in this account pool"}})
 }
 
 type openAIChatRequest struct {
@@ -160,6 +174,11 @@ func OpenAIChat(c *gin.Context) {
 		return
 	}
 	prompt.RawRequest = raw
+	prompt.Thinking, err = service.ParseThinking(raw, model)
+	if err != nil {
+		apiError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	prompt.MaxTokens, prompt.Temperature, prompt.TopP, prompt.Stop = req.MaxTokens, req.Temperature, req.TopP, parseStops(req.Stop)
 	if prompt.MaxTokens == 0 {
 		prompt.MaxTokens = req.MaxCompletion

@@ -2,6 +2,8 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -26,6 +28,7 @@ import (
 	"claude2api/internal/service"
 	"claude2api/internal/utils"
 
+	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 )
 
@@ -43,6 +46,11 @@ var forwardReqHeaders = map[string]bool{
 	"anthropic-client-platform": true, "anthropic-client-version": true,
 	"anthropic-client-sha": true, "anthropic-anonymous-id": true, "anthropic-device-id": true,
 	"x-requested-with": true, "sec-fetch-dest": true, "sec-fetch-mode": true, "sec-fetch-site": true,
+	"rsc": true, "next-router-state-tree": true, "next-router-prefetch": true,
+	"next-url": true, "next-action": true, "x-nextjs-data": true,
+	"last-event-id": true, "connection": true, "upgrade": true,
+	"sec-websocket-key": true, "sec-websocket-version": true,
+	"sec-websocket-protocol": true, "sec-websocket-extensions": true,
 }
 
 // 上游响应头黑名单。
@@ -55,7 +63,7 @@ var stripRespHeaders = map[string]bool{
 
 // 需要改写 body 的内容类型。
 var rewriteCT = []string{"text/html", "application/javascript", "text/javascript",
-	"application/json", "text/css"}
+	"application/json", "text/css", "text/x-component"}
 
 // proxyCtx 供 Director 和 ModifyResponse 共享。
 type proxyCtx struct {
@@ -90,8 +98,8 @@ func buildReverseProxy() *httputil.ReverseProxy {
 			if errors.Is(err, context.Canceled) || errors.Is(err, http.ErrAbortHandler) {
 				return
 			}
-			slog.Error("[反代] 上游请求失败", "method", r.Method, "url", r.URL.String(), "err", err)
-			http.Error(w, fmt.Sprintf("upstream error: %s", utils.Truncate(err.Error(), 100)), http.StatusBadGateway)
+			slog.Error("[反代] 上游连接失败", "method", r.Method, "host", r.URL.Host, "path", r.URL.Path)
+			http.Error(w, "Claude.ai upstream connection failed; check Render outbound connectivity and CLAUDE_PROXY", http.StatusBadGateway)
 		},
 	}
 	return rp
@@ -136,6 +144,8 @@ func proxyDirector(req *http.Request) {
 	req.Header.Set("origin", originURL)
 	req.Header.Set("referer", originURL+"/")
 	req.Header.Set("cookie", mergeProxyCookies(pc.browserCookies, cookieHeader(pc.record)))
+	// Avoid forwarding a compressed body after stripping Content-Encoding.
+	req.Header.Set("accept-encoding", "identity")
 }
 
 // maxRewriteBody 是 body 改写上限。
@@ -151,6 +161,13 @@ func proxyModifyResponse(resp *http.Response) error {
 	pc, _ := resp.Request.Context().Value(ctxKey{}).(*proxyCtx)
 	if pc == nil {
 		return nil
+	}
+	// ReverseProxy must see the Upgrade headers and the duplex response body.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return nil
+	}
+	if err := decodeProxyBody(resp); err != nil {
+		return err
 	}
 	ct := resp.Header.Get("content-type")
 	isStream := strings.Contains(ct, "text/event-stream")
@@ -196,7 +213,8 @@ func proxyModifyResponse(resp *http.Response) error {
 	}
 
 	if isStream {
-		resp.Header.Set("Cache-Control", "no-cache")
+		resp.Header.Set("Cache-Control", "no-cache, no-transform")
+		resp.Header.Set("X-Accel-Buffering", "no")
 		if pc.usage != nil {
 			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens)
 		}
@@ -240,9 +258,42 @@ func proxyModifyResponse(resp *http.Response) error {
 	if injectBar {
 		data = injectPoolBar(data, pc.email)
 	}
+	// Validators from the upstream no longer describe a rewritten response.
+	resp.Header.Del("ETag")
+	resp.Header.Del("Content-MD5")
 	resp.Body = io.NopCloser(bytes.NewReader(data))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(data)))
 	resp.ContentLength = int64(len(data))
+	return nil
+}
+
+func decodeProxyBody(resp *http.Response) error {
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	var reader io.Reader
+	switch encoding {
+	case "", "identity":
+		return nil
+	case "gzip":
+		decoded, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return err
+		}
+		reader = decoded
+	case "deflate":
+		decoded, err := zlib.NewReader(resp.Body)
+		if err != nil {
+			return err
+		}
+		reader = decoded
+	case "br":
+		reader = brotli.NewReader(resp.Body)
+	default:
+		return fmt.Errorf("unsupported upstream content encoding %q", encoding)
+	}
+	resp.Body = readCloserPair{reader, resp.Body}
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = -1
 	return nil
 }
 
@@ -368,7 +419,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 	email := record.Email
 	mainOrig := requestOrigin(r)
 	ucOrig := artifactOrigin(r)
-	if onMain {
+	if onMain && ucOrig != "https://"+ucHost {
 		ticket, err := issueArtifactTicket(credential, email)
 		if err != nil {
 			http.Error(w, "artifact authorization unavailable", http.StatusInternalServerError)
@@ -468,6 +519,13 @@ func artifactOrigin(r *http.Request) string {
 	scheme := requestScheme(r)
 	mainHost := hostname(r.Host)
 	ucHostName := hostname(config.Get().WebUCHost)
+	// A public Render hostname has no corresponding localhost/uc.* service.
+	// Leave the official isolated sandbox intact unless a real second hostname
+	// has been configured; never move arbitrary artifact scripts onto the admin origin.
+	local := mainHost == "127.0.0.1" || mainHost == "::1" || mainHost == "localhost"
+	if !local && (ucHostName == "" || ucHostName == "localhost") {
+		return "https://" + ucHost
+	}
 	if ucHostName == "" {
 		if mainHost == "127.0.0.1" || mainHost == "::1" {
 			ucHostName = "localhost"
@@ -492,6 +550,12 @@ func requestScheme(r *http.Request) string {
 		if r.TLS != nil {
 			scheme = "https"
 		}
+	}
+	if scheme == "wss" {
+		return "https"
+	}
+	if scheme == "ws" {
+		return "http"
 	}
 	return scheme
 }
@@ -560,24 +624,25 @@ func parseCookieHeader(header string) map[string]string {
 
 // rewriteBody 改写官网域名。
 func rewriteBody(data []byte, mainOrigin, ucOrigin string) []byte {
-	text := string(data)
-	ucNetloc := strings.SplitN(ucOrigin, "//", 2)
-	ucNet := ucOrigin
-	if len(ucNetloc) == 2 {
-		ucNet = ucNetloc[1]
+	mainNet := strings.TrimPrefix(strings.TrimPrefix(mainOrigin, "https://"), "http://")
+	ucNet := strings.TrimPrefix(strings.TrimPrefix(ucOrigin, "https://"), "http://")
+	wsOrigin := strings.Replace(strings.Replace(mainOrigin, "https://", "wss://", 1), "http://", "ws://", 1)
+	pairs := []string{
+		"https://" + ucHost, ucOrigin, "https://claudeusercontent.com", ucOrigin,
+		ucHost, ucNet, "claudeusercontent.com", ucNet,
+		"https://" + assetsHost, mainOrigin, "https://" + upstreamHost, mainOrigin,
+		"wss://" + upstreamHost, wsOrigin, "ws://" + upstreamHost, wsOrigin,
+		"//" + upstreamHost, "//" + mainNet,
 	}
-	text = strings.ReplaceAll(text, "https://"+ucHost, ucOrigin)
-	text = strings.ReplaceAll(text, "https://claudeusercontent.com", ucOrigin)
-	text = strings.ReplaceAll(text, ucHost, ucNet)
-	text = strings.ReplaceAll(text, "claudeusercontent.com", ucNet)
-	mainNet := mainOrigin
-	if p := strings.SplitN(mainOrigin, "//", 2); len(p) == 2 {
-		mainNet = p[1]
+	// JSON and Flight responses can escape the slashes in absolute URLs.
+	for _, host := range []string{upstreamHost, assetsHost, ucHost, "claudeusercontent.com"} {
+		target := mainOrigin
+		if strings.Contains(host, "claudeusercontent") {
+			target = ucOrigin
+		}
+		pairs = append(pairs, strings.ReplaceAll("https://"+host, "/", `\/`), strings.ReplaceAll(target, "/", `\/`))
 	}
-	text = strings.ReplaceAll(text, "https://"+assetsHost, mainOrigin)
-	text = strings.ReplaceAll(text, "https://"+upstreamHost, mainOrigin)
-	text = strings.ReplaceAll(text, "//"+upstreamHost, "//"+mainNet)
-	return []byte(text)
+	return []byte(strings.NewReplacer(pairs...).Replace(string(data)))
 }
 
 // injectPoolBar 注入账号浮条。

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 // NewMainEngine 构造主站引擎。
 func NewMainEngine() *gin.Engine {
 	r := gin.Default()
+	r.Use(middleware.APIAudit())
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 	r.GET("/readyz", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
@@ -44,6 +46,7 @@ func NewMainEngine() *gin.Engine {
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.GET("/config", handler.AdminGetConfig)
+	admin.GET("/diagnostics", handler.AdminDiagnostics)
 	admin.POST("/config", handler.AdminUpdateConfig)
 	admin.POST("/delete", handler.AdminDeleteAccount)
 	admin.POST("/delete-expired", handler.AdminDeleteExpired)
@@ -70,16 +73,24 @@ func NewMainEngine() *gin.Engine {
 		c.Next()
 	})
 	api.GET("/models", adapter.ListModels)
+	api.GET("/models/:model", adapter.GetModel)
 	api.GET("/native/capabilities", adapter.NativeCapabilities)
 	api.POST("/chat/completions", adapter.OpenAIChat)
 	api.POST("/responses", adapter.OpenAIResponses)
 	api.POST("/messages", adapter.AnthropicMessages)
+	api.POST("/messages/count_tokens", adapter.CountTokens)
 	api.DELETE("/native/sessions/:id", adapter.DeleteNativeSession)
 
 	r.StaticFS("/static", http.FS(web.FS))
 	r.GET("/", page("index.html"))
 
-	r.NoRoute(handler.ServeMainProxy)
+	r.NoRoute(func(c *gin.Context) {
+		if strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+			c.JSON(http.StatusNotFound, gin.H{"type": "error", "error": gin.H{"type": "not_found_error", "message": "Unknown API endpoint"}})
+			return
+		}
+		handler.ServeMainProxy(c)
+	})
 	return r
 }
 

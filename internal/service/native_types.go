@@ -9,6 +9,7 @@ import (
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
+	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue                                        bool
 	Owner, Model, ResumeID, HistoryID, Text, System string

@@ -40,6 +40,7 @@ var runner Runner = service.Dispatcher{}
 
 func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
 	raw, err := c.GetRawData()
+	c.Set("api_request", raw)
 	if err == nil {
 		err = json.Unmarshal(raw, out)
 	}
@@ -47,6 +48,7 @@ func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
 }
 
 func modelOrDefault(model string) string {
+	model = service.CanonicalModel(model)
 	if model == "" {
 		return defaultModel
 	}
@@ -139,6 +141,7 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 
 func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt) (string, repository.TextUsage, bool) {
 	text, usage, err := runAndCollect(endpoint, model, false, prompt, nil)
+	c.Set("api_logged", true)
 	if err != nil {
 		code := http.StatusBadGateway
 		var upstream *service.CompletionError
@@ -239,7 +242,7 @@ type sseWriter struct {
 func newSSE(c *gin.Context) *sseWriter {
 	h := c.Writer.Header()
 	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-cache, no-transform")
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
@@ -269,7 +272,14 @@ func (s *sseWriter) done() {
 }
 
 func apiError(c *gin.Context, code int, msg string) {
-	c.JSON(code, gin.H{"error": gin.H{"message": msg, "type": "api_error"}})
+	kind := "api_error"
+	if code == 400 {
+		kind = "invalid_request_error"
+	}
+	if code == 413 {
+		kind = "request_too_large"
+	}
+	c.JSON(code, gin.H{"type": "error", "error": gin.H{"message": msg, "type": kind}, "request_id": c.GetString("request_id")})
 }
 
 func shortID() string { return strings.ReplaceAll(uuid.NewString(), "-", "")[:24] }

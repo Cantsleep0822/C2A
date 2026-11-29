@@ -33,6 +33,7 @@ const claudeAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 	"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
 type ClaudeAI struct {
+	initErr error
 	// Used only during initialization of a session-owned native client.
 	requestContext context.Context
 	orgUUID        string
@@ -50,17 +51,15 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 		tlsclient.WithClientProfile(profiles.Chrome_146),
 		tlsclient.WithTimeoutSeconds(3000),
 		tlsclient.WithCookieJar(jar),
+		tlsclient.WithProxyUrl(proxy),
 	)
 	if err != nil {
 		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
 	}
-	if proxy != "" {
-		_ = client.SetProxy(proxy)
-	}
 	if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
 		client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
 	}
-	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), modeSet: true}
+	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), modeSet: true, initErr: err}
 	if len(orgUUID) > 0 {
 		claudeAI.orgUUID = orgUUID[0]
 	}
@@ -68,6 +67,9 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 }
 
 func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp.Request, error) {
+	if claudeAI.initErr != nil {
+		return nil, fmt.Errorf("invalid upstream client/proxy configuration")
+	}
 	req, err := fhttp.NewRequest(method, target, body)
 	if err != nil {
 		return nil, err
@@ -92,14 +94,14 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 	req.Header.Set("sec-fetch-dest", "document")
 	req.Header.Set("sec-fetch-mode", "navigate")
 	req.Header.Set("sec-fetch-site", "same-origin")
-	resp, err := claudeAI.client.Do(req)
+	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("网页会话初始化 HTTP %d", resp.StatusCode)
+		return upstreamRejection(resp.StatusCode, "session initialization")
 	}
 	return nil
 }
@@ -110,7 +112,7 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("构造请求失败: %w", err)
 	}
-	resp, err := claudeAI.client.Do(req)
+	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return nil, fmt.Errorf("查询账号信息失败: %w", err)
 	}
@@ -120,9 +122,9 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取响应体失败: %w", err)
 	}
-	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
+	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode)
 	if resp.StatusCode != fhttp.StatusOK {
-		return nil, fmt.Errorf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return nil, upstreamRejection(resp.StatusCode, "account lookup")
 	}
 
 	var acct ClaudeAccount
@@ -162,7 +164,7 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 		req.Header.Set("content-type", w.FormDataContentType())
 		req.Header.Set("referer", claudeAIBaseURL+"/new")
 
-		resp, err := claudeAI.client.Do(req)
+		resp, err := doUpstream(claudeAI.client, req)
 		if err != nil {
 			return out, fmt.Errorf("上传文件失败: %w", err)
 		}
@@ -199,7 +201,7 @@ func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
 			req = req.WithContext(ctx)
 			req.Header.Set("content-type", "application/json")
 			req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
-			resp, doErr := claudeAI.client.Do(req)
+			resp, doErr := doUpstream(claudeAI.client, req)
 			if doErr == nil {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
@@ -247,14 +249,14 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
-	resp, err := claudeAI.client.Do(req)
+	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return fmt.Errorf("更新设置失败: %w", err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
-		return fmt.Errorf("更新设置 HTTP %d", resp.StatusCode)
+		return upstreamRejection(resp.StatusCode, "thinking settings")
 	}
 	return nil
 }
@@ -292,7 +294,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
-	resp, err := claudeAI.client.Do(req)
+	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return "", fmt.Errorf("创建会话失败: %w", err)
 	}
@@ -303,7 +305,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 		return "", fmt.Errorf("读取响应体失败: %w", err)
 	}
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", fmt.Errorf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return "", upstreamRejection(resp.StatusCode, "conversation creation")
 	}
 
 	var out struct {
@@ -360,6 +362,9 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	if prompt.Temperature != nil {
 		body["temperature"] = *prompt.Temperature
 	}
+	if prompt.Thinking.Effort != "" {
+		body["effort"] = prompt.Thinking.Effort
+	}
 	if prompt.TopP != nil {
 		body["top_p"] = *prompt.TopP
 	}
@@ -388,7 +393,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	req.Header.Set("cache-control", "no-cache")
 	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
 
-	resp, err := claudeAI.client.Do(req)
+	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return 500, nil, fmt.Errorf("发送消息失败: %w", err)
 	}

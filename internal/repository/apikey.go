@@ -1,8 +1,10 @@
 package repository
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"time"
 )
 
 // APIKey 是访问密钥。
@@ -58,11 +60,13 @@ func DeleteAPIKey(id int64) int {
 
 // ValidateAPIKey 校验密钥。
 func ValidateAPIKey(value string) bool {
-	if value == "" {
+	if value == "" || db == nil {
 		return false
 	}
 	var cnt int64
-	if err := db.Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error; err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.WithContext(ctx).Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error; err != nil {
 		return false
 	}
 	return cnt > 0

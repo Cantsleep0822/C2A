@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"time"
 
 	"gorm.io/gorm/clause"
@@ -42,8 +43,13 @@ type UsageWindow struct {
 
 // LoadAccounts 读取全部账号。
 func LoadAccounts() []Account {
+	if db == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var out []Account
-	if err := db.Order("id ASC").Find(&out).Error; err != nil {
+	if err := db.WithContext(ctx).Order("id ASC").Find(&out).Error; err != nil {
 		return []Account{}
 	}
 	return out
@@ -51,11 +57,13 @@ func LoadAccounts() []Account {
 
 // AccountByEmail 按邮箱取账号。
 func AccountByEmail(email string) *Account {
-	if email == "" {
+	if email == "" || db == nil {
 		return nil
 	}
 	var a Account
-	if db.Where("email = ?", email).First(&a).Error != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if db.WithContext(ctx).Where("email = ?", email).First(&a).Error != nil {
 		return nil
 	}
 	return &a

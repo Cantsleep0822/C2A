@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -59,7 +60,9 @@ func InsertUsage(record UsageRecord) error {
 	if db == nil {
 		return nil
 	}
-	return db.Create(&record).Error
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return db.WithContext(ctx).Create(&record).Error
 }
 
 func LoadUsage(days, timezoneOffset int, account, group string, offset, limit int) (UsageOverview, error) {

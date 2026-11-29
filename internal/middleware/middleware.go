@@ -112,7 +112,8 @@ func APIKey() gin.HandlerFunc {
 			return
 		}
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-			"error": gin.H{"message": "无效的 API 密钥", "type": "invalid_request_error"},
+			"type": "error", "request_id": c.GetString("request_id"),
+			"error": gin.H{"message": "无效的 API 密钥", "type": "authentication_error"},
 		})
 	}
 }

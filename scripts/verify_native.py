@@ -70,6 +70,7 @@ def read_sse(response):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stream", action="store_true")
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="high")
     args = parser.parse_args()
     base = os.environ.get("GATEWAY_BASE_URL", "").rstrip("/")
     key = os.environ.get("GATEWAY_API_KEY", "")
@@ -87,7 +88,7 @@ def main():
         for _ in range(5):
             if session:
                 headers["X-Native-Session-ID"] = session
-            payload = {"model": model, "max_tokens": 1024, "messages": messages, "tools": tools, "stream": args.stream}
+            payload = {"model": model, "max_tokens": 1024, "messages": messages, "tools": tools, "stream": args.stream, "thinking": {"type": "adaptive"}, "output_config": {"effort": args.effort}}
             request = urllib.request.Request(base + "/v1/messages", json.dumps(payload).encode(), headers)
             with urllib.request.urlopen(request, timeout=180) as response:
                 if response.headers.get("X-Tool-Protocol") != "native-web":
@@ -108,7 +109,7 @@ def main():
             text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
             if not saw_tool or result_secret not in text:
                 raise RuntimeError("Native custom-tool roundtrip was not completed")
-            print("PASS: native-web custom tool, preserved call ID, result continuation and final answer" + (" (SSE)" if args.stream else " (JSON)"))
+            print("PASS: native-web custom tool, preserved call ID, result continuation and final answer" + (" (SSE)" if args.stream else " (JSON)") + ", requested effort=" + args.effort)
             return
         raise RuntimeError("Too many tool rounds")
     finally:

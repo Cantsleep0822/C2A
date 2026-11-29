@@ -2,6 +2,7 @@ services:
   - type: web
     name: claude2api
     runtime: docker
+    region: oregon
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz

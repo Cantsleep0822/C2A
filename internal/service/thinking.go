@@ -1,0 +1,95 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// ThinkingOptions travels with each turn. Effort is never encoded in a model
+// name, converted to a prompt, or silently reduced to a different level.
+type ThinkingOptions struct {
+	Type     string
+	Effort   string
+	Explicit bool
+}
+
+func CanonicalModel(model string) string {
+	return strings.TrimSuffix(strings.TrimSpace(model), "-thinking")
+}
+
+func ParseThinking(raw json.RawMessage, model string) (ThinkingOptions, error) {
+	out := ThinkingOptions{Type: "adaptive", Effort: "high"}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return out, fmt.Errorf("invalid request body")
+	}
+	var effort string
+	setEffort := func(field string, value json.RawMessage) error {
+		if len(value) == 0 || string(value) == "null" {
+			return nil
+		}
+		var level string
+		if json.Unmarshal(value, &level) != nil {
+			return fmt.Errorf("%s must be a string", field)
+		}
+		switch level {
+		case "low", "medium", "high", "xhigh", "max":
+		default:
+			return fmt.Errorf("%s must be low, medium, high, xhigh, or max", field)
+		}
+		if effort != "" && effort != level {
+			return fmt.Errorf("conflicting effort parameters")
+		}
+		effort = level
+		out.Explicit = true
+		return nil
+	}
+	for _, field := range []string{"output_config", "reasoning"} {
+		if value := body[field]; len(value) > 0 && string(value) != "null" {
+			var config map[string]json.RawMessage
+			if json.Unmarshal(value, &config) != nil || config == nil {
+				return out, fmt.Errorf("%s must be an object", field)
+			}
+			if err := setEffort(field+".effort", config["effort"]); err != nil {
+				return out, err
+			}
+		}
+	}
+	for _, field := range []string{"reasoning_effort", "effort"} {
+		if err := setEffort(field, body[field]); err != nil {
+			return out, err
+		}
+	}
+	if effort != "" {
+		out.Effort = effort
+	}
+	if value := body["thinking"]; len(value) > 0 && string(value) != "null" {
+		out.Explicit = true
+		var config struct {
+			Type   string          `json:"type"`
+			Budget json.RawMessage `json:"budget_tokens"`
+		}
+		if json.Unmarshal(value, &config) != nil {
+			return out, fmt.Errorf("thinking must be an object")
+		}
+		switch config.Type {
+		case "adaptive":
+		case "enabled":
+			if strings.HasPrefix(CanonicalModel(model), "claude-sonnet-5") {
+				return out, fmt.Errorf("Sonnet 5 uses adaptive thinking; set output_config.effort instead of thinking.type=%s", config.Type)
+			}
+		case "disabled":
+			return out, fmt.Errorf("disabled thinking is not supported by native web mode; use adaptive thinking with low effort")
+		case "between_tools":
+			return out, fmt.Errorf("between_tools is not available in the Claude.ai web transport; use adaptive thinking with output_config.effort")
+		default:
+			return out, fmt.Errorf("unsupported thinking.type %q", config.Type)
+		}
+		if len(config.Budget) > 0 && string(config.Budget) != "null" {
+			return out, fmt.Errorf("manual thinking budgets are not available in the web transport; use output_config.effort")
+		}
+		out.Type = config.Type
+	}
+	return out, nil
+}

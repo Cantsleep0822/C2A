@@ -160,7 +160,7 @@ func Update(patch map[string]any) (Settings, error) {
 // Environment-owned secrets and deployment settings take precedence over the
 // persisted UI configuration, both at startup and after edits.
 func applyEnvironment(s *Settings) {
-	for key, target := range map[string]*string{"ADMIN_PASSWORD": &s.AdminPassword, "WEB_HOST": &s.WebHost, "CLAUDE_PROXY": &s.Proxy, "TOOL_MODE": &s.ToolMode} {
+	for key, target := range map[string]*string{"ADMIN_PASSWORD": &s.AdminPassword, "WEB_HOST": &s.WebHost, "WEB_UC_HOST": &s.WebUCHost, "CLAUDE_PROXY": &s.Proxy, "TOOL_MODE": &s.ToolMode} {
 		if value, ok := os.LookupEnv(key); ok {
 			*target = strings.TrimSpace(value)
 		}

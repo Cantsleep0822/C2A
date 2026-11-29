@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"time"
@@ -89,6 +90,10 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 	}
 
 	client := NewClaudeAI(sessionKey, config.Get().Proxy, email)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	defer client.client.CloseIdleConnections()
+	client.requestContext = ctx
 	info, err := client.GetUserInfo()
 	if repository.AccountByEmail(account.Email) == nil {
 		return nil, false

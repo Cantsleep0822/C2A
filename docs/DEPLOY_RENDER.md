@@ -76,7 +76,7 @@ python scripts/verify_native.py --stream
 
 工具结果与新的用户文字、图片应分两次发送；同一 Anthropic 用户消息混合这两类内容会返回 400，避免遗漏用户输入。工具结果内部的完整内容块和 `is_error` 会保留。
 
-正在等待工具结果的上游连接保存在内存，不能写入 Turso 后恢复。默认最多 32 个会话、每账号一个保留会话、空闲 5 分钟清理、单条上游 completion 最长 10 分钟。完成任务后可用 DELETE 立即释放账号。服务重启后的旧工具结果会返回 409；需建立新会话。这里的行为独立于平台是否休眠。
+正在等待工具结果的上游连接保存在内存，不能写入 Turso 后恢复。默认最多 32 个会话、每账号最多 4 条活动生成/工具流、空闲 5 分钟清理、单条上游 completion 最长 10 分钟。已完成回合立即释放生成名额；容量不足时回收已完成的空闲会话。完成任务后也可用 DELETE 释放会话。服务重启后的旧工具结果会返回 409；需建立新会话。这里的行为独立于平台是否休眠。
 
 单轮输出限制 8 MiB，单条 SSE 数据行和完整事件限制 1 MiB；防止异常响应占满免费实例内存。Token 用量是本地可见文本估算，响应头 `X-Usage-Source: estimated` 标识；不等同于 Claude 官方计费或完整上下文统计。
 
@@ -103,3 +103,11 @@ go run ./cmd/server
 Docker 守护进程在本机不可用，因此容器运行未测试；已提供 Linux 无 CGO 构建与 CI 工作流。真实 Claude 免费账号、Render 出口网络和 Turso Cloud 由你部署后验收。
 
 参考：[Render Free](https://render.com/docs/free)、[Render Blueprint](https://render.com/docs/blueprint-spec)、[Turso Go SDK](https://docs.turso.tech/sdk/go)。
+
+## native.3 连接与思考等级
+
+后台“系统设置 → 连接诊断”可以分别检查数据库和上游账号接口。诊断不会进行模型生成。模型只列出无 `-thinking` 后缀的 ID，Messages 使用 `output_config.effort`，Chat 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`，默认 high。五档 effort 原值转发；真实网页后端接受情况仍需账号验证。正在等待工具结果的同一条上游流不能中途改等级。
+
+公网 Artifacts 默认保留官方隔离域名；如需私有沙箱反代，在 Render 配置 `WEB_UC_HOST` 为已通过 DNS/TLS 绑定到本服务的另一个域名。不要填写 localhost 或凭空构造 uc.*.onrender.com，也不要使用后台主域名作为沙箱。
+
+本次上游源码对照、完整修复说明和验证边界见 [FIXES_2026-11-28.md](FIXES_2026-11-28.md)。

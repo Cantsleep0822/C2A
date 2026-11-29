@@ -1,9 +1,15 @@
 package repository
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"time"
+)
 
 // APILog 是 2api 调用日志。
 type APILog struct {
+	RequestID      string          `json:"request_id" gorm:"index"`
 	ID             int64           `json:"id" gorm:"primaryKey"`
 	CreatedAt      string          `json:"created_at"`
 	Endpoint       string          `json:"endpoint"`
@@ -39,7 +45,12 @@ func InsertAPILog(l APILog) {
 	if l.CreatedAt == "" {
 		l.CreatedAt = nowUTC()
 	}
-	_ = db.Create(&l).Error
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.WithContext(ctx).Create(&l).Error; err != nil {
+		// Do not log a database URL/token or the raw request body.
+		slog.Error("[调用日志] 数据库写入失败", "endpoint", l.Endpoint, "status", l.StatusCode)
+	}
 }
 
 // ListAPILogs 返回调用日志。

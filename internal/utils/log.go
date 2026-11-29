@@ -26,6 +26,11 @@ func RedactMedia(value any) any {
 			}
 		}
 		for key, child := range item {
+			switch strings.ToLower(key) {
+			case "authorization", "authorization_token", "api_key", "apikey", "x-api-key", "sessionkey", "cookie", "password", "auth_token":
+				item[key] = "[redacted]"
+				continue
+			}
 			if key == "image_url" {
 				if image, ok := child.(map[string]any); ok {
 					if data, ok := image["url"].(string); ok && !strings.HasPrefix(data, "data:") && !strings.HasPrefix(data, "https://") && !strings.HasPrefix(data, "http://") {
