@@ -7,7 +7,7 @@ func NativeCapabilities(c *gin.Context) {
 		"protocol":           "native-web",
 		"upstream_verified":  false,
 		"system_transport":   "personalized_styles plus explicit first-turn request instructions; no synthetic context.txt; web instructions are not the official API system role",
-		"web_internal_tools": "Known web sandbox calls stay upstream and are excluded from public API content; registered client tools retain their original names and call IDs",
+		"web_internal_tools": "Known web sandbox and tool_search calls stay upstream and are excluded from public API content; registered client tools retain their original names and call IDs. Search results never authorize unregistered executors.",
 		"tool_updates": gin.H{
 			"during_tool_results":    "Additions, reordering and description/cache/streaming-hint changes are accepted without interrupting result submission. New definitions take effect at the next completion boundary; active schemas and executors remain fixed.",
 			"at_completion_boundary": "Tools may be replaced or cleared with an explicit empty array. Omitted tools inherit the saved configuration.",
@@ -24,7 +24,7 @@ func NativeCapabilities(c *gin.Context) {
 			"anthropic_output":  "Only upstream-signed thinking and nonempty redacted data are emitted. Signed thinking is buffered until block completion; signatures are never synthesized.",
 			"openai_output":     "Public reasoning text is available in Chat reasoning_content and Responses reasoning summary items.",
 		},
-		"server_tools":   []string{"web_search_*", "web_fetch_*", "code_execution_*"},
+		"server_tools":   []string{"web_search_*", "web_fetch_*", "code_execution_*", "tool_search_tool_regex*", "tool_search_tool_bm25*"},
 		"client_tools":   []string{"function", "bash_*", "text_editor_*", "computer_*"},
 		"openai_aliases": gin.H{"web_search": "web_search_20250305", "code_interpreter": "code_execution_20250825"},
 		"bridges":        gin.H{"mcp": "gateway executes remote Streamable HTTP MCP tools", "free_text": "single string JSON argument; no grammar enforcement", "tool_result_context": "Accompanying user text is appended as a labelled block to the last upstream tool result; IDs, original result blocks and is_error are preserved"},

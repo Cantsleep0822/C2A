@@ -14,6 +14,12 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 	if family, _ := service.BuiltinToolKind(typ); family != "" {
 		name, _ := tool["name"].(string)
 		expected := family
+		if strings.HasPrefix(family, "tool_search_tool_") {
+			expected = "tool_search"
+			if tool["defer_loading"] == true {
+				return nil, fmt.Errorf("tool_search itself cannot use defer_loading")
+			}
+		}
 		if family == "text_editor" {
 			expected = "str_replace_based_edit_tool"
 			if typ == "text_editor_20241022" || typ == "text_editor_20250124" {

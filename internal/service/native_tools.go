@@ -48,10 +48,13 @@ func nativeToolContract(tool map[string]any) map[string]any {
 // passed through; recognition does not assert that a given web account supports
 // the version. Unsupported upstream capabilities remain explicit errors.
 func BuiltinToolKind(typ string) (name string, server bool) {
+	if typ == "tool_search_tool_regex" || typ == "tool_search_tool_bm25" {
+		return typ, true
+	}
 	if typ == "web_search_v0" {
 		return "web_search", true
 	}
-	for _, family := range []string{"web_search", "web_fetch", "code_execution", "bash", "text_editor", "computer"} {
+	for _, family := range []string{"web_search", "web_fetch", "code_execution", "tool_search_tool_regex", "tool_search_tool_bm25", "bash", "text_editor", "computer"} {
 		version, ok := strings.CutPrefix(typ, family+"_")
 		if !ok || len(version) != 8 {
 			continue
@@ -63,7 +66,7 @@ func BuiltinToolKind(typ string) (name string, server bool) {
 			}
 		}
 		if valid {
-			return family, family == "web_search" || family == "web_fetch" || family == "code_execution"
+			return family, family == "web_search" || family == "web_fetch" || family == "code_execution" || strings.HasPrefix(family, "tool_search_tool_")
 		}
 	}
 	return "", false
@@ -102,7 +105,7 @@ func ServerResultType(typ string) bool {
 func webInternalTool(name string) bool {
 	switch name {
 	case "bash_tool", "view", "create_file", "str_replace", "present_files",
-		"artifacts", "repl", "web_search", "web_fetch":
+		"artifacts", "repl", "web_search", "web_fetch", "tool_search":
 		return true
 	}
 	return false

@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.6-native.8`：修复 Claude Code 动态发现 MCP 工具引起的续接 409、跨工具轮次的固定连接超时、镜像账号切换 HTTP 0，以及数据库异常误报登录失效；调用日志增加网页会话关联。详见 [本次调查、修改与部署检查](docs/FIXES_NATIVE_8.md)；上一版见 [native.7 记录](docs/FIXES_NATIVE_7.md)。
+当前版本 `v1.3.7-native.9`：修复上游内部 `tool_search` 导致原生流中断及后续连续 409；补齐镜像 Frame 路由头、健康探测、静态资源与翻译文件兼容，增加只读会话查看、错误关联和 Turso 瞬时读取重试。工具定义仍走结构化 `tools`，结果回传同一上游连接。详见 [本次调查、修改与部署检查](docs/FIXES_NATIVE_9.md)；上一版见 [native.8 记录](docs/FIXES_NATIVE_8.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

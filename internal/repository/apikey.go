@@ -86,7 +86,10 @@ func ValidateAPIKeyContext(parent context.Context, value string) (bool, error) {
 	var cnt int64
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	if err := db.WithContext(ctx).Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error; err != nil {
+	if err := readWithRetry(ctx, func() error {
+		cnt = 0
+		return db.WithContext(ctx).Model(&APIKey{}).Where("key = ? AND enabled = 1", value).Count(&cnt).Error
+	}); err != nil {
 		return false, err
 	}
 	return cnt > 0, nil

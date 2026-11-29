@@ -1,0 +1,57 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/url"
+	"time"
+
+	"claude2api/internal/config"
+	"claude2api/internal/repository"
+	"claude2api/internal/utils"
+	fhttp "github.com/bogdanfinn/fhttp"
+	"github.com/google/uuid"
+)
+
+// ReadConversation only issues GET. Opening diagnostics must never attach to,
+// restart, cancel or submit results to a live native completion.
+func ReadConversation(ctx context.Context, account *repository.Account, conversation string) (map[string]any, error) {
+	if account == nil || !AccountUsable(account) || account.OrgUUID == "" {
+		return nil, nativeError(409, "account_unavailable", "The log's account is unavailable; refresh that account before reading its history")
+	}
+	if _, err := uuid.Parse(conversation); err != nil {
+		return nil, nativeError(400, "invalid_conversation", "Invalid conversation identifier")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, account.OrgUUID)
+	defer client.client.CloseIdleConnections()
+	return client.readConversation(ctx, claudeAIBaseURL, conversation)
+}
+
+func (client *ClaudeAI) readConversation(ctx context.Context, base, conversation string) (map[string]any, error) {
+	target := base + "/api/organizations/" + url.PathEscape(client.orgUUID) + "/chat_conversations/" + url.PathEscape(conversation) + "?tree=True&rendering_mode=messages&render_all_tools=true"
+	req, err := client.request(fhttp.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := doUpstream(client.client, req.WithContext(ctx))
+	if err != nil {
+		return nil, nativeError(502, "upstream_connection_error", "Cannot read the upstream conversation")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, upstreamRejection(resp.StatusCode, "conversation read")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
+	if err != nil || len(data) > 16<<20 {
+		return nil, nativeError(502, "conversation_read_failed", "Conversation response was interrupted or exceeded 16 MiB")
+	}
+	var value map[string]any
+	if json.Unmarshal(data, &value) != nil || value == nil || value["chat_messages"] == nil {
+		return nil, nativeError(502, "conversation_format_error", "Upstream did not return a conversation with chat_messages; check account authentication and web protocol")
+	}
+	return utils.RedactMedia(value).(map[string]any), nil
+}

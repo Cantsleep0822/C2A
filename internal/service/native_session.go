@@ -36,6 +36,12 @@ type NativeManager struct {
 	turnTimeout   time.Duration
 	refreshModels func(context.Context, repository.Account) bool
 	lastRefresh   map[string]time.Time
+	failures      map[string]nativeFailure
+}
+
+type nativeFailure struct {
+	code, message string
+	expires       time.Time
 }
 
 type nativeSession struct {
@@ -132,6 +138,11 @@ func (m *NativeManager) Close() {
 
 func (m *NativeManager) expire(now time.Time) {
 	m.mu.Lock()
+	for key, failure := range m.failures {
+		if !now.Before(failure.expires) {
+			delete(m.failures, key)
+		}
+	}
 	sessions := make([]*nativeSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		sessions = append(sessions, s)
@@ -247,11 +258,19 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if id == "" && len(r.Results) == 0 && r.HistoryID != "" {
 		id = m.calls[r.Owner+"\x00"+r.HistoryID]
 		if id == "" {
+			if failure := m.previousFailure(r.Owner, "call", r.HistoryID); failure != nil {
+				return nil, failure
+			}
 			return nil, nativeError(409, "native_session_lost", "Native session for tool history is unavailable; start a new conversation")
 		}
 	}
 	for _, result := range r.Results {
 		found := m.calls[r.Owner+"\x00"+result.ID]
+		if found == "" {
+			if failure := m.previousFailure(r.Owner, "call", result.ID); failure != nil {
+				return nil, failure
+			}
+		}
 		if found == "" || (id != "" && id != found) {
 			return nil, nativeError(409, "native_session_lost", "Tool call is unknown, expired, or belongs to another session; start a new conversation")
 		}
@@ -260,6 +279,9 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if id != "" {
 		s := m.sessions[id]
 		if s == nil || s.owner != r.Owner {
+			if failure := m.previousFailure(r.Owner, "session", id); failure != nil {
+				return nil, failure
+			}
 			return nil, nativeError(409, "native_session_lost", "Native session is unavailable; start a new conversation")
 		}
 		return s, nil
@@ -465,6 +487,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.cooldown[s.account] = time.Now().Add(time.Duration(delay) * time.Second)
 				m.mu.Unlock()
 			}
+			failure := err
+			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
+				failure = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
+			}
+			m.rememberFailure(s, failure)
 			m.drop(s)
 		} else if s.events == nil && len(s.pending) == 0 {
 			m.mu.Lock()

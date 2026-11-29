@@ -62,7 +62,10 @@ func LoadAccountsContext(parent context.Context) ([]Account, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	out := []Account{}
-	err := db.WithContext(ctx).Order("id ASC").Find(&out).Error
+	err := readWithRetry(ctx, func() error {
+		out = []Account{}
+		return db.WithContext(ctx).Order("id ASC").Find(&out).Error
+	})
 	return out, err
 }
 
@@ -79,7 +82,10 @@ func AccountByEmailContext(parent context.Context, email string) (*Account, erro
 	var a Account
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	if err := db.WithContext(ctx).Where("email = ?", email).First(&a).Error; err != nil {
+	if err := readWithRetry(ctx, func() error {
+		a = Account{}
+		return db.WithContext(ctx).Where("email = ?", email).First(&a).Error
+	}); err != nil {
 		return nil, err
 	}
 	return &a, nil

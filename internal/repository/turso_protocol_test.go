@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,7 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 	defer conn.Close()
 	var mu sync.Mutex
 	var slow atomic.Bool
+	var failNext atomic.Bool
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if slow.Load() {
@@ -64,6 +66,12 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Error(err)
 			return
+		}
+		for _, request := range payload.Requests {
+			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(request.Stmt.SQL)), "SELECT") && failNext.Swap(false) {
+				http.Error(w, `{"error":"temporary database outage"}`, http.StatusServiceUnavailable)
+				return
+			}
 		}
 		results := []any{}
 		for _, request := range payload.Requests {
@@ -177,6 +185,22 @@ func TestTursoHTTPDriverRepositoryRoundTrip(t *testing.T) {
 	}
 	if !ValidateAPIKey("http-api-key") {
 		t.Fatal("key roundtrip failed")
+	}
+	for _, read := range []func() error{
+		func() error { _, err := AccountByEmailContext(context.Background(), account.Email); return err },
+		func() error { _, err := LoadAccountsContext(context.Background()); return err },
+		func() error {
+			valid, err := ValidateAPIKeyContext(context.Background(), "http-api-key")
+			if err == nil && !valid {
+				return fmt.Errorf("valid credential lost after temporary outage")
+			}
+			return err
+		},
+	} {
+		failNext.Store(true)
+		if err := read(); err != nil {
+			t.Fatalf("libSQL read did not recover after 503: %v", err)
+		}
 	}
 	InsertAPILog(APILog{RequestID: "fixture-request", NativeSessionID: "ns-fixture", ConversationID: "fixture-conversation", StopReason: "tool_use"})
 	logs, _, err := LoadAPILogs(context.Background(), 1, 0)

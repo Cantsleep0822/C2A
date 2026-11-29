@@ -30,6 +30,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 const (
@@ -46,6 +47,13 @@ var forwardReqHeaders = map[string]bool{
 	"anthropic-client-platform": true, "anthropic-client-version": true,
 	"anthropic-client-sha": true, "anthropic-anonymous-id": true, "anthropic-device-id": true,
 	"x-service-name": true, "x-organization-uuid": true,
+	// Frame uses this routing header to select its backend. Omitting it sends
+	// /api/frame/* to the legacy API, which answers not_found_error.
+	"x-frame-cp": true, "x-frame-surface": true, "x-frame-platform": true,
+	"x-frame-thumb-host": true, "x-frame-client-version": true, "x-frame-session-id": true,
+	"x-expected-account": true, "cache-control": true, "pragma": true,
+	"x-device-attestation": true, "x-trusted-device-signature-format": true,
+	"x-trusted-device-signature": true, "x-trusted-device-timestamp": true,
 	"connect-protocol-version": true, "connect-timeout-ms": true,
 	"connect-accept-encoding": true, "connect-content-encoding": true,
 	"x-csrf-token": true, "anthropic-client-feature-flags": true,
@@ -97,7 +105,7 @@ var newProxy = buildReverseProxy()
 // buildReverseProxy 构造共享反代。
 func buildReverseProxy() *httputil.ReverseProxy {
 	rp := &httputil.ReverseProxy{
-		Transport:      service.NewProxyRoundTripper(),
+		Transport:      mirrorAssetTransport{service.NewProxyRoundTripper()},
 		FlushInterval:  -1,
 		Director:       proxyDirector,
 		ModifyResponse: proxyModifyResponse,
@@ -165,6 +173,10 @@ func proxyDirector(req *http.Request) {
 		if pc.record != nil && pc.record.OrgUUID != "" && orig.Get("X-Organization-UUID") != "" {
 			req.Header.Set("X-Organization-UUID", pc.record.OrgUUID)
 		}
+	} else {
+		for _, key := range []string{"X-Expected-Account", "X-Organization-UUID", "X-Device-Attestation", "X-Trusted-Device-Signature-Format", "X-Trusted-Device-Signature", "X-Trusted-Device-Timestamp"} {
+			req.Header.Del(key)
+		}
 	}
 	// Avoid forwarding a compressed body after stripping Content-Encoding.
 	req.Header.Set("accept-encoding", "identity")
@@ -193,6 +205,7 @@ func proxyModifyResponse(resp *http.Response) error {
 	resp.Header.Del("X-Mirror-Error")
 	if resp.StatusCode >= 400 {
 		resp.Header.Set("X-Mirror-Error", fmt.Sprintf("upstream_http_%d", resp.StatusCode))
+		resp.Header.Set("Cache-Control", "no-store")
 	}
 	preserveBody := strings.Contains(strings.ToLower(resp.Header.Get("Content-Disposition")), "attachment") || resp.StatusCode == http.StatusPartialContent
 	if !preserveBody {
@@ -201,6 +214,14 @@ func proxyModifyResponse(resp *http.Response) error {
 		}
 	}
 	ct := resp.Header.Get("content-type")
+	trace := middleware.MirrorAuditFrom(resp.Request)
+	if trace != nil {
+		trace.UpstreamHost, trace.UpstreamStatus = resp.Request.URL.Host, resp.StatusCode
+	}
+	if pc.onMain && strings.Contains(ct, "text/html") {
+		// Account HTML and its versioned module graph must be fetched together.
+		resp.Header.Set("Cache-Control", "no-store")
+	}
 	isStream := strings.Contains(ct, "text/event-stream")
 	if pc.onMain && isLoginRedirect(resp.Header.Get("Location")) && !strings.Contains(resp.Request.Header.Get("Accept"), "text/html") {
 		resp.Body.Close()
@@ -317,6 +338,9 @@ func proxyModifyResponse(resp *http.Response) error {
 		return nil
 	}
 	resp.Body.Close()
+	if trace != nil && resp.StatusCode >= 400 {
+		trace.UpstreamError = utils.UpstreamErrorLabel(data)
+	}
 	if needRewrite {
 		data = rewriteBody(data, pc.mainOrig, pc.ucOrig)
 	}
@@ -425,6 +449,7 @@ func isLoginRedirect(loc string) bool {
 
 // ServeMainProxy 处理主站反代。
 func ServeMainProxy(c *gin.Context) {
+	c.Request = middleware.WithMirrorAudit(c.Request, &middleware.MirrorAudit{})
 	ServeReverseProxy(c.Writer, c.Request, true)
 }
 
@@ -435,6 +460,17 @@ func ServeUCProxy(c *gin.Context) {
 
 // ServeReverseProxy 是反代入口。
 func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
+	// The web client probes this URL with credentials omitted for bundle
+	// health/reload directives. The gateway has none and exposes no account data.
+	if onMain && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/edge-api/client-health/check" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"announce":[]}`)
+		}
+		return
+	}
 	// Public bundles need neither a pool login nor an account session, including
 	// when a module loader omits credentials or the login cookie has expired.
 	// Private /api/assets and all API/telemetry paths still require auth.
@@ -492,6 +528,17 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		return
 	}
 	email := record.Email
+	if trace := middleware.MirrorAuditFrom(r); trace != nil {
+		trace.Account = email
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		for i := 0; i+1 < len(parts); i++ {
+			if parts[i] == "chat_conversations" || parts[i] == "chat_conversations_v2" {
+				if id, err := uuid.Parse(parts[i+1]); err == nil {
+					trace.ConversationID = id.String()
+				}
+			}
+		}
+	}
 	mainOrig := requestOrigin(r)
 	ucOrig := artifactOrigin(r)
 	if onMain && ucOrig != "https://"+ucHost {
@@ -547,6 +594,9 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 			pc.inputTokens += utils.EstimateTokens(style.Prompt)
 		}
 		pc.usage = &repository.UsageRecord{Account: email, Model: message.Model, Endpoint: "mirror", CreatedAt: time.Now().UTC()}
+		if trace := middleware.MirrorAuditFrom(r); trace != nil {
+			trace.Model = message.Model
+		}
 	}
 	ctx := context.WithValue(r.Context(), ctxKey{}, pc)
 	defer func() {
@@ -591,8 +641,10 @@ func publicMirrorAsset(r *http.Request) bool {
 			return false
 		}
 	}
-	return strings.HasPrefix(path, "/claude-ai/v2/assets/") || strings.HasPrefix(path, "/_next/static/")
+	return strings.HasPrefix(path, "/claude-ai/v2/assets/") || strings.HasPrefix(path, "/_next/static/") || publicCatalogPath.MatchString(path)
 }
+
+var publicCatalogPath = regexp.MustCompile(`^/i18n/(?:s/)?[A-Za-z][A-Za-z0-9-]{0,35}\.json$`)
 
 func artifactAuth(path string) (string, string, string, bool) {
 	if !strings.HasPrefix(path, authPrefix) {
@@ -750,11 +802,12 @@ func rewriteBody(data []byte, mainOrigin, ucOrigin string) []byte {
 		"https://" + ucHost, ucOrigin, "https://claudeusercontent.com", ucOrigin,
 		ucHost, ucNet, "claudeusercontent.com", ucNet,
 		"https://" + assetsHost, mainOrigin, "https://" + upstreamHost, mainOrigin,
+		"https://assets.claude.ai", mainOrigin, "//assets.claude.ai/", "//" + mainNet + "/",
 		"wss://" + upstreamHost, wsOrigin, "ws://" + upstreamHost, wsOrigin,
 		"//" + upstreamHost, "//" + mainNet,
 	}
 	// JSON and Flight responses can escape the slashes in absolute URLs.
-	for _, host := range []string{upstreamHost, assetsHost, ucHost, "claudeusercontent.com"} {
+	for _, host := range []string{upstreamHost, assetsHost, "assets.claude.ai", ucHost, "claudeusercontent.com"} {
 		target := mainOrigin
 		if strings.Contains(host, "claudeusercontent") {
 			target = ucOrigin

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"claude2api/internal/config"
+	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
 )
 
@@ -149,6 +150,10 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
 		rejection := upstreamRejection(resp.StatusCode, action)
 		if failure, ok := rejection.(*NativeError); ok {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+			if label := utils.UpstreamErrorLabel(data); label != "" {
+				failure.Message += "; upstream_error=" + label
+			}
 			if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
 				failure.RetryAfter = min(seconds, 86400)
 			} else if until, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && until.After(time.Now()) {

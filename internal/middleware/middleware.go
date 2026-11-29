@@ -44,6 +44,11 @@ func AdminAuth() gin.HandlerFunc {
 			return
 		}
 		credential := bearerToken(c.GetHeader("Authorization"))
+		// Only the read-only conversation document supports navigation with
+		// the existing admin cookie. Other admin endpoints retain Bearer auth.
+		if c.Request.Method == http.MethodGet && c.FullPath() == "/api/logs/:id/conversation" {
+			credential = RequestCredential(c.Request)
+		}
 		if AdminCredentialValid(credential) {
 			c.Next()
 			return

@@ -176,6 +176,10 @@ func (b *discoveryBackend) Open(ctx context.Context, _ string, _ service.NativeR
 		defer writer.Close()
 		send := func(event any) { data, _ := json.Marshal(event); fmt.Fprintf(writer, "data: %s\n\n", data) }
 		send(map[string]any{"type": "message_start", "message": map[string]any{"uuid": "parent-write"}})
+		send(map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "tool_use", "id": "internal-search", "name": "tool_search", "input": map[string]any{"query": "Write"}}})
+		send(map[string]any{"type": "content_block_stop", "index": 0})
+		send(map[string]any{"type": "content_block_start", "index": 1, "content_block": map[string]any{"type": "tool_result", "tool_use_id": "internal-search", "content": []any{map[string]any{"type": "tool_reference", "tool_name": "Write"}}}})
+		send(map[string]any{"type": "content_block_stop", "index": 1})
 		send(map[string]any{"type": "content_block_start", "index": 7, "content_block": map[string]any{"type": "tool_use", "id": "large-write", "name": "Write", "input": map[string]any{}}})
 		runes := []rune(string(b.input))
 		for len(runes) > 0 {

@@ -40,7 +40,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	c.Header("X-Native-Error", code)
 	// Both official SDKs retry HTTP 409 by default. A lost session or schema
 	// conflict cannot heal through replay; only concurrent consumption can.
-	if status == 409 && code != "native_session_busy" {
+	if (status == 409 && code != "native_session_busy") || code == "native_protocol_error" || code == "native_empty_response" || code == "native_turn_timeout" {
 		c.Header("x-should-retry", "false")
 	}
 	payload := gin.H{"type": typ, "code": code, "message": message}
@@ -82,6 +82,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var emit func(service.NativeEvent)
 	if stream {
 		// Start lazily so early validation/upstream failures retain HTTP status.
+		internalBlocks := map[int]bool{}
 		emit = func(e service.NativeEvent) {
 			if e.Type == "ready" {
 				c.Header("X-Native-Session-ID", e.SessionID)
@@ -89,6 +90,14 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			}
 			if e.Type == "metadata" {
 				metadata = e.Metadata
+				return
+			}
+			// Hidden web search/sandbox progress is not a public API event. Do
+			// not commit HTTP 200 or record first-token latency for it.
+			if e.Type == "start" {
+				internalBlocks[e.Index] = e.Block.WebInternal
+			}
+			if internalBlocks[e.Index] {
 				return
 			}
 			if wire == nil {

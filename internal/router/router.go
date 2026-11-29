@@ -58,6 +58,7 @@ func NewMainEngine() *gin.Engine {
 	admin.GET("/logs", handler.AdminListLogs)
 	admin.GET("/usage", handler.AdminUsage)
 	admin.GET("/logs/:id", handler.AdminGetLog)
+	admin.GET("/logs/:id/conversation", handler.AdminReadConversation)
 	admin.POST("/logs/delete", handler.AdminDeleteLogs)
 
 	pool := r.Group("/pool")
@@ -83,6 +84,11 @@ func NewMainEngine() *gin.Engine {
 
 	r.StaticFS("/static", http.FS(web.FS))
 	r.GET("/", page("index.html"))
+	r.HEAD("/", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Header("Content-Type", "text/html; charset=utf-8")
+		c.Status(http.StatusOK)
+	})
 
 	r.NoRoute(func(c *gin.Context) {
 		if (c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/")) && !middleware.MirrorRequest(c.Request) {

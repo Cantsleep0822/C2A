@@ -18,3 +18,4 @@ sessionKey.txt
 /artifacts/
 __pycache__/
 /.work/
+/.native9-work/

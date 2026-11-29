@@ -54,6 +54,13 @@ func APIAudit() gin.HandlerFunc {
 		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 		if mirror {
 			entry.Source, entry.Endpoint = "mirror", "mirror"
+			if trace := MirrorAuditFrom(c.Request); trace != nil {
+				entry.Account, entry.ConversationID, entry.Model = trace.Account, trace.ConversationID, trace.Model
+				if config.Get().DetailedAPILog {
+					data, _ := json.Marshal(trace)
+					entry.Response = string(data)
+				}
+			}
 		}
 		var response struct {
 			Error json.RawMessage `json:"error"`
@@ -81,6 +88,11 @@ func APIAudit() gin.HandlerFunc {
 						entry.Error = fmt.Sprintf("%s: Upstream rejected the mirror request", code)
 					}
 				}
+			}
+		}
+		if mirror {
+			if trace := MirrorAuditFrom(c.Request); trace != nil && trace.UpstreamError != "" {
+				entry.Error += "; upstream_error=" + trace.UpstreamError
 			}
 		}
 		if value, ok := c.Get("api_request"); ok {
