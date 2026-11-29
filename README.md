@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.7-native.9`：修复上游内部 `tool_search` 导致原生流中断及后续连续 409；补齐镜像 Frame 路由头、健康探测、静态资源与翻译文件兼容，增加只读会话查看、错误关联和 Turso 瞬时读取重试。工具定义仍走结构化 `tools`，结果回传同一上游连接。详见 [本次调查、修改与部署检查](docs/FIXES_NATIVE_9.md)；上一版见 [native.8 记录](docs/FIXES_NATIVE_8.md)。
+当前版本 `v1.3.8-native.10`：修复 WebFetch 等工具的网页状态增量误判、未完整工具调用提前交付与失败原因丢失；失败/取消后按生成 ID 停止上游等待，补齐公开资源 403 备用读取和余额探测路由。工具定义仍走结构化 `tools`，结果回传同一上游连接。详见 [本次调查、修改与部署检查](docs/FIXES_NATIVE_10.md)；上一版见 [native.9 记录](docs/FIXES_NATIVE_9.md)。本次另确认 Render 入口 WAF 拦截权限分类器，按用户要求留待部署者处理。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -41,7 +41,7 @@ python scripts/verify_native.py --stream
 
 ## 能力边界
 
-- 客户端工具逐个交付；不承诺同轮并行批次。`tool_choice` 目前只接受 `auto`，不支持严格 schema 强制约束。服务端工具会继续读取同一条上游连接。
+- 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片；不承诺同轮并行批次。`tool_choice` 目前只接受 `auto`，不支持严格 schema 强制约束或 JSON 结构化输出格式，相关请求明确拒绝。服务端工具会继续读取同一条上游连接。
 - 工具结果回传时允许新增工具、调整顺序与描述/缓存提示；新增定义在下一次上游 completion 生效。当前 completion 的 schema 和执行器保持原定义，删除或改变它们仍明确报错。新 completion 可替换或清空工具集合；省略 `tools` 继承保存的配置，显式 `[]` 清空。
 - 搜索已实现网页 `web_search_v0` 与会话开关转换；抓取和代码执行目前是版本化描述符透传加结果处理，是否需要其他网页配置仍待实测。可在部署环境中提供经验证的类型、会话设置和子工具名覆盖。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。

@@ -121,14 +121,15 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		if !nativeToolBlock(b.Type) {
 			return nil, nativeProtocolError("tool display update outside a tool block")
 		}
-		// The web UI updates progress, labels and approval state separately
-		// from executable input_json_delta. Never forward a private delta to
-		// API SDKs or allow it to replace a client call's identity/arguments.
-		if (b.Type == "tool_use" || b.Type == "mcp_tool_use") && !b.WebInternal && !toolDisplayUpdate(delta) {
-			return nil, nativeProtocolError("unsupported client tool block update; executable input must use input_json_delta")
-		}
+		// The web reducer reads message/display_content from this event, never
+		// executable input. Additive fields must not terminate a client stream.
+		// Retain a bounded diagnostic tail without merging ANY field into the
+		// call: even an input/name/id inside a display update cannot execute.
 		var updates []any
 		_ = json.Unmarshal(b.Extra["web_tool_updates"], &updates)
+		if len(updates) >= 16 {
+			updates = updates[len(updates)-15:]
+		}
 		b.Set("web_tool_updates", append(updates, delta))
 		return nil, nil
 	case "citations_delta":
@@ -154,22 +155,9 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 	return delta, nil
 }
 
-func toolDisplayUpdate(update map[string]any) bool {
-	for key, value := range update {
-		switch key {
-		case "type", "message", "display_content", "approval_key", "approval_key_legacy", "approval_options",
-			"context", "flags", "hidden_in_chat", "icon_name", "integration_icon_url", "integration_name",
-			"is_mcp_app", "mcp_server_url", "start_timestamp", "stop_timestamp", "tool_identifier", "tool_origin", "status":
-		case "update", "updates", "tool_use_block":
-			nested, ok := value.(map[string]any)
-			if !ok || !toolDisplayUpdate(nested) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
+func lateNativeDisplayDelta(blockType, kind string) bool {
+	return kind == "tool_use_block_update_delta" && nativeToolBlock(blockType) ||
+		kind == "thinking_summary_delta" && blockType == "thinking"
 }
 
 // Error/log labels must never include arbitrary upstream content or identifiers.

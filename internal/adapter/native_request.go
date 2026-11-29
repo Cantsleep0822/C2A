@@ -152,6 +152,23 @@ func checkNativeOptions(raw json.RawMessage) error {
 	if b["previous_response_id"] != nil {
 		return fmt.Errorf("use X-Native-Session-ID with full input instead of previous_response_id")
 	}
+	// The website has no verified constrained-output contract. Accepting these
+	// silently produces prose where SDK clients expect valid schema-bound JSON.
+	formats := []any{b["response_format"]}
+	for _, key := range []string{"output_config", "text"} {
+		if options, ok := b[key].(map[string]any); ok {
+			formats = append(formats, options["format"])
+		}
+	}
+	for _, format := range formats {
+		if format == nil {
+			continue
+		}
+		if obj, ok := format.(map[string]any); ok && obj["type"] == "text" {
+			continue
+		}
+		return fmt.Errorf("structured JSON output formats are not supported by the native web transport; see /v1/native/capabilities")
+	}
 	return nil
 }
 

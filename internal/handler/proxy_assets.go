@@ -18,13 +18,13 @@ type mirrorAssetTransport struct{ base http.RoundTripper }
 func (t mirrorAssetTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(r)
 	pc, _ := r.Context().Value(ctxKey{}).(*proxyCtx)
-	if err != nil || resp.StatusCode != http.StatusNotFound || pc == nil || !pc.publicAsset || !publicMirrorAsset(r) {
+	if err != nil || (resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden) || pc == nil || !pc.publicAsset || !publicMirrorAsset(r) {
 		return resp, err
 	}
 	alternate := r.Clone(r.Context())
 	if r.URL.Host == assetsHost && strings.HasPrefix(r.URL.Path, "/claude-ai/v2/assets/") {
 		alternate.URL.Host, alternate.Host = "assets.claude.ai", "assets.claude.ai"
-	} else if r.URL.Host == upstreamHost && strings.HasPrefix(r.URL.Path, "/i18n/s/") {
+	} else if resp.StatusCode == http.StatusNotFound && r.URL.Host == upstreamHost && strings.HasPrefix(r.URL.Path, "/i18n/s/") {
 		// Same fallback as the current web client: older backend builds expose
 		// full-key catalogs rather than the short-key /s/ variant.
 		alternate.URL.Path = strings.Replace(r.URL.Path, "/i18n/s/", "/i18n/", 1)

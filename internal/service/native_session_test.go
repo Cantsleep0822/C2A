@@ -303,7 +303,10 @@ func TestNativePoolIsolationAndExpiry(t *testing.T) {
 	r := nativeReq()
 	r.Results = []NativeResult{{ID: "call-a", Content: "late"}}
 	_, err = m.Run(context.Background(), r, nil)
-	requireNativeError(t, err, "native_session_lost")
+	requireNativeError(t, err, "native_session_failed")
+	if !strings.Contains(err.Error(), "native_session_expired") {
+		t.Fatal("expired session lost its diagnostic cause")
+	}
 }
 
 func TestNativeSequentialToolsAndHistoryContinuation(t *testing.T) {

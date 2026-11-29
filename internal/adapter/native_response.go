@@ -326,10 +326,12 @@ type nativeOutput struct {
 	argumentsSent       map[int]bool
 	messageIndexes      map[int]int
 	serverItems         map[string]int
+	requestID           string
 }
 
 func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[string]json.RawMessage) *nativeOutput {
 	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, messageIndexes: map[int]int{}, serverItems: map[string]int{}}
+	n.requestID = c.GetString("request_id")
 	if len(metadata) > 0 {
 		n.metadata = metadata[0]
 	}
@@ -534,6 +536,12 @@ func (n *nativeOutput) fail(err error) {
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details
 		}
+		if ne.Code == "native_protocol_error" || ne.Code == "native_empty_response" || ne.Code == "native_turn_timeout" || (ne.Status == 409 && ne.Code != "native_session_busy") {
+			payload["retryable"] = false
+		}
+	}
+	if n.requestID != "" {
+		payload["request_id"] = n.requestID
 	}
 	if n.message != nil {
 		n.message.event("error", gin.H{"type": "error", "error": payload})

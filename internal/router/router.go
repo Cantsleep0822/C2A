@@ -76,11 +76,14 @@ func NewMainEngine() *gin.Engine {
 	api.GET("/models", adapter.ListModels)
 	api.GET("/models/:model", adapter.GetModel)
 	api.GET("/native/capabilities", adapter.NativeCapabilities)
+	api.GET("/usage", adapter.UnsupportedBillingUsage)
 	api.POST("/chat/completions", adapter.OpenAIChat)
 	api.POST("/responses", adapter.OpenAIResponses)
 	api.POST("/messages", adapter.AnthropicMessages)
 	api.POST("/messages/count_tokens", adapter.CountTokens)
 	api.DELETE("/native/sessions/:id", adapter.DeleteNativeSession)
+	// New-API balance probing must never fall into selected-account mirror auth.
+	r.GET("/api/usage/token", middleware.APIKey(), adapter.UnsupportedBillingUsage)
 
 	r.StaticFS("/static", http.FS(web.FS))
 	r.GET("/", page("index.html"))

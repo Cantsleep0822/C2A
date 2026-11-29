@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"claude2api/internal/config"
 	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
+	"github.com/google/uuid"
 )
 
 type claudeNativeBackend struct {
@@ -22,11 +24,13 @@ type claudeNativeBackend struct {
 	conversation string
 	deleteChat   bool
 	toolSettings map[string]any
+	completionID string
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
+	b.completionID = ""
 	tools, settings, err := webNativeTools(r.Tools)
 	if err != nil {
 		return nil, err
@@ -99,7 +103,15 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	if first {
 		payload["prompt"] = "API request instructions:\n<api_instructions>\n" + style + "\n</api_instructions>\n\nAPI conversation:\n" + r.Text
 	}
-	return b.post(ctx, "completion", payload, true)
+	// Match the web client's completion/stop correlation. A delayed cleanup
+	// must never stop a newer generation opened manually in the mirror.
+	b.completionID = uuid.NewString()
+	payload["completion_request_id"] = b.completionID
+	body, err := b.post(ctx, "completion", payload, true)
+	if failure, ok := err.(*NativeError); ok && failure.Code != "upstream_connection_error" && failure.Code != "native_protocol_error" {
+		b.completionID = "" // An explicit HTTP rejection did not open a generation.
+	}
+	return body, err
 }
 
 func (b *claudeNativeBackend) Submit(ctx context.Context, result NativeResult) error {
@@ -176,9 +188,29 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 
 func (b *claudeNativeBackend) Close() {
 	if b.deleteChat {
-		b.client.DeleteConversation(b.conversation)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		body, err := b.send(ctx, "", map[string]any{"uuid": b.conversation}, false, fhttp.MethodDelete)
+		if err == nil {
+			body.Close()
+		} else {
+			slog.Warn("[native] configured conversation deletion could not be confirmed")
+		}
 	}
 	b.client.client.CloseIdleConnections()
+}
+
+// Stop only the completion that this backend opened, even if its opening HTTP
+// request was cancelled before response headers arrived. Never stop by join.
+func (b *claudeNativeBackend) Abort(ctx context.Context) error {
+	if b.completionID == "" {
+		return nil
+	}
+	body, err := b.post(ctx, "stop_response", map[string]any{"completion_request_id": b.completionID}, false)
+	if err == nil {
+		body.Close()
+	}
+	return err
 }
 
 func newNativeBackend(ctx context.Context, accountID, model string) (NativeBackend, error) {

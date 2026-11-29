@@ -21,6 +21,7 @@ func nativeBlockObject(b service.NativeBlock) gin.H {
 	data, _ := json.Marshal(b)
 	var obj gin.H
 	_ = json.Unmarshal(data, &obj)
+	delete(obj, "web_tool_updates")
 	return obj
 }
 

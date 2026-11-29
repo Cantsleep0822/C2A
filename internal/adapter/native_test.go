@@ -163,12 +163,22 @@ func TestNativeSDKDoesNotRetryPermanentConflict(t *testing.T) {
 // Run the real manager, HTTP handler and official SDK against a live pipe.
 // The simulated website refuses to finish until the client's result arrives.
 type discoveryBackend struct {
-	input   json.RawMessage
-	results chan service.NativeResult
-	opens   atomic.Int32
+	input      json.RawMessage
+	results    chan service.NativeResult
+	opens      atomic.Int32
+	toolName   string
+	wantEffort string
+	lastResult atomic.Pointer[service.NativeResult]
 }
 
-func (b *discoveryBackend) Open(ctx context.Context, _ string, _ service.NativeRequest) (io.ReadCloser, error) {
+func (b *discoveryBackend) Open(ctx context.Context, _ string, r service.NativeRequest) (io.ReadCloser, error) {
+	if b.wantEffort != "" && r.Thinking.Effort != b.wantEffort {
+		return nil, fmt.Errorf("effort was not preserved")
+	}
+	name := b.toolName
+	if name == "" {
+		name = "Write"
+	}
 	b.opens.Add(1)
 	reader, writer := io.Pipe()
 	go func() { <-ctx.Done(); writer.CloseWithError(ctx.Err()) }()
@@ -180,7 +190,8 @@ func (b *discoveryBackend) Open(ctx context.Context, _ string, _ service.NativeR
 		send(map[string]any{"type": "content_block_stop", "index": 0})
 		send(map[string]any{"type": "content_block_start", "index": 1, "content_block": map[string]any{"type": "tool_result", "tool_use_id": "internal-search", "content": []any{map[string]any{"type": "tool_reference", "tool_name": "Write"}}}})
 		send(map[string]any{"type": "content_block_stop", "index": 1})
-		send(map[string]any{"type": "content_block_start", "index": 7, "content_block": map[string]any{"type": "tool_use", "id": "large-write", "name": "Write", "input": map[string]any{}}})
+		send(map[string]any{"type": "content_block_start", "index": 7, "content_block": map[string]any{"type": "tool_use", "id": "large-write", "name": name, "input": map[string]any{}}})
+		send(map[string]any{"type": "content_block_delta", "index": 7, "delta": map[string]any{"type": "tool_use_block_update_delta", "message": "Working", "future_field": true, "input": map[string]any{"do_not_execute": true}}})
 		runes := []rune(string(b.input))
 		for len(runes) > 0 {
 			n := min(97, len(runes))
@@ -193,6 +204,7 @@ func (b *discoveryBackend) Open(ctx context.Context, _ string, _ service.NativeR
 			return
 		case <-b.results:
 		}
+		send(map[string]any{"type": "content_block_delta", "index": 7, "delta": map[string]any{"type": "tool_use_block_update_delta", "display_content": map[string]any{"status": "complete"}}})
 		send(map[string]any{"type": "content_block_start", "index": 8, "content_block": map[string]any{"type": "text", "text": "file received"}})
 		send(map[string]any{"type": "content_block_stop", "index": 8})
 		send(map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}})
@@ -204,6 +216,7 @@ func (b *discoveryBackend) Submit(ctx context.Context, result service.NativeResu
 	if result.ID != "large-write" {
 		return fmt.Errorf("incorrect ID")
 	}
+	b.lastResult.Store(&result)
 	select {
 	case b.results <- result:
 		return nil

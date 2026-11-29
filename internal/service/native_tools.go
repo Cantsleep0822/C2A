@@ -1,6 +1,9 @@
 package service
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 type nativeToolConfig struct {
 	tools    []map[string]any
@@ -117,6 +120,15 @@ func PublicNativeBlocks(blocks []NativeBlock) []NativeBlock {
 	out := make([]NativeBlock, 0, len(blocks))
 	for _, b := range blocks {
 		if !b.WebInternal {
+			if b.Extra != nil {
+				fields := make(map[string]json.RawMessage, len(b.Extra))
+				for key, value := range b.Extra {
+					if key != "web_tool_updates" {
+						fields[key] = value
+					}
+				}
+				b.Extra = fields
+			}
 			out = append(out, b)
 		}
 	}

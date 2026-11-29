@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
@@ -21,6 +22,7 @@ import (
 // connections intentionally stay in memory; a database cannot restore them.
 type NativeManager struct {
 	mu            sync.Mutex
+	cleanup       sync.WaitGroup
 	sessions      map[string]*nativeSession
 	calls         map[string]string
 	busy          map[string]int
@@ -57,6 +59,7 @@ type nativeSession struct {
 	freeform                                  map[string]bool
 	serverCalls                               map[string]string
 	webCalls                                  map[string]bool
+	closedBlocks                              map[int]string
 	backend                                   NativeBackend
 	cancel                                    context.CancelFunc
 	stream                                    io.ReadCloser
@@ -65,6 +68,7 @@ type nativeSession struct {
 	callIDs                                   []string
 	last                                      time.Time
 	closed                                    bool
+	opening                                   bool
 	reserved                                  bool
 	streamContext                             context.Context
 	readerDone                                <-chan struct{}
@@ -134,6 +138,8 @@ func (m *NativeManager) Close() {
 		m.drop(s)
 		s.mu.Unlock()
 	}
+	// The process must not exit before bounded upstream stop requests finish.
+	m.cleanup.Wait()
 }
 
 func (m *NativeManager) expire(now time.Time) {
@@ -157,6 +163,11 @@ func (m *NativeManager) expire(now time.Time) {
 			default:
 			}
 			if now.Sub(s.last) > m.ttl || dead {
+				code, message := "native_session_expired", "Native session exceeded its idle timeout"
+				if dead {
+					code, message = "native_stream_closed", "Upstream connection closed while waiting for tool results"
+				}
+				m.rememberFailure(s, nativeError(409, code, message))
 				m.drop(s)
 			}
 			s.mu.Unlock()
@@ -187,10 +198,26 @@ func (m *NativeManager) drop(s *nativeSession) {
 	for _, id := range s.callIDs {
 		delete(m.calls, s.owner+"\x00"+id)
 	}
+	if s.backend != nil {
+		m.cleanup.Add(1)
+	}
 	m.notifyCapacity()
 	m.mu.Unlock()
 	if s.backend != nil {
-		go s.backend.Close()
+		backend, active := s.backend, s.events != nil || s.opening
+		go func() {
+			defer m.cleanup.Done()
+			// Closing SSE alone does not stop the web generation: otherwise it
+			// keeps waiting four minutes per tool and mirror completions conflict.
+			if aborter, ok := backend.(interface{ Abort(context.Context) error }); ok && active {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := aborter.Abort(ctx); err != nil {
+					slog.Warn("[native] upstream stop could not be confirmed", "session", s.id)
+				}
+				cancel()
+			}
+			backend.Close()
+		}()
 	}
 }
 
@@ -533,6 +560,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		delete(s.pending, result.ID)
 	}
 	if s.events == nil {
+		s.closedBlocks = map[int]string{}
 		if s.nextTools != nil {
 			s.tools, s.managed, s.freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
 			s.nextTools = nil
@@ -553,6 +581,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		// Opening must respect the current caller's cancellation. Once open,
 		// readTurn owns cancellation and a successful tool yield keeps it alive.
 		stopOpenCancel := context.AfterFunc(ctx, cancel)
+		s.opening = true
 		s.stream, err = s.backend.Open(streamCtx, s.parent, r)
 		stopOpenCancel()
 		if ctx.Err() != nil {
@@ -564,6 +593,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		done := make(chan struct{})
 		s.readerDone = done
 		s.events = readNativeEvents(streamCtx, s.stream, done)
+		s.opening = false
 	}
 	if emit != nil {
 		emit(NativeEvent{Type: "ready", SessionID: s.id})
@@ -598,6 +628,7 @@ func sameJSON(a, b any) bool {
 
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent)) (NativeTurn, error) {
 	indexes := map[int]int{}
+	completed := map[int]int{}
 	partial := map[int]*strings.Builder{}
 	skipped := map[int]bool{}
 	seen := map[int]bool{}
@@ -656,6 +687,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					return out, nativeProtocolError("duplicate or negative content block index")
 				}
 				seen[e.Index] = true
+				if len(s.closedBlocks) >= 4096 {
+					return out, nativeProtocolError("completion exceeded 4096 content blocks; start a new conversation")
+				}
+				delete(s.closedBlocks, e.Index)
 				b := e.ContentBlock
 				if ServerResultType(b.Type) || b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
@@ -712,11 +747,24 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						b.Set("server_name", handler.ServerName())
 						s.serverCalls[b.ID] = b.InternalName
 					}
+					// Record identities before reading arguments, including calls
+					// interrupted before stop. Retrying them must retain the cause.
+					m.mu.Lock()
+					key := s.owner + "\x00" + b.ID
+					_, exists := m.calls[key]
+					if !exists {
+						m.calls[key] = s.id
+						s.callIDs = append(s.callIDs, b.ID)
+					}
+					m.mu.Unlock()
+					if exists {
+						return out, nativeProtocolError("duplicate upstream tool ID")
+					}
 				}
 				indexes[e.Index] = len(out.Blocks)
 				partial[len(out.Blocks)] = &strings.Builder{}
 				out.Blocks = append(out.Blocks, b)
-				if emit != nil {
+				if emit != nil && b.Type != "tool_use" {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
 				}
 			case "content_block_delta":
@@ -725,6 +773,15 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				i, ok := indexes[e.Index]
 				if !ok {
+					kind, _ := e.Delta["type"].(string)
+					if lateNativeDisplayDelta(s.closedBlocks[e.Index], kind) {
+						if previous, exists := completed[e.Index]; exists {
+							if _, err := applyNativeDelta(&out.Blocks[previous], e.Delta, nil); err != nil {
+								return out, err
+							}
+						}
+						continue // Never reopen a completed public API block.
+					}
 					return out, nativeProtocolError("delta without content block")
 				}
 				b := &out.Blocks[i]
@@ -741,7 +798,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 					continue
 				}
-				if emit != nil {
+				if emit != nil && b.Type != "tool_use" {
 					emit(NativeEvent{Type: "delta", Index: i, Delta: delta})
 				}
 			case "content_block_stop":
@@ -774,17 +831,6 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 							return out, nativeProtocolError("free-text tool requires a string input")
 						}
 					}
-					m.mu.Lock()
-					key := s.owner + "\x00" + b.ID
-					_, exists := m.calls[key]
-					if !exists {
-						m.calls[key] = s.id
-						s.callIDs = append(s.callIDs, b.ID)
-					}
-					m.mu.Unlock()
-					if exists {
-						return out, nativeProtocolError("duplicate upstream tool ID")
-					}
 					if b.Type == "tool_use" {
 						if len(indexes) != 1 {
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
@@ -793,8 +839,27 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 				}
 				if emit != nil {
+					if b.Type == "tool_use" {
+						// Emit only validated complete calls. Some proxy clients act
+						// on an early tool ID even when the remaining stream fails.
+						start := *b
+						start.Input = json.RawMessage(`{}`)
+						emit(NativeEvent{Type: "start", Index: i, Block: start})
+						// Validation precedes all emission, but bounded UTF-8 chunks
+						// avoid giant SSE frames for Write/Edit or notebook content.
+						for input := string(b.Input); input != ""; {
+							n := min(len(input), 16<<10)
+							for n < len(input) && !utf8.RuneStart(input[n]) {
+								n--
+							}
+							emit(NativeEvent{Type: "delta", Index: i, Delta: map[string]any{"type": "input_json_delta", "partial_json": input[:n]}})
+							input = input[n:]
+						}
+					}
 					emit(NativeEvent{Type: "stop", Index: i, Block: *b})
 				}
+				s.closedBlocks[e.Index] = b.Type
+				completed[e.Index] = i
 				delete(indexes, e.Index)
 				delete(partial, i)
 				if b.Type == "mcp_tool_use" {

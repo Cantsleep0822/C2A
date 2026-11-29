@@ -54,43 +54,52 @@ func TestMirrorPublicHealthAndAssetBoundaries(t *testing.T) {
 }
 
 func TestMirrorFallbackOnlyReadsPublicOfficialAssets(t *testing.T) {
-	for _, tc := range []struct {
-		path                  string
-		public                bool
-		method                string
-		alternateType         string
-		wantCalls, wantStatus int
-	}{
-		{"/claude-ai/v2/assets/v1/chunk.js", true, "GET", "application/javascript", 2, 200},
-		{"/claude-ai/v2/assets/v1/chunk.js", true, "GET", "text/html", 2, 404},
-		{"/api/assets/private", false, "GET", "application/javascript", 1, 404},
-		{"/api/organizations/org/chat_conversations/id/completion", false, "POST", "application/javascript", 1, 404},
-	} {
-		t.Run(tc.path+tc.alternateType, func(t *testing.T) {
-			calls := 0
-			transport := mirrorAssetTransport{mirrorRoundTripper(func(r *http.Request) (*http.Response, error) {
-				calls++
-				status, ct := 404, "application/json"
-				if calls == 2 {
-					if r.URL.Host != "assets.claude.ai" || r.Header.Get("Cookie") != "" || r.Method != "GET" {
-						t.Fatal("unsafe CDN retry")
+	for _, initialStatus := range []int{403, 404} {
+		for _, tc := range []struct {
+			path                  string
+			public                bool
+			method                string
+			alternateType         string
+			wantCalls, wantStatus int
+		}{
+			{"/claude-ai/v2/assets/v1/chunk.js", true, "GET", "application/javascript", 2, 200},
+			{"/claude-ai/v2/assets/v1/chunk.js", true, "GET", "text/html", 2, 404},
+			{"/api/assets/private", false, "GET", "application/javascript", 1, 404},
+			{"/api/organizations/org/chat_conversations/id/completion", false, "POST", "application/javascript", 1, 404},
+			{"/claude-ai/v2/assets/v1/chunk.js", true, "POST", "application/javascript", 1, 404},
+		} {
+			t.Run(tc.path+tc.alternateType, func(t *testing.T) {
+				calls := 0
+				transport := mirrorAssetTransport{mirrorRoundTripper(func(r *http.Request) (*http.Response, error) {
+					calls++
+					status, ct := initialStatus, "application/json"
+					if calls == 2 {
+						if r.URL.Host != "assets.claude.ai" || r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" || r.Method != "GET" {
+							t.Fatal("unsafe CDN retry")
+						}
+						status, ct = 200, tc.alternateType
 					}
-					status, ct = 200, tc.alternateType
+					return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {ct}}, Body: io.NopCloser(strings.NewReader("fixture")), Request: r}, nil
+				})}
+				r := httptest.NewRequest(tc.method, "https://"+assetsHost+tc.path, nil)
+				r.Header.Set("Cookie", "must-not-reach-cdn")
+				r.Header.Set("Authorization", "Bearer fixture")
+				r.Header.Set("X-Api-Key", "fixture")
+				r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &proxyCtx{publicAsset: tc.public}))
+				resp, err := transport.RoundTrip(r)
+				if err != nil {
+					t.Fatal(err)
 				}
-				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {ct}}, Body: io.NopCloser(strings.NewReader("fixture")), Request: r}, nil
-			})}
-			r := httptest.NewRequest(tc.method, "https://"+assetsHost+tc.path, nil)
-			r.Header.Set("Cookie", "must-not-reach-cdn")
-			r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, &proxyCtx{publicAsset: tc.public}))
-			resp, err := transport.RoundTrip(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			if calls != tc.wantCalls || resp.StatusCode != tc.wantStatus {
-				t.Fatalf("bad fallback: %d calls, status %d", calls, resp.StatusCode)
-			}
-		})
+				defer resp.Body.Close()
+				wantStatus := tc.wantStatus
+				if wantStatus == 404 {
+					wantStatus = initialStatus
+				}
+				if calls != tc.wantCalls || resp.StatusCode != wantStatus {
+					t.Fatalf("bad fallback: %d calls, status %d", calls, resp.StatusCode)
+				}
+			})
+		}
 	}
 }
 

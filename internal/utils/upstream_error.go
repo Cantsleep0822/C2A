@@ -8,6 +8,19 @@ import (
 // Extract only known classifications. Arbitrary upstream messages can contain
 // tokens, cookies, user prompts or HTML, so they never enter diagnostic logs.
 func UpstreamErrorLabel(data []byte) string {
+	// Fixed classifications only, including interstitials which do not carry
+	// JSON. Do not store their HTML, IP address, challenge tokens or cookies.
+	text := strings.ToLower(string(data[:min(len(data), 32<<10)]))
+	if strings.Contains(text, "<html") || strings.Contains(text, "<!doctype html") {
+		switch {
+		case strings.Contains(text, "web application firewall"), strings.Contains(text, "<title>blocked</title>"):
+			return "upstream_waf_blocked"
+		case strings.Contains(text, "just a moment"), strings.Contains(text, "cf-chl-"):
+			return "upstream_browser_challenge"
+		case strings.Contains(text, "cloudflare") && strings.Contains(text, "access denied"):
+			return "upstream_access_denied"
+		}
+	}
 	var body struct {
 		Code    string `json:"code"`
 		Type    string `json:"type"`
@@ -22,7 +35,7 @@ func UpstreamErrorLabel(data []byte) string {
 		return ""
 	}
 	message := strings.ToLower(body.Error.Message + " " + body.Message)
-	if strings.Contains(message, "already") && (strings.Contains(message, "in progress") || strings.Contains(message, "streaming") || strings.Contains(message, "running")) {
+	if (strings.Contains(message, "already") || strings.Contains(message, "active") || strings.Contains(message, "another")) && (strings.Contains(message, "in progress") || strings.Contains(message, "streaming") || strings.Contains(message, "running")) {
 		return "generation_already_in_progress"
 	}
 	if strings.Contains(message, "account") && (strings.Contains(message, "mismatch") || strings.Contains(message, "expected account")) {

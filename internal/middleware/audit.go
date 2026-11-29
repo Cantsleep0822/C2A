@@ -32,7 +32,7 @@ func (w *auditWriter) WriteString(data string) (int, error) { return w.Write([]b
 // API routes are observable as well as failures inside the completion handler.
 func APIAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		api := c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/")
+		api := c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/") || c.Request.URL.Path == "/api/usage/token"
 		mirror := c.FullPath() == "" && (!api || MirrorRequest(c.Request))
 		if !api && !mirror {
 			c.Next()

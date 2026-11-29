@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,63 @@ import (
 	"testing"
 	"time"
 )
+
+func TestNativeTransportStopTargetsItsOwnCompletion(t *testing.T) {
+	var ids []string
+	var stops []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("missing JSON body")
+			w.WriteHeader(400)
+			return
+		}
+		id, _ := body["completion_request_id"].(string)
+		if _, err := uuid.Parse(id); err != nil {
+			t.Error("missing completion correlation")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/organizations/org/chat_conversations/conv/completion":
+			ids = append(ids, id)
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+		case "/api/organizations/org/chat_conversations/conv/stop_response":
+			if r.Method != "POST" || r.URL.RawQuery != "" || len(body) != 1 {
+				t.Error("unsafe unscoped stop")
+			}
+			stops = append(stops, id)
+			io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected route %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	b := &claudeNativeBackend{baseURL: server.URL, client: NewClaudeAI("fixture", "", "fixture", "org"), conversation: "conv"}
+	defer b.Close()
+	if err := b.Abort(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		body, err := b.Open(context.Background(), "parent", nativeReq())
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, body)
+		body.Close()
+		if err = b.Abort(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ids) != 2 || len(stops) != 2 || ids[0] == ids[1] || ids[0] != stops[0] || ids[1] != stops[1] {
+		t.Fatalf("wrong completion stopped: %v %v", ids, stops)
+	}
+}
 
 func TestNativeTransportPreservesRetryAfter(t *testing.T) {
 	for _, hint := range []string{"120", time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat)} {
@@ -30,6 +88,34 @@ func TestNativeTransportPreservesRetryAfter(t *testing.T) {
 				t.Fatalf("upstream wait hint lost: %+v", failure)
 			}
 		})
+	}
+}
+
+func TestNativeCloseOnlyDeletesWhenConfiguredAndDoesNotRetry(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var calls int
+		var mu sync.Mutex
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			if r.Method != "DELETE" || r.URL.Path != "/api/organizations/org/chat_conversations/conv" {
+				t.Error("wrong conversation deletion")
+			}
+			w.WriteHeader(503)
+		}))
+		b := &claudeNativeBackend{baseURL: server.URL, client: NewClaudeAI("fixture", "", "fixture", "org"), conversation: "conv", deleteChat: enabled}
+		b.Close()
+		server.Close()
+		want := 0
+		if enabled {
+			want = 1
+		}
+		mu.Lock()
+		if calls != want {
+			t.Errorf("unexpected delete count: %d", calls)
+		}
+		mu.Unlock()
 	}
 }
 

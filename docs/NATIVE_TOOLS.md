@@ -1,6 +1,6 @@
 # 工具配置与兼容范围
 
-版本 `v1.3.7-native.9`。本版本根据真实网关日志、镜像历史和 Claude Code 本机记录修复原生协议通路；新代码通过本地协议测试，尚未部署到线上重新验收。配置被网关接受、通过本地协议测试、在真实上游执行成功，是三个不同状态。
+版本 `v1.3.8-native.10`。本版本根据真实网关日志、镜像历史和 Claude Code 本机记录修复原生协议通路；新代码通过本地协议测试，尚未部署到线上重新验收。配置被网关接受、通过本地协议测试、在真实上游执行成功，是三个不同状态。
 
 ## 支持清单
 
@@ -25,6 +25,12 @@
 识别版本化类型不代表该版本获 Claude 网页端支持。`max_uses`、域名限制、引用、`allowed_callers` 等配置保留在上游请求中，但网页端是否执行它们仍需验证。涉及权限边界的限制，不能仅凭网关接受配置就认定已强制生效。
 
 ## 工具变更与等待期限
+
+`native.10` 将网页 `tool_use_block_update_delta` 当作诊断显示信息：即使出现新的字段，也不能修改工具 ID、名称或可执行参数；真正参数仍由初始 `input` 与 `input_json_delta` 提供。已完成块的迟到状态/摘要允许消费，不重新打开公开 API 块。单块保留最近 16 次显示更新，单 completion 最多记录 4096 个已结束块。
+
+客户端工具在 `content_block_stop` 后验证为完整 JSON 对象，再交付标准 start/delta/stop；大参数按最多 16 KiB 的 UTF-8 字符边界分片。文本仍正常流式输出。这样会推迟客户端看到工具参数的时间，但不会交付尚未验证的半截可执行调用。没有新增提示词工具封装。
+
+失败、取消和过期清理使用与原 completion 匹配的 `completion_request_id` 调用 `stop_response`，单次最多等待 5 秒；正常退出等待有界清理完成。正常工具交付保持原连接。上游拒绝停止或进程被强制杀死时仍可能存在残留生成，日志会说明停止未确认。
 
 Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工具。`native.8` 允许在工具结果回传请求中新增工具、重排数组及修改工具描述、`cache_control`、`eager_input_streaming`；原调用 ID 和结果继续送到原 completion。新增定义会保存至下一次 completion，不能在已经启动的上游流中即时启用。
 
@@ -114,6 +120,8 @@ python scripts/verify_server_tools.py --tool code_execution --stream
 脚本每项独立建立并释放会话，检查匹配的结构化调用与结果、工具错误和最终回答；代码执行还检查随机算式的预期值出现在真正的工具结果中。失败返回非零退出码。可用 `GATEWAY_WEB_SEARCH_TYPE`、`GATEWAY_WEB_FETCH_TYPE`、`GATEWAY_CODE_EXECUTION_TYPE` 选择待测版本。此脚本尚未针对真实免费账号运行。
 
 `GET /v1/native/capabilities` 返回这版网关的静态能力清单，需要网关 API 密钥。它不是账号权限探测接口。
+
+`response_format`、`output_config.format` 和 Responses `text.format` 中的 JSON 约束格式没有经过验证的网页解码通路，返回 400，不将 schema 包进提示词。纯文本格式以及 `output_config.effort` 仍接受。`/v1/usage`、`/api/usage/token` 不提供购买余额，鉴权后返回 501；客户端应关闭余额探测，估算 token 与账号配额窗口在后台查看。
 
 ## 协议依据
 
