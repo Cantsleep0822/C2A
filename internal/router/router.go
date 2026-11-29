@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os/signal"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"claude2api/internal/handler"
 	"claude2api/internal/middleware"
 	"claude2api/internal/repository"
+	"claude2api/internal/tunnel"
 	"claude2api/web"
 
 	"github.com/gin-gonic/gin"
@@ -23,13 +25,24 @@ import (
 // NewMainEngine 构造主站引擎。
 func NewMainEngine() *gin.Engine {
 	r := gin.Default()
+	r.Use(func(c *gin.Context) {
+		p := c.Request.URL.Path
+		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/v1/") || p == "/healthz" || p == "/readyz" {
+			c.Header("Cache-Control", "no-store")
+		}
+		c.Next()
+	})
 	r.Use(middleware.APIAudit())
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 	r.GET("/readyz", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 		defer cancel()
 		if repository.Ping(ctx) != nil {
-			c.JSON(503, gin.H{"status": "unavailable"})
+			c.JSON(503, gin.H{"status": "unavailable", "component": "database"})
+			return
+		}
+		if probe := tunnel.Probe(ctx); probe.Enabled && probe.Status != "ok" {
+			c.JSON(503, gin.H{"status": "unavailable", "component": "tunnel"})
 			return
 		}
 		c.JSON(200, gin.H{"status": "ready"})
@@ -136,20 +149,37 @@ func page(name string) gin.HandlerFunc {
 
 // RunServer 启动 Web 服务。
 func RunServer() error {
+	opts, err := tunnel.FromEnvironment()
+	if err != nil {
+		return err
+	}
 	s := config.Get()
+	if opts.Enabled() && s.WebPort == 20241 {
+		return fmt.Errorf("PORT 20241 is reserved for local cloudflared readiness when the tunnel is enabled")
+	}
 	gin.SetMode(gin.ReleaseMode)
 
-	addr := fmt.Sprintf("%s:%d", s.WebHost, s.WebPort)
+	addr := net.JoinHostPort(s.WebHost, fmt.Sprint(s.WebPort))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	shutdown, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	stopTunnel, err := tunnel.Start(opts)
+	if err != nil {
+		return err
+	}
+	defer stopTunnel()
 	fmt.Printf("[web] 镜像 + 管理已启动: http://%s\n", addr)
 	fmt.Printf("[web]   管理与号池入口:        http://%s/\n", addr)
 	fmt.Printf("[web]   镜像站(claude.ai):     选择账号后进入\n")
 	fmt.Printf("[web]   artifact 沙箱与主站共用端口\n")
 	fmt.Println("[web] 按 Ctrl+C 停止")
 	server := http.Server{Addr: addr, Handler: newSinglePortHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	shutdown, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	serverErrors := make(chan error, 1)
-	go func() { serverErrors <- server.ListenAndServe() }()
+	go func() { serverErrors <- server.Serve(listener) }()
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {

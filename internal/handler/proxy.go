@@ -289,7 +289,7 @@ func proxyModifyResponse(resp *http.Response) error {
 	}
 
 	if isStream {
-		resp.Header.Set("Cache-Control", "no-cache, no-transform")
+		resp.Header.Set("Cache-Control", "no-cache, no-store, no-transform")
 		resp.Header.Set("X-Accel-Buffering", "no")
 		if pc.usage != nil {
 			method, path := resp.Request.Method, resp.Request.URL.Path

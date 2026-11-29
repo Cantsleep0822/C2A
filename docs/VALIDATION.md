@@ -1,5 +1,9 @@
 # 本地验证记录
 
+`native.11` 的 Cloudflare Tunnel 进程、入口诊断、Windows/Linux 实际进程、竞态检测及构建验证见 [本次记录](FIXES_NATIVE_11.md)。
+
+`native.10` 的上游显示增量、完整工具交付、停止生成和入口 WAF 调查见 [修复记录](FIXES_NATIVE_10.md)。
+
 `native.9` 的线上日志/本机记录调查、内部工具搜索闭环、镜像兼容、只读会话、Turso 重试与构建验证见 [本次记录](FIXES_NATIVE_9.md)。
 
 `native.8` 的真实历史会话调查、动态工具结果闭环、镜像选择及数据库恢复验证见 [本次记录](FIXES_NATIVE_8.md)。

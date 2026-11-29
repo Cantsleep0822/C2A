@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -11,24 +12,25 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("[启动] 服务退出", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	config.Load()
 	if err := repository.InitDB(); err != nil {
-		slog.Error("[启动] 数据库初始化失败", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("数据库初始化失败: %w", err)
 	}
 	defer repository.CloseDB()
 	if err := repository.ConfigureSettings(); err != nil {
-		slog.Error("配置加载失败", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("配置加载失败: %w", err)
 	}
 	if err := config.Validate(); err != nil {
-		slog.Error("配置无效", "err", err)
-		os.Exit(1)
+		return fmt.Errorf("配置无效: %w", err)
 	}
 	defer service.CloseNativeSessions()
 	service.StartAccountStatusMonitor()
-	if err := router.RunServer(); err != nil {
-		slog.Error("[web] 主站启动失败", "err", err)
-		os.Exit(1)
-	}
+	return router.RunServer()
 }

@@ -6,6 +6,9 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
+    # Optional: add CLOUDFLARE_TUNNEL_TOKEN in the Render Environment panel.
+    # Route your Cloudflare hostname to http://127.0.0.1:10000, not onrender.com.
+    # See docs/DEPLOY_CLOUDFLARE_TUNNEL.md. Blank/missing token disables Tunnel.
     envVars:
       - key: ADMIN_PASSWORD
         generateValue: true
@@ -21,3 +24,5 @@ services:
         value: "60"
       - key: DATA_DIR
         value: /tmp/claude-pool
+      - key: CLOUDFLARE_TUNNEL_PROTOCOL
+        value: http2

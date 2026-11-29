@@ -1,5 +1,14 @@
 # 更新记录
 
+## v1.3.9-native.11 · 2026-11-29
+
+- 增加同容器 Cloudflare Tunnel：自有域名直接回源本地服务，避开 Render 公网入口；未设置令牌时保持原部署方式。
+- 固定 cloudflared 版本，支持环境变量或 Secret File；私有令牌文件、子进程环境隔离、退出退避重启及有界停机。
+- 后台连接诊断增加隧道状态；就绪检查区分数据库和隧道，Render 进程健康检查保持独立。
+- 补齐账号导入 SSE 防压缩标记和动态接口禁止缓存；改进边缘 HTML 拦截提示，补传 Compose 沙箱域名配置。
+- 修复启动失败时 os.Exit 跳过资源清理及 IPv6 监听地址拼接；新增不调用模型的入口校验脚本。
+- 部署方法及验证边界见 [隧道部署](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)、[native.11 记录](docs/FIXES_NATIVE_11.md)。
+
 ## v1.3.8-native.10 · 2026-11-29
 
 - 修复 `tool_use_block_update_delta` 新显示字段导致 WebFetch 原生流 502；显示信息只保留在诊断中，不能改写工具名、ID 或参数。允许已结束工具块的迟到状态更新与思考摘要。

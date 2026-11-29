@@ -69,7 +69,14 @@ async function requestJSON(path, options = {}, timeout = 30000) {
     if (response.status === 204 || response.status === 205) return { response, data: {} };
     let data;
     try { data = JSON.parse(body); }
-    catch { throw new Error(`服务返回了无效响应（HTTP ${response.status}），请稍后重试`); }
+    catch {
+      const requestID = response.headers.get("X-Request-ID") || response.headers.get("request-id");
+      const isHTML = /text\/html/i.test(response.headers.get("Content-Type") || "") || /^\s*<!doctype html|^\s*<html/i.test(body);
+      if (!requestID && (response.headers.get("cf-mitigated") === "challenge" || ([403, 503].includes(response.status) && isHTML))) {
+        throw new Error(`入口返回了拦截或验证页面（HTTP ${response.status}），请检查当前域名的 WAF / Access 配置；此响应未携带应用请求 ID`);
+      }
+      throw new Error(`服务返回了无效响应（HTTP ${response.status}），请稍后重试`);
+    }
     return { response, data };
   } catch (error) {
     if (controller.signal.aborted) throw new Error("请求超时，请检查服务或数据库连接后重试");
@@ -616,12 +623,12 @@ async function checkConnection() {
   const btn = $("#btn-connection-check");
   const result = $("#connection-check-result");
   btn.disabled = true;
-  result.textContent = "正在检查数据库和上游连接，最多约 25 秒…";
+  result.textContent = "正在检查隧道、数据库和上游连接，最多约 25 秒…";
   try {
     const data = await api("/api/diagnostics");
     result.innerHTML = [
-      ["数据库", data.database], ["Claude 上游", data.upstream],
-    ].map(([name, probe]) => `<p><b>${esc(name)}</b>：${esc(probe.message)}${probe.http_status ? ` · HTTP ${Number(probe.http_status)}` : ""} · ${Number(probe.duration_ms)} ms</p>`).join("") + `<p>${esc(data.artifacts)}</p>`;
+      ["Cloudflare 隧道", data.tunnel], ["数据库", data.database], ["Claude 上游", data.upstream],
+    ].filter(([, probe]) => probe).map(([name, probe]) => `<p><b>${esc(name)}</b>：${esc(probe.message)}${probe.http_status ? ` · HTTP ${Number(probe.http_status)}` : ""} · ${Number(probe.duration_ms)} ms</p>`).join("") + `<p>${esc(data.artifacts)}</p>`;
   } catch (e) {
     result.textContent = "诊断请求失败：" + e.message;
   } finally {

@@ -11,9 +11,14 @@ services:
       DATA_DIR: /app/data
       CLAUDE_PROXY: ${CLAUDE_PROXY:-}
       CLAUDE_WEB_TOOL_OVERRIDES: ${CLAUDE_WEB_TOOL_OVERRIDES:-}
+      CLOUDFLARE_TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+      CLOUDFLARE_TUNNEL_TOKEN_FILE: ${CLOUDFLARE_TUNNEL_TOKEN_FILE:-}
+      CLOUDFLARE_TUNNEL_PROTOCOL: ${CLOUDFLARE_TUNNEL_PROTOCOL:-http2}
+      WEB_UC_HOST: ${WEB_UC_HOST:-}
     volumes:
       - gateway-data:/app/data
     restart: unless-stopped
+    stop_grace_period: 30s
 
 volumes:
   gateway-data:

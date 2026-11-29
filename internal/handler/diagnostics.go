@@ -4,6 +4,7 @@ import (
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
+	"claude2api/internal/tunnel"
 	"context"
 	"github.com/gin-gonic/gin"
 	"strings"
@@ -13,6 +14,7 @@ import (
 func AdminDiagnostics(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
 	defer cancel()
+	ingress := tunnel.Probe(ctx)
 	dbctx, dbcancel := context.WithTimeout(ctx, 3*time.Second)
 	db := service.ConnectionProbe{Status: "ok", Message: "数据库连接正常"}
 	started := time.Now()
@@ -32,5 +34,5 @@ func AdminDiagnostics(c *gin.Context) {
 		artifact = "已配置独立沙箱域名，请确认其 DNS 和 TLS 均连接到此服务"
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(200, gin.H{"database": db, "upstream": upstream, "proxy_configured": s.Proxy != "", "artifacts": artifact})
+	c.JSON(200, gin.H{"database": db, "upstream": upstream, "tunnel": ingress, "proxy_configured": s.Proxy != "", "artifacts": artifact})
 }

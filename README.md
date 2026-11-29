@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.8-native.10`：修复 WebFetch 等工具的网页状态增量误判、未完整工具调用提前交付与失败原因丢失；失败/取消后按生成 ID 停止上游等待，补齐公开资源 403 备用读取和余额探测路由。工具定义仍走结构化 `tools`，结果回传同一上游连接。详见 [本次调查、修改与部署检查](docs/FIXES_NATIVE_10.md)；上一版见 [native.9 记录](docs/FIXES_NATIVE_9.md)。本次另确认 Render 入口 WAF 拦截权限分类器，按用户要求留待部署者处理。
+当前版本 `v1.3.9-native.11`：增加可选的容器内 Cloudflare Tunnel，让自有域名经隧道直接连接本地服务，避开 Render 公网入口；补齐隧道进程管理、连接诊断、流式防压缩和入口验收。详见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md) 和 [本次修改记录](docs/FIXES_NATIVE_11.md)。此前工具调用与失败清理修复见 [native.10 记录](docs/FIXES_NATIVE_10.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -20,7 +20,9 @@
 
 ## 部署与验收
 
-完整步骤见 **[Render + Turso 部署说明](docs/DEPLOY_RENDER.md)**。根目录的 `render.yaml` 可作为 Render Blueprint 使用。
+完整步骤见 **[Render + Turso + Cloudflare Tunnel 部署教程](docs/DEPLOY_RENDER.md)**，已包含隧道创建、环境变量、域名回源、WAF 设置和验收。根目录的 `render.yaml` 可作为 Render Blueprint 使用。
+
+已有 Render + Turso 部署遇到入口 WAF 误拦截时，重新部署此版本并设置 `CLOUDFLARE_TUNNEL_TOKEN`，在 Cloudflare 将域名路由到 **`http://127.0.0.1:10000`**（容器 `PORT`）。无需额外容器或 Render 自定义域名绑定；没有令牌时保持原部署方式。域名自身的 Cloudflare WAF / Access 规则仍然适用；具体操作见上面的隧道配置文档。
 
 必需环境变量：
 

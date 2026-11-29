@@ -48,7 +48,7 @@ func AdminImportAccounts(c *gin.Context) {
 	}
 	h := c.Writer.Header()
 	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", "no-cache, no-store, no-transform")
 	h.Set("X-Accel-Buffering", "no")
 	send := func(event string, data any) {
 		b, _ := json.Marshal(data)
