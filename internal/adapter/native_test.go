@@ -139,7 +139,7 @@ func TestNativeFailureDoesNotFallBack(t *testing.T) {
 	}
 }
 
-func TestNativeResultsPreserveContentAndRejectMixedInput(t *testing.T) {
+func TestNativeResultsPreserveContentAndUserContext(t *testing.T) {
 	result := map[string]any{"type": "tool_result", "tool_use_id": "call-1", "content": []any{map[string]any{"type": "text", "text": "tool failed"}}, "is_error": true}
 	prepare := func(blocks []any) (service.NativeRequest, error) {
 		raw, _ := json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": blocks}}})
@@ -155,8 +155,12 @@ func TestNativeResultsPreserveContentAndRejectMixedInput(t *testing.T) {
 	if string(content) != `[{"text":"tool failed","type":"text"}]` {
 		t.Fatalf("result content changed: %s", content)
 	}
-	if _, err = prepare([]any{result, map[string]any{"type": "text", "text": "additional instructions"}}); err == nil {
-		t.Fatal("additional user text was silently discarded")
+	r, err = prepare([]any{result, map[string]any{"type": "text", "text": "additional instructions"}})
+	if err != nil || r.ResultContext != "additional instructions" || len(r.Results) != 1 {
+		t.Fatalf("additional user text was lost: %+v %v", r, err)
+	}
+	if _, err = prepare([]any{result, map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://example.test/image.png"}}}); err == nil {
+		t.Fatal("unsupported accompanying image was silently discarded")
 	}
 }
 

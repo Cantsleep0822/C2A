@@ -25,7 +25,9 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 		return gin.H{"type": "redacted_thinking", "data": data}, true
 	}
 	obj := nativeBlockObject(b)
-	for _, key := range []string{"start_timestamp", "stop_timestamp", "flags", "cut_off", "truncated", "summaries"} {
+	for _, key := range []string{"start_timestamp", "stop_timestamp", "flags", "cut_off", "truncated", "summaries", "web_tool_updates",
+		"approval_key", "approval_key_legacy", "approval_options", "context", "display_content", "hidden_in_chat", "icon_name",
+		"integration_icon_url", "integration_name", "is_mcp_app", "mcp_server_url", "message", "tool_identifier", "tool_origin"} {
 		delete(obj, key)
 	}
 	if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {

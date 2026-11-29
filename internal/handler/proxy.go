@@ -45,6 +45,16 @@ var forwardReqHeaders = map[string]bool{
 	"accept": true, "accept-language": true, "content-type": true, "user-agent": true,
 	"anthropic-client-platform": true, "anthropic-client-version": true,
 	"anthropic-client-sha": true, "anthropic-anonymous-id": true, "anthropic-device-id": true,
+	"x-service-name": true, "x-organization-uuid": true,
+	"connect-protocol-version": true, "connect-timeout-ms": true,
+	"connect-accept-encoding": true, "connect-content-encoding": true,
+	"x-csrf-token": true, "anthropic-client-feature-flags": true,
+	"anthropic-client-build": true, "anthropic-client-capabilities": true,
+	"anthropic-client-request-reason": true, "anthropic-client-feature": true,
+	"anthropic-consent-preferences": true, "anthropic-beta": true, "anthropic-version": true,
+	"anthropic-chat-conversation-uuid": true, "anthropic-chat-snapshot-uuid": true,
+	"anthropic-artifact-entity-type": true, "anthropic-artifact-id": true, "anthropic-file-path": true,
+	"x-activity-session-id": true, "x-app-locale": true,
 	"x-requested-with": true, "sec-fetch-dest": true, "sec-fetch-mode": true, "sec-fetch-site": true,
 	"rsc": true, "next-router-state-tree": true, "next-router-prefetch": true,
 	"next-url": true, "next-action": true, "x-nextjs-data": true,
@@ -72,10 +82,12 @@ type proxyCtx struct {
 	email          string
 	browserCookies string
 	onMain         bool
+	publicAsset    bool
 	mainOrig       string
 	ucOrig         string
 	usage          *repository.UsageRecord
 	inputTokens    int
+	requestID      string
 }
 
 type ctxKey struct{}
@@ -100,6 +112,7 @@ func buildReverseProxy() *httputil.ReverseProxy {
 				return
 			}
 			slog.Error("[反代] 上游连接失败", "method", r.Method, "host", r.URL.Host, "path", r.URL.Path)
+			w.Header().Set("X-Mirror-Error", "upstream_connection_error")
 			http.Error(w, "Claude.ai upstream connection failed; check Render outbound connectivity and CLAUDE_PROXY", http.StatusBadGateway)
 		},
 	}
@@ -112,7 +125,7 @@ func proxyDirector(req *http.Request) {
 	if pc == nil {
 		return
 	}
-	path := req.URL.RequestURI()
+	path := req.URL.Path
 
 	orig := req.Header.Clone()
 
@@ -141,10 +154,18 @@ func proxyDirector(req *http.Request) {
 			}
 		}
 	}
-	originURL := scheme + "://" + targetHost
+	originURL := scheme + "://" + upstreamHost
+	if !pc.onMain {
+		originURL = scheme + "://" + ucHost
+	}
 	req.Header.Set("origin", originURL)
 	req.Header.Set("referer", originURL+"/")
-	req.Header.Set("cookie", mergeProxyCookies(pc.browserCookies, cookieHeader(pc.record)))
+	if !pc.publicAsset {
+		req.Header.Set("cookie", mergeProxyCookies(pc.browserCookies, cookieHeader(pc.record)))
+		if pc.record != nil && pc.record.OrgUUID != "" && orig.Get("X-Organization-UUID") != "" {
+			req.Header.Set("X-Organization-UUID", pc.record.OrgUUID)
+		}
+	}
 	// Avoid forwarding a compressed body after stripping Content-Encoding.
 	req.Header.Set("accept-encoding", "identity")
 }
@@ -167,6 +188,12 @@ func proxyModifyResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return nil
 	}
+	// Only locally assigned, bounded labels enter the audit log. Never copy
+	// arbitrary upstream error HTML, cookies or tokens into diagnostics.
+	resp.Header.Del("X-Mirror-Error")
+	if resp.StatusCode >= 400 {
+		resp.Header.Set("X-Mirror-Error", fmt.Sprintf("upstream_http_%d", resp.StatusCode))
+	}
 	preserveBody := strings.Contains(strings.ToLower(resp.Header.Get("Content-Disposition")), "attachment") || resp.StatusCode == http.StatusPartialContent
 	if !preserveBody {
 		if err := decodeProxyBody(resp); err != nil {
@@ -184,6 +211,7 @@ func proxyModifyResponse(resp *http.Response) error {
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Set("Content-Type", "application/json")
 		resp.Header.Set("Cache-Control", "no-store")
+		resp.Header.Set("X-Mirror-Error", "upstream_session_expired")
 		resp.Body = io.NopCloser(strings.NewReader(data))
 		resp.ContentLength = int64(len(data))
 		ct = "application/json"
@@ -225,9 +253,15 @@ func proxyModifyResponse(resp *http.Response) error {
 			vals := resp.Header.Values(k)
 			resp.Header.Del(k)
 			for _, v := range vals {
+				name, _, _ := strings.Cut(v, "=")
+				if pc.publicAsset || name == middleware.AuthCookieName || name == "pool_acct" || name == "mirror" || name == "pool_cid" {
+					continue
+				}
 				v = domainStripRe.ReplaceAllString(v, "")
-				v = strings.ReplaceAll(v, "; Secure", "")
-				v = strings.ReplaceAll(v, "; secure", "")
+				if !strings.HasPrefix(pc.mainOrig, "https://") {
+					v = strings.ReplaceAll(v, "; Secure", "")
+					v = strings.ReplaceAll(v, "; secure", "")
+				}
 				resp.Header.Add(k, v)
 			}
 		}
@@ -237,7 +271,12 @@ func proxyModifyResponse(resp *http.Response) error {
 		resp.Header.Set("Cache-Control", "no-cache, no-transform")
 		resp.Header.Set("X-Accel-Buffering", "no")
 		if pc.usage != nil {
-			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens)
+			method, path := resp.Request.Method, resp.Request.URL.Path
+			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens, func(status int, code string) {
+				repository.InsertAPILog(repository.APILog{RequestID: pc.requestID, Endpoint: "mirror", Source: "mirror", Method: method, Path: path,
+					Account: pc.email, Model: pc.usage.Model, Stream: true, StatusCode: status, DurationMs: pc.usage.DurationMs,
+					Error: code + ": Mirror upstream stream failed after HTTP headers; the stream was forwarded unchanged"})
+			})
 		}
 		return nil
 	}
@@ -261,7 +300,7 @@ func proxyModifyResponse(resp *http.Response) error {
 			break
 		}
 	}
-	injectBar := pc.onMain && strings.Contains(ct, "text/html")
+	injectBar := pc.onMain && !pc.publicAsset && strings.Contains(ct, "text/html")
 	if !needRewrite && !injectBar {
 		return nil
 	}
@@ -396,10 +435,18 @@ func ServeUCProxy(c *gin.Context) {
 
 // ServeReverseProxy 是反代入口。
 func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
+	// Public bundles need neither a pool login nor an account session, including
+	// when a module loader omits credentials or the login cookie has expired.
+	// Private /api/assets and all API/telemetry paths still require auth.
+	if onMain && publicMirrorAsset(r) {
+		pc := &proxyCtx{onMain: true, publicAsset: true, mainOrig: requestOrigin(r), ucOrig: artifactOrigin(r)}
+		newProxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, pc)))
+		return
+	}
 	credential := middleware.RequestCredential(r)
 	if onMain {
 		if !middleware.PoolCredentialValid(credential) {
-			proxyAuthFailure(w, r, "Mirror authentication expired", http.StatusUnauthorized)
+			proxyAuthFailure(w, r, "mirror_auth_required", "Mirror authentication expired; sign in to the gateway again", http.StatusUnauthorized)
 			return
 		}
 	}
@@ -434,7 +481,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 			if selected != "" {
 				http.SetCookie(w, &http.Cookie{Name: "pool_acct", Value: "", Path: "/", MaxAge: -1})
 			}
-			proxyAuthFailure(w, r, "No selected mirror account", http.StatusUnauthorized)
+			proxyAuthFailure(w, r, "mirror_account_required", "No selected mirror account; select an account from the gateway", http.StatusUnauthorized)
 			return
 		}
 	}
@@ -466,6 +513,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		onMain:         onMain,
 		mainOrig:       mainOrig,
 		ucOrig:         ucOrig,
+		requestID:      w.Header().Get("X-Request-ID"),
 	}
 	if onMain && r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/organizations/") && strings.HasSuffix(r.URL.Path, "/completion") {
 		body, err := io.ReadAll(r.Body)
@@ -512,7 +560,8 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 
 // Fetch/SSE/download failures must not redirect to a successful dashboard HTML
 // response. Only a top-level document navigation should return to the pool.
-func proxyAuthFailure(w http.ResponseWriter, r *http.Request, message string, status int) {
+func proxyAuthFailure(w http.ResponseWriter, r *http.Request, code, message string, status int) {
+	w.Header().Set("X-Mirror-Error", code)
 	if r.Method == http.MethodGet && r.Header.Get("Sec-Fetch-Dest") != "empty" && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
@@ -521,6 +570,22 @@ func proxyAuthFailure(w http.ResponseWriter, r *http.Request, message string, st
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": "authentication_error", "message": message}})
+}
+
+func publicMirrorAsset(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	path := r.URL.Path
+	if strings.Contains(path, "\\") || strings.Contains(path, "%") {
+		return false
+	}
+	for _, part := range strings.Split(path, "/") {
+		if part == "." || part == ".." {
+			return false
+		}
+	}
+	return strings.HasPrefix(path, "/claude-ai/v2/assets/") || strings.HasPrefix(path, "/_next/static/")
 }
 
 func artifactAuth(path string) (string, string, string, bool) {
@@ -617,7 +682,16 @@ var skipAccountCookies = map[string]bool{
 }
 
 func cookieHeader(record *repository.Account) string {
-	ck := record.Cookies
+	if record == nil {
+		return ""
+	}
+	ck := make(map[string]string, len(record.Cookies)+1)
+	for key, value := range record.Cookies {
+		ck[key] = value
+	}
+	if record.OrgUUID != "" {
+		ck["lastActiveOrg"] = record.OrgUUID
+	}
 	parts := make([]string, 0, len(ck))
 	for k, v := range ck {
 		if skipAccountCookies[k] {

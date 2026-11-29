@@ -71,6 +71,9 @@ func TestNativeTransportStructuredRoundTrip(t *testing.T) {
 	if strings.Contains(payloads["completion"]["prompt"].(string), "input_schema") {
 		t.Fatal("schema was put in text")
 	}
+	if prompt := payloads["completion"]["prompt"].(string); !strings.Contains(prompt, r.System) || !strings.Contains(prompt, r.Text) {
+		t.Fatal("request instructions or user message absent from initial completion")
+	}
 	if payloads["tool_result"]["tool_use_id"] != "original-id" || payloads["tool_result"]["is_error"] != true {
 		t.Fatalf("result changed: %v", payloads["tool_result"])
 	}

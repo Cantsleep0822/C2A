@@ -194,45 +194,19 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 			}
 		}
 		r.System = strings.TrimSpace(strings.Join(kept, "\n"))
-		// Preserve complete result blocks, including images and is_error.
-		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "user" {
-			var blocks []map[string]any
-			_ = json.Unmarshal(req.Messages[len(req.Messages)-1].Content, &blocks)
-			for _, block := range blocks {
-				if block["type"] == "tool_result" {
-					id, _ := block["tool_use_id"].(string)
-					isError, _ := block["is_error"].(bool)
-					r.Results = append(r.Results, service.NativeResult{ID: id, Content: block["content"], IsError: isError})
-				}
-			}
-			if len(r.Results) > 0 && len(r.Results) != len(blocks) {
-				return r, fmt.Errorf("native tool results cannot be mixed with new user content; send additional text or images in a later user turn")
-			}
-		}
 	case "chat/completions":
 		var req openAIChatRequest
 		_ = json.Unmarshal(raw, &req)
 		messages, images = normalizeOpenAIChatMessages(req.Messages)
-		for i := len(req.Messages) - 1; i >= 0 && req.Messages[i].Role == "tool"; i-- {
-			m := req.Messages[i]
-			var content any
-			if json.Unmarshal(m.Content, &content) != nil {
-				return r, fmt.Errorf("invalid tool result")
-			}
-			r.Results = append([]service.NativeResult{{ID: m.ToolCallID, Content: content}}, r.Results...)
-		}
 	case "responses":
 		var req responsesRequest
 		_ = json.Unmarshal(raw, &req)
 		messages, images = normalizeResponseInput(req.Input)
 		r.System = req.Instructions
-		var items []map[string]any
-		_ = json.Unmarshal(req.Input, &items)
-		for i := len(items) - 1; i >= 0 && (items[i]["type"] == "function_call_output" || items[i]["type"] == "custom_tool_call_output"); i-- {
-			item := items[i]
-			id, _ := item["call_id"].(string)
-			r.Results = append([]service.NativeResult{{ID: id, Content: item["output"]}}, r.Results...)
-		}
+	}
+	r.Results, r.ResultContext, err = nativeResults(body, endpoint)
+	if err != nil {
+		return r, err
 	}
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
@@ -275,21 +249,46 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		if len(messages) == 0 || messages[len(messages)-1].Role != "user" {
 			return r, fmt.Errorf("continuation requires a final user message")
 		}
-		r.Text = messages[len(messages)-1].Content
-		// Upload only images in the latest user message, not historical images.
+		start := len(messages) - 1
+		for start > 0 && messages[start-1].Role == "user" {
+			start--
+		}
+		var texts []string
+		for _, message := range messages[start:] {
+			texts = append(texts, message.Content)
+		}
+		r.Text = strings.Join(texts, "\n\n")
+		// Upload images from the current consecutive user turn only.
 		switch endpoint {
 		case "messages":
 			var req anthropicRequest
 			_ = json.Unmarshal(raw, &req)
-			_, images = normalizeAnthropicNativeMessages(req.Messages[len(req.Messages)-1:])
+			start := len(req.Messages) - 1
+			for start > 0 && req.Messages[start-1].Role == "user" {
+				start--
+			}
+			_, images = normalizeAnthropicNativeMessages(req.Messages[start:])
 		case "chat/completions":
 			var req openAIChatRequest
 			_ = json.Unmarshal(raw, &req)
-			_, images = normalizeOpenAIChatMessages(req.Messages[len(req.Messages)-1:])
+			start := len(req.Messages) - 1
+			for start > 0 && req.Messages[start-1].Role == "user" {
+				start--
+			}
+			_, images = normalizeOpenAIChatMessages(req.Messages[start:])
 		case "responses":
 			var items []json.RawMessage
 			if json.Unmarshal(body["input"], &items) == nil && len(items) > 0 {
-				last, _ := json.Marshal(items[len(items)-1:])
+				start := len(items) - 1
+				for start > 0 {
+					var item struct{ Type, Role string }
+					_ = json.Unmarshal(items[start-1], &item)
+					if (item.Type != "" && item.Type != "message") || (item.Role != "" && item.Role != "user") {
+						break
+					}
+					start--
+				}
+				last, _ := json.Marshal(items[start:])
 				_, images = normalizeResponseInput(last)
 			}
 		}

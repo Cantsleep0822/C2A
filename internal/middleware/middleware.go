@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"claude2api/internal/config"
@@ -85,7 +86,7 @@ func ClearAuthCookie(c *gin.Context) {
 func SetAuthResponseCookie(w http.ResponseWriter, r *http.Request, credential string) {
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
-		Name: AuthCookieName, Value: credential, Path: "/", MaxAge: 86400,
+		Name: AuthCookieName, Value: url.QueryEscape(credential), Path: "/", MaxAge: 86400,
 		Secure: secure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -99,7 +100,14 @@ func RequestCredential(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	return cookie.Value
+	// Gin SetCookie URL-encodes values. Match Gin Cookie's decoding here;
+	// passwords containing +, /, %, spaces or non-ASCII otherwise fail only
+	// after navigation drops the dashboard's Authorization header.
+	credential, err := url.QueryUnescape(cookie.Value)
+	if err != nil {
+		return ""
+	}
+	return credential
 }
 
 func AdminCredentialValid(credential string) bool {

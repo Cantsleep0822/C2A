@@ -57,7 +57,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	c.Header("X-Tool-Protocol", "native-web")
 	c.Header("X-Usage-Source", "estimated")
-	if len(r.Freeform) > 0 || len(r.Managed) > 0 {
+	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
 	var wire *nativeOutput
@@ -195,7 +195,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 
 func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.TextUsage {
 	tools, _ := json.Marshal(r.Tools)
-	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(string(tools))}
+	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(r.ResultContext) + utils.EstimateTokens(string(tools))}
 	for _, result := range r.Results {
 		content, _ := json.Marshal(result.Content)
 		u.InputTokens += utils.EstimateTokens(string(content))

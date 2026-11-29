@@ -21,7 +21,7 @@ type usageReader struct {
 }
 
 // CaptureAccountUsage 逐事件记录用量，原始响应字节保持不变。
-func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inputTokens int) io.ReadCloser {
+func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inputTokens int, onFailure ...func(int, string)) io.ReadCloser {
 	reader, writer := io.Pipe()
 	stream := &usageReader{ReadCloser: body, writer: writer, done: make(chan struct{})}
 	go func() {
@@ -36,6 +36,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 			thinking.Reset()
 		}
 		completed, failed := false, false
+		failureStatus, failureCode := 502, "upstream_incomplete_stream"
 		for decoder.Next() {
 			if len(decoder.Event().Data) == 0 {
 				continue
@@ -46,6 +47,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				Message      struct {
 					Model string `json:"model"`
 				} `json:"message"`
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
 				Delta struct {
 					Type        string `json:"type"`
 					Text        string `json:"text"`
@@ -54,8 +58,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				} `json:"delta"`
 			}
 			if err := json.Unmarshal(decoder.Event().Data, &event); err != nil {
-				slog.Warn("[账号用量] 解析失败", "email", record.Account, "response", utils.RedactMedia(string(decoder.Event().Data)), "err", err)
+				slog.Warn("[账号用量] 解析失败", "email", record.Account)
 				failed = true
+				failureCode = "upstream_invalid_stream"
 				continue
 			}
 			switch event.Type {
@@ -80,6 +85,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				completed = true
 			case "error":
 				failed = true
+				if mapped, ok := nativeStreamError(event.Error.Type).(*NativeError); ok {
+					failureStatus, failureCode = mapped.Status, mapped.Code
+				}
 			}
 			if event.Type == "message_limit" && record.Account != "" && event.MessageLimit != nil && len(event.MessageLimit.Windows) > 0 {
 				if err := repository.UpdateAccountUsage(record.Account, event.MessageLimit, time.Now().UTC()); err != nil {
@@ -94,6 +102,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 		flush()
 		record.Success = completed && !failed
 		record.DurationMs = time.Since(record.CreatedAt).Milliseconds()
+		if !record.Success && len(onFailure) > 0 && onFailure[0] != nil {
+			onFailure[0](failureStatus, failureCode)
+		}
 		if record.Endpoint == "mirror" {
 			if err := repository.InsertUsage(*record); err != nil {
 				slog.Error("[用量统计] 保存镜像用量失败", "account", record.Account, "err", err)

@@ -6,7 +6,7 @@ func NativeCapabilities(c *gin.Context) {
 	c.JSON(200, gin.H{
 		"protocol":           "native-web",
 		"upstream_verified":  false,
-		"system_transport":   "personalized_styles prompt; no synthetic context.txt; web instructions are not the official API system role",
+		"system_transport":   "personalized_styles plus explicit first-turn request instructions; no synthetic context.txt; web instructions are not the official API system role",
 		"web_internal_tools": "Known web sandbox calls stay upstream and are excluded from public API content; registered client tools retain their original names and call IDs",
 		"thinking": gin.H{
 			"mode": "adaptive", "default_effort": "high",
@@ -21,7 +21,7 @@ func NativeCapabilities(c *gin.Context) {
 		"server_tools":   []string{"web_search_*", "web_fetch_*", "code_execution_*"},
 		"client_tools":   []string{"function", "bash_*", "text_editor_*", "computer_*"},
 		"openai_aliases": gin.H{"web_search": "web_search_20250305", "code_interpreter": "code_execution_20250825"},
-		"bridges":        gin.H{"mcp": "gateway executes remote Streamable HTTP MCP tools", "free_text": "single string JSON argument; no grammar enforcement"},
+		"bridges":        gin.H{"mcp": "gateway executes remote Streamable HTTP MCP tools", "free_text": "single string JSON argument; no grammar enforcement", "tool_result_context": "Accompanying user text is appended as a labelled block to the last upstream tool result; IDs, original result blocks and is_error are preserved"},
 		"unsupported":    []string{"grammar constrained decoding", "OpenAI vector stores/file_search", "OpenAI file/container IDs", "MCP interactive approval", "MCP legacy SSE transport", "tool_choice other than auto", "strict schema guarantee"},
 		"note":           "Server descriptors are forwarded to Claude.ai. Availability and accepted tool versions depend on the account and web backend. The gateway does not create paid API permissions.",
 	})

@@ -394,7 +394,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			return out, err
 		}
 	}
-	for _, result := range r.Results {
+	for i, result := range r.Results {
+		if i == len(r.Results)-1 && r.ResultContext != "" {
+			result = withNativeResultContext(result, r.ResultContext)
+		}
 		if err = s.backend.Submit(ctx, result); err != nil {
 			return out, err
 		}
@@ -427,6 +430,25 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		emit(NativeEvent{Type: "ready", SessionID: s.id})
 	}
 	return m.readTurn(ctx, s, out, emit)
+}
+
+// Claude.ai only accepts tool_result on an open completion. Preserve the
+// caller's additional user text as a labelled block after the final result.
+// Keep the original request/results untouched for validation and diagnostics.
+func withNativeResultContext(result NativeResult, text string) NativeResult {
+	var blocks []any
+	switch content := result.Content.(type) {
+	case string:
+		blocks = append(blocks, map[string]any{"type": "text", "text": content})
+	default:
+		data, _ := json.Marshal(content)
+		if json.Unmarshal(data, &blocks) != nil {
+			blocks = []any{map[string]any{"type": "text", "text": string(data)}}
+		}
+	}
+	blocks = append(blocks, map[string]any{"type": "text", "text": "Additional user context supplied with the tool results:\n\n" + text})
+	result.Content = blocks
+	return result
 }
 
 func sameJSON(a, b any) bool {
@@ -692,6 +714,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				if out.StopReason == "tool_use" {
 					return out, nativeProtocolError("upstream closed instead of waiting for a tool result")
 				}
+				if out.StopReason == "end_turn" && !nativeHasAnswer(out.Blocks) {
+					return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content; upstream thinking and web sandbox activity are available in diagnostic logs")
+				}
 				s.cancel()
 				s.paused = out.StopReason == "pause_turn"
 				s.stream.Close()
@@ -701,6 +726,21 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 			}
 		}
 	}
+}
+
+func nativeHasAnswer(blocks []NativeBlock) bool {
+	for _, b := range blocks {
+		if b.WebInternal {
+			continue
+		}
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			return true
+		}
+		if nativeToolBlock(b.Type) || ServerResultType(b.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 // Event framing supports CRLF, multi-line data, comments and arbitrary network

@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.3-native.5`：修复镜像 `/v1/*` 路由冲突、系统提示词伪附件与下载返回管理页、网页沙箱工具触发的流中断，补全请求路径诊断。详见 [本次修改记录与部署后检查](docs/FIXES_NATIVE_5.md)；上一版思考摘要兼容见 [native.4 记录](docs/FIXES_2026-11-29.md)。
+当前版本 `v1.3.4-native.6`：修复网页工具更新事件 502、尾随提醒导致的工具续接 409、镜像 Cookie 编码与公开脚本鉴权，补全网页请求头和错误来源诊断。详见 [本次修改记录与部署后检查](docs/FIXES_NATIVE_6.md)；上一版见 [native.5 记录](docs/FIXES_NATIVE_5.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -45,7 +45,8 @@ python scripts/verify_native.py --stream
 - 搜索已实现网页 `web_search_v0` 与会话开关转换；抓取和代码执行目前是版本化描述符透传加结果处理，是否需要其他网页配置仍待实测。可在部署环境中提供经验证的类型、会话设置和子工具名覆盖。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
 - 支持 API 请求结果中的原始调用 ID 自动续接。自定义客户端可额外携带响应头提供的 `X-Native-Session-ID`，在同一网页会话内继续普通用户消息。
-- system 通过网页 `personalized_styles.prompt` 传递，不再创建 `context.txt`；首次导入的普通历史仍受网页协议限制，无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 409，不将其转成提示词模拟。
+- system 通过网页 `personalized_styles.prompt` 与首轮显式指令上下文传递，不创建 `context.txt`；网页协议无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 409，不将其转成提示词模拟。
+- 工具结果支持同轮附加文本和连续用户消息（包括 Claude Code 的尾随提醒）。网页续接只有 `/tool_result`，附加文本作为有标签的内容块追加到最后一个结果，并返回 `X-Tool-Compatibility: gateway-bridge`；结果 ID、原内容和 `is_error` 保留。附加图片/文档目前明确拒绝，结果内部的多模态块仍保留。
 - 已知网页沙箱工具留在上游处理，调用与结果仅保留在诊断记录；客户端同名工具优先按注册定义交付。客户端文件任务增加执行环境说明，但不能保证网页模型完全忽略自身沙箱技能。
 - 连接只在当前进程有效，Turso 保存持久数据，不保存或恢复 TCP/SSE 连接。默认空闲会话 5 分钟清理；完成任务可主动 DELETE 会话释放账号。
 - Token 数是本地估算；未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。

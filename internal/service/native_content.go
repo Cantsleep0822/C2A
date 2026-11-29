@@ -64,6 +64,15 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 	}
 	switch kind {
 	case "text_delta":
+		if b.WebInternal && nativeToolBlock(b.Type) {
+			value, err := readString("text", true)
+			if err != nil {
+				return nil, err
+			}
+			text, _ := b.Field("web_progress_text").(string)
+			b.Set("web_progress_text", text+value)
+			return nil, nil
+		}
 		if b.WebInternal && (ServerResultType(b.Type) || b.Type == "tool_result") {
 			value, err := readString("text", true)
 			if err != nil {
@@ -108,6 +117,20 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 			return nil, err
 		}
 		partial.WriteString(value)
+	case "tool_use_block_update_delta":
+		if !nativeToolBlock(b.Type) {
+			return nil, nativeProtocolError("tool display update outside a tool block")
+		}
+		// The web UI updates progress, labels and approval state separately
+		// from executable input_json_delta. Never forward a private delta to
+		// API SDKs or allow it to replace a client call's identity/arguments.
+		if (b.Type == "tool_use" || b.Type == "mcp_tool_use") && !b.WebInternal && !toolDisplayUpdate(delta) {
+			return nil, nativeProtocolError("unsupported client tool block update; executable input must use input_json_delta")
+		}
+		var updates []any
+		_ = json.Unmarshal(b.Extra["web_tool_updates"], &updates)
+		b.Set("web_tool_updates", append(updates, delta))
+		return nil, nil
 	case "citations_delta":
 		citation, ok := delta["citation"].(map[string]any)
 		if b.Type != "text" || !ok || citation == nil {
@@ -117,7 +140,7 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		_ = json.Unmarshal(b.Extra["citations"], &citations)
 		b.Set("citations", append(citations, citation))
 	default:
-		if b.WebInternal && (ServerResultType(b.Type) || b.Type == "tool_result") {
+		if b.WebInternal {
 			// Sandbox progress is display data and is never executable client
 			// input. Preserve it for diagnostics without forwarding a web delta.
 			b.Set(kind, delta)
@@ -129,6 +152,24 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		return nil, nil
 	}
 	return delta, nil
+}
+
+func toolDisplayUpdate(update map[string]any) bool {
+	for key, value := range update {
+		switch key {
+		case "type", "message", "display_content", "approval_key", "approval_key_legacy", "approval_options",
+			"context", "flags", "hidden_in_chat", "icon_name", "integration_icon_url", "integration_name",
+			"is_mcp_app", "mcp_server_url", "start_timestamp", "stop_timestamp", "tool_identifier", "tool_origin", "status":
+		case "update", "updates", "tool_use_block":
+			nested, ok := value.(map[string]any)
+			if !ok || !toolDisplayUpdate(nested) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Error/log labels must never include arbitrary upstream content or identifiers.

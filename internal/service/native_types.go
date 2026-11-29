@@ -16,6 +16,7 @@ type NativeRequest struct {
 	Images                                          []string
 	Tools                                           []map[string]any
 	Results                                         []NativeResult
+	ResultContext                                   string
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        map[string]bool

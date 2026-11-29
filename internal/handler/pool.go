@@ -28,9 +28,16 @@ func PoolList(c *gin.Context) {
 
 func PoolSelect(c *gin.Context) {
 	email := c.Query("email")
-	if service.AccountByEmail(email) != nil {
+	if account := service.AccountByEmail(email); account != nil {
 		c.SetCookie("pool_acct", email, 31536000, "/", "", false, false)
 		c.SetCookie("mirror", "claude", 31536000, "/", "", false, false)
+		// The web bootstrap reads the selected organization from the browser.
+		// A stale value from another pool account can break a valid session.
+		if account.OrgUUID != "" {
+			c.SetCookie("lastActiveOrg", account.OrgUUID, 31536000, "/", "", c.Request.TLS != nil || c.GetHeader("X-Forwarded-Proto") == "https", false)
+		} else {
+			c.SetCookie("lastActiveOrg", "", -1, "/", "", false, false)
+		}
 		slog.Info("[号池] 切换当前账号", "email", email)
 	} else {
 		c.SetCookie("pool_acct", "", -1, "/", "", false, false)

@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -62,7 +63,22 @@ func APIAudit() gin.HandlerFunc {
 		} else {
 			entry.Error = "Request rejected before completion"
 			if mirror {
-				entry.Error = "Mirror request failed; check account authentication and upstream connectivity"
+				code := w.Header().Get("X-Mirror-Error")
+				switch code {
+				case "mirror_auth_required":
+					entry.Error = "mirror_auth_required: Gateway login cookie is missing or invalid; sign in again"
+				case "mirror_account_required":
+					entry.Error = "mirror_account_required: No valid selected account; select a mirror account"
+				case "upstream_session_expired":
+					entry.Error = "upstream_session_expired: Claude.ai redirected to login; refresh the account session"
+				case "upstream_connection_error":
+					entry.Error = "upstream_connection_error: Check outbound connectivity and CLAUDE_PROXY"
+				default:
+					entry.Error = fmt.Sprintf("Mirror request failed (HTTP %d)", w.Status())
+					if code == fmt.Sprintf("upstream_http_%d", w.Status()) {
+						entry.Error = fmt.Sprintf("%s: Upstream rejected the mirror request", code)
+					}
+				}
 			}
 		}
 		if value, ok := c.Get("api_request"); ok {
