@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.11-native.13` 修复已完成会话的空闲追问、Claude Code 子代理恢复时的消息边界和工具错误标志。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本 `v1.3.12-native.14` 修复 Codex 的结构化补丁调用、DEEIX 的 Claude 服务端工具声明和镜像设置页的 404 日志。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -45,7 +45,7 @@ python scripts/verify_native.py --stream
 
 - 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片。同轮交付以单个调用为单位，`tool_choice` 接受 `auto`。独立 JSON 对象输出使用结构化工具和本地 schema 校验。服务端工具会继续读取同一条上游连接。
 - 工具结果回传时允许新增工具、调整顺序与描述/缓存提示；新增定义在下一次上游 completion 生效。当前 completion 的 schema 和执行器保持原定义，删除或改变它们仍明确报错。新 completion 可替换或清空工具集合；省略 `tools` 继承保存的配置，显式 `[]` 清空。
-- 搜索已实现网页 `web_search_v0` 与会话开关转换；抓取和代码执行目前是版本化描述符透传加结果处理，是否需要其他网页配置仍待实测。可在部署环境中提供经验证的类型、会话设置和子工具名覆盖。
+- 直接搜索使用网页 `web_search_v0` 及会话开关。程序化搜索、抓取、代码执行和 Advisor 保留版本化描述符，并处理上游工具结果。可在部署环境中提供经验证的类型、会话设置和子工具名覆盖。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
 - 原始调用 ID 自动定位待回传结果。普通追问可使用历史中最近的工具 ID，或带上响应头提供的 `X-Native-Session-ID`。关闭自动删会话后，从空闲回收或重启中恢复也会继续使用原网页会话。
 - system 通过网页 `personalized_styles.prompt` 与首轮显式指令上下文传递，不创建 `context.txt`；网页协议无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 409，不将其转成提示词模拟。

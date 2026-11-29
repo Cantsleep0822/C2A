@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -55,6 +56,9 @@ func APIAudit() gin.HandlerFunc {
 		if mirror {
 			entry.Source, entry.Endpoint = "mirror", "mirror"
 			if trace := MirrorAuditFrom(c.Request); trace != nil {
+				if expectedMirrorSettingsMiss(c.Request, w.Status(), trace) {
+					return // The web client handles these optional settings reads.
+				}
 				entry.Account, entry.ConversationID, entry.Model = trace.Account, trace.ConversationID, trace.Model
 				if config.Get().DetailedAPILog {
 					data, _ := json.Marshal(trace)
@@ -112,4 +116,28 @@ func APIAudit() gin.HandlerFunc {
 		slog.Warn("[HTTP] request rejected", "request_id", id, "source", entry.Source, "method", entry.Method, "path", entry.Path, "status", entry.StatusCode, "error", entry.Error)
 		repository.InsertAPILog(entry)
 	}
+}
+
+func expectedMirrorSettingsMiss(r *http.Request, status int, trace *MirrorAudit) bool {
+	if r.Method != http.MethodGet || status != http.StatusNotFound || trace.UpstreamStatus != status ||
+		trace.Account == "" || trace.UpstreamHost != "claude.ai" || trace.UpstreamError != "not_found_error" {
+		return false
+	}
+	path := r.URL.Path
+	if path == "/api/auth/mfa" || path == "/api/auth/mfa/keys" {
+		return true
+	}
+	for _, route := range []struct{ prefix, key string }{
+		{"/api/stripe/", "balance"},
+		{"/api/stripe/", "invoices"},
+		{"/api/claude_code/organizations/", "user_settings"},
+	} {
+		if suffix, ok := strings.CutPrefix(path, route.prefix); ok {
+			id, leaf, _ := strings.Cut(suffix, "/")
+			if _, err := uuid.Parse(id); err == nil && leaf == route.key {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 
 	"claude2api/internal/service"
@@ -15,9 +17,14 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 		name, _ := tool["name"].(string)
 		expected := family
 		if strings.HasPrefix(family, "tool_search_tool_") {
-			expected = "tool_search"
 			if tool["defer_loading"] == true {
-				return nil, fmt.Errorf("tool_search itself cannot use defer_loading")
+				return nil, fmt.Errorf("%s cannot use defer_loading", family)
+			}
+			if name == "tool_search" {
+				// Accept the alias from older gateway configurations. The
+				// versioned descriptors distinguish the two public names.
+				tool = maps.Clone(tool)
+				tool["name"], name = family, family
 			}
 		}
 		if family == "text_editor" {
@@ -37,27 +44,75 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 		if name != expected {
 			return nil, fmt.Errorf("%s requires name=%s", typ, expected)
 		}
+		if family == "advisor" {
+			model, _ := tool["model"].(string)
+			if strings.TrimSpace(model) == "" {
+				return nil, fmt.Errorf("%s requires an explicit advisor model", typ)
+			}
+		}
 		return tool, nil
 	}
 	switch typ {
 	case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "web_search_2025_08_26":
 		// Translate the portable subset; never silently discard network/domain controls.
-		for key := range tool {
-			if key != "type" && key != "name" && key != "user_location" && key != "filters" {
+		out := map[string]any{"type": "web_search_20250305", "name": "web_search"}
+		for key, value := range tool {
+			switch key {
+			case "type", "name":
+			case "external_web_access":
+				if value != nil && value != true {
+					return nil, fmt.Errorf("Claude web search requires external_web_access=true; in Codex select web_search=\"live\" or disable the tool")
+				}
+			case "search_context_size":
+				if value != nil && value != "medium" {
+					return nil, fmt.Errorf("web search context size %v has no portable Claude web equivalent", value)
+				}
+			case "search_content_types":
+				if value == nil {
+					continue
+				}
+				types, ok := value.([]any)
+				if !ok || len(types) != 1 || types[0] != "text" {
+					return nil, fmt.Errorf("Claude web search supports the OpenAI text search content type")
+				}
+			case "user_location":
+				if value != nil {
+					out[key] = value
+				}
+			case "filters":
+				if value == nil {
+					continue
+				}
+				filters, ok := value.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("web search filters must be an object")
+				}
+				for filter, setting := range filters {
+					if filter != "allowed_domains" && filter != "blocked_domains" {
+						return nil, fmt.Errorf("unsupported web search filter %q", filter)
+					}
+					if setting == nil {
+						continue
+					}
+					domains, ok := setting.([]any)
+					if !ok {
+						return nil, fmt.Errorf("web search %s must be an array", filter)
+					}
+					for _, domain := range domains {
+						if s, ok := domain.(string); !ok || strings.TrimSpace(s) == "" {
+							return nil, fmt.Errorf("web search %s must contain nonempty domain names", filter)
+						}
+					}
+					if len(domains) != 0 {
+						out[filter] = domains
+					}
+				}
+			default:
 				return nil, fmt.Errorf("web search option %q is not portable to Claude web", key)
 			}
 		}
-		out := map[string]any{"type": "web_search_20250305", "name": "web_search"}
-		if loc, ok := tool["user_location"]; ok {
-			out["user_location"] = loc
-		}
-		if filters, ok := tool["filters"].(map[string]any); ok {
-			for key, value := range filters {
-				if key != "allowed_domains" {
-					return nil, fmt.Errorf("unsupported web search filter %q", key)
-				}
-				out[key] = value
-			}
+		if out["allowed_domains"] != nil && out["blocked_domains"] != nil {
+			return nil, fmt.Errorf("Claude web search accepts either allowed_domains or blocked_domains per tool")
 		}
 		return out, nil
 	case "code_interpreter":
@@ -78,7 +133,21 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 	return tool, nil
 }
 
-func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, endpoint string) ([]map[string]any, map[string]service.ManagedNativeTool, map[string]bool, error) {
+func equivalentCodeExecution(a, b map[string]any) bool {
+	typ, _ := a["type"].(string)
+	family, _ := service.BuiltinToolKind(typ)
+	if family != "code_execution" || len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if other, exists := b[key]; key != "type" && (!exists || !reflect.DeepEqual(value, other)) {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, endpoint string) ([]map[string]any, map[string]service.ManagedNativeTool, service.NativeTextFormats, error) {
 	var definitions []map[string]any
 	if raw := body["tools"]; len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &definitions); err != nil {
@@ -86,28 +155,19 @@ func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, en
 		}
 	}
 	var normal []map[string]any
-	freeform := map[string]bool{}
 	for _, tool := range definitions {
 		if tool["type"] == "mcp" || tool["type"] == "mcp_toolset" {
 			continue
 		}
-		fn := tool
-		if nested, ok := tool["custom"].(map[string]any); ok && nested["name"] != nil {
-			fn = nested
-		}
-		if tool["type"] == "custom" && fn["input_schema"] == nil && fn["parameters"] == nil && fn["custom"] == nil {
-			if endpoint == "messages" {
-				return nil, nil, nil, fmt.Errorf("free-text custom tools use the OpenAI Chat or Responses API")
-			}
-			name, _ := fn["name"].(string)
-			freeform[name] = true
-		}
 		normal = append(normal, tool)
 	}
 	raw, _ := json.Marshal(normal)
-	tools, err := nativeTools(raw)
+	tools, freeform, err := nativeTools(raw)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if len(freeform) != 0 && endpoint == "messages" {
+		return nil, nil, nil, fmt.Errorf("free-text custom tools use the OpenAI Chat or Responses API")
 	}
 	managedTools, managed, err := prepareMCPTools(ctx, body["mcp_servers"], definitions)
 	if err != nil {

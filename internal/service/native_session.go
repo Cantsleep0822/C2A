@@ -57,7 +57,7 @@ type nativeSession struct {
 	tools                                     []map[string]any
 	nextTools                                 *nativeToolConfig
 	managed                                   map[string]ManagedNativeTool
-	freeform                                  map[string]bool
+	freeform                                  NativeTextFormats
 	serverCalls                               map[string]string
 	webCalls                                  map[string]bool
 	closedBlocks                              map[int]string
@@ -518,7 +518,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		for _, tool := range s.tools {
 			name, _ := tool["name"].(string)
-			if (s.managed[name] == nil) != (r.Managed[name] == nil) || s.freeform[name] != r.Freeform[name] {
+			if (s.managed[name] == nil) != (r.Managed[name] == nil) || !sameNativeTextTool(s.freeform, r.Freeform, name) {
 				return out, nativeError(409, "native_session_mismatch", "Cannot change an active tool executor while the upstream completion is waiting")
 			}
 		}
@@ -858,7 +858,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if !known {
 						return out, nativeProtocolError("unregistered tool " + protocolLabel(b.Name) + " (call ID present); client tools must match the registered name exactly")
 					}
-					b.Freeform = s.freeform[b.Name]
+					if b.Type == "tool_use" {
+						_, b.Freeform = s.freeform[b.Name]
+					}
 					if handler := s.managed[b.Name]; b.Type == "tool_use" && handler != nil {
 						b.InternalName = b.Name
 						b.Type, b.Name = "mcp_tool_use", handler.ToolName()
@@ -945,8 +947,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						return out, nativeProtocolError("invalid tool arguments")
 					}
 					if b.Freeform {
-						if _, ok := object["input"].(string); !ok {
-							return out, nativeProtocolError("free-text tool requires a string input")
+						input, ok := object["input"].(string)
+						if !ok || len(object) != 1 {
+							return out, nativeProtocolError("free-text tool requires a single string input")
+						}
+						if pattern := s.freeform[b.Name]; pattern != nil && !pattern.MatchString(input) {
+							return out, nativeProtocolError("input does not match the grammar for custom tool " + protocolLabel(b.Name))
 						}
 					}
 					if b.Type == "tool_use" {

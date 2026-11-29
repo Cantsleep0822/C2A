@@ -8,7 +8,13 @@ import (
 type nativeToolConfig struct {
 	tools    []map[string]any
 	managed  map[string]ManagedNativeTool
-	freeform map[string]bool
+	freeform NativeTextFormats
+}
+
+func sameNativeTextTool(active, requested NativeTextFormats, name string) bool {
+	old, wasText := active[name]
+	next, isText := requested[name]
+	return wasText == isText && (old == next || old != nil && next != nil && old.String() == next.String())
 }
 
 // A live web completion cannot replace its tool schema. Claude Code can finish
@@ -57,7 +63,7 @@ func BuiltinToolKind(typ string) (name string, server bool) {
 	if typ == "web_search_v0" {
 		return "web_search", true
 	}
-	for _, family := range []string{"web_search", "web_fetch", "code_execution", "tool_search_tool_regex", "tool_search_tool_bm25", "bash", "text_editor", "computer"} {
+	for _, family := range []string{"web_search", "web_fetch", "code_execution", "advisor", "tool_search_tool_regex", "tool_search_tool_bm25", "bash", "text_editor", "computer"} {
 		version, ok := strings.CutPrefix(typ, family+"_")
 		if !ok || len(version) != 8 {
 			continue
@@ -69,7 +75,7 @@ func BuiltinToolKind(typ string) (name string, server bool) {
 			}
 		}
 		if valid {
-			return family, family == "web_search" || family == "web_fetch" || family == "code_execution" || strings.HasPrefix(family, "tool_search_tool_")
+			return family, family == "web_search" || family == "web_fetch" || family == "code_execution" || family == "advisor" || strings.HasPrefix(family, "tool_search_tool_")
 		}
 	}
 	return "", false
@@ -82,7 +88,7 @@ func ServerToolName(tools []map[string]any, name string) bool {
 		if !server {
 			continue
 		}
-		if name == t["name"] {
+		if name == t["name"] || name == "tool_search" && strings.HasPrefix(family, "tool_search_tool_") {
 			return true
 		}
 		if overriddenServerName(family, name) {

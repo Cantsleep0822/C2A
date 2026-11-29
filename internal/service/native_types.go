@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 )
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
@@ -20,8 +21,11 @@ type NativeRequest struct {
 	ResultContext, ResultFollowup                   string
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
-	Freeform                                        map[string]bool
+	Freeform                                        NativeTextFormats
 }
+
+// A nil pattern marks an unconstrained custom tool with one string argument.
+type NativeTextFormats map[string]*regexp.Regexp
 
 // Managed tools execute against an explicitly configured remote service. They
 // still use upstream structured calls; no tools are run inside the Go process.

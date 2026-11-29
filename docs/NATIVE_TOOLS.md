@@ -1,6 +1,6 @@
 # 工具配置与兼容范围
 
-版本 `v1.3.11-native.13`。修复依据来自真实网关日志、镜像历史和 Claude Code 本机记录。实际账号的工具支持范围由线上上游决定。
+版本 `v1.3.12-native.14`。复现依据来自线上网关、镜像历史和 Codex 本机日志。Claude.ai 账号及私有网页接口决定服务端工具的实际可用范围。
 
 ## 支持清单
 
@@ -8,22 +8,23 @@
 | --- | --- | --- |
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
-| `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 官方描述符和延迟加载参数保留，服务端调用/结果保持关联 | 识别和本地回归通过；真实网页支持范围由上游决定，未添加提示词模拟搜索 |
-| `web_search_YYYYMMDD` / `web_search_v0` | 转换为网页 `web_search_v0`，PUT 会话 `enabled_web_search: true`，保持完成流 | Claude 云端；版本间动态过滤等语义不能据此视为等价 |
+| `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 旧版和显式直接调用的网页搜索使用 `web_search_v0`；程序化调用和结果包含控制保留版本化描述符 | Claude 云端，动态过滤取决于模型和网页接口 |
 | `web_fetch_YYYYMMDD` | 描述符、参数、调用、结果、引用透传 | Claude 云端；尚未证实官方类型是否可直接用于当前网页接口 |
-| `code_execution_YYYYMMDD` | 描述符透传；支持代码/Bash/文本编辑执行结果、错误、文件引用和容器元数据 | Claude 云端；当前网页所需的其他配置待实测；不在 Render 执行模型代码 |
+| `code_execution_YYYYMMDD` | 描述符透传；同名、同配置的多个版本选较新版本 | Claude 云端，支持代码、Bash、文本编辑、文件引用和容器结果 |
+| `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
 | `bash_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须提供 Bash 环境 |
 | `text_editor_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须实现文件编辑操作 |
 | `computer_YYYYMMDD` | 类型、屏幕尺寸等配置透传及结果续接 | 客户端必须提供桌面和操作实现 |
-| OpenAI `web_search` / `web_search_preview` | 转为 Claude 搜索；支持位置与允许域名的可迁移配置 | 不保证 OpenAI 所有搜索参数；不支持的选项报错 |
+| OpenAI `web_search` / `web_search_preview` | 实时文本搜索转为 Claude 搜索，可传位置、允许或屏蔽域名 | 仅支持实时访问，不支持的搜索选项返回参数错误 |
 | OpenAI `code_interpreter` | 自动容器配置转为 `code_execution_20250825` | 不接受 OpenAI 容器 ID、Files ID、内存／网络配置 |
 | 远程 `mcp` / `mcp_servers`＋`mcp_toolset` | 网关发现工具、传入 JSON schema、执行远程调用并回传结果 | 网关桥接；不是 Claude 官方 MCP Connector；仅 Streamable HTTP |
-| OpenAI `custom` 自由文本工具 | 使用 `{input: string}` 结构化函数桥接，输出还原 `custom_tool_call` | 不是原生自由文本解码；输入完整后交付，不逐字流式解码 JSON 字符串 |
+| OpenAI `custom` 自由文本工具 | 使用 `{input: string}` 原生函数 schema，输出还原 `custom_tool_call` | 完整输入校验后交付，Responses 支持文本及内联图片工具回执 |
 | 独立 JSON 对象输出 | `response_format`、`text.format` 和 `output_config.format` 转为结构化原生工具 schema，校验整份 JSON 后返回文本 | 支持自包含对象 JSON Schema。上游没有验证过语法约束解码，格式错误返回 `native_structured_output_invalid`。组合客户端工具或已有原生会话的请求暂不支持 |
-| Grammar/Lark/正则约束 | 明确拒绝 | 没有上游解码约束实现 |
+| Grammar/Lark/正则约束 | 识别 Codex 的两种 `apply_patch` Lark 文法，以及 RE2 兼容正则 | 网关校验结果，其他 Lark 文法返回参数错误 |
 | OpenAI `file_search`、`vector_store_ids` | 明确拒绝 | 需要独立检索后端；可接入提供检索功能的 MCP 服务 |
 
-识别版本化类型不代表该版本获 Claude 网页端支持。`max_uses`、域名限制、引用、`allowed_callers` 等配置保留在上游请求中，但网页端是否执行它们仍需验证。涉及权限边界的限制，不能仅凭网关接受配置就认定已强制生效。
+`max_uses`、域名限制和引用等参数随工具描述符转发。动态过滤使用的 `allowed_callers` 保留。显式直接调用转换为网页 `web_search_v0` 时使用该版本的调用方式。工具版本和参数的执行由网页上游决定。
 
 ## 工具变更与等待期限
 
@@ -73,17 +74,52 @@ Anthropic Messages 保留服务端内容块、引用、结果错误和文件标�
 
 网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
 
+## Codex 与 DEEIX
+
+在 Codex 的模型提供商配置中，将网关地址带 `/v1` 作为 `base_url`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。需要网页搜索时，可设置顶层 `web_search = "live"`，客户端随工具发送 `external_web_access: true`。网关收到 WebSocket 升级请求时返回 Codex 用于切换到 HTTP 的 `426`。 [Codex 配置参考](https://developers.openai.com/codex/config-reference/)
+
+后台 #1986 与 Codex 本机记录对应。它同时声明了 Lark 格式的 `apply_patch`、一个叫 `tool_search` 的客户端函数及实时网页搜索。补丁用原生函数参数承载，并校验完整输入后返回 `custom_tool_call`。Codex 按原 ID 执行和回传，Claude.ai 的解码能力决定模型如何生成参数。 [Codex 的补丁工具源码](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/apply_patch_spec.rs)
+
+DEEIX 选 Messages 协议。以下是可用于验证网关解析的定义。可按工具逐项启用以验证网页账号是否完成执行。工具搜索需要调用方提供可延迟加载的工具，例如在自定义函数上指定 `defer_loading: true`。`advisor` 需要与执行模型相容的 `model`。 [DEEIX 的 Anthropic 适配器](https://github.com/DEEIX-AI/DEEIX-Chat/blob/main/backend/internal/infra/llm/anthropic.go#L399-L465) · [Anthropic 工具搜索](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [Anthropic Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
+
+```json
+{
+  "tools": [
+    {"type": "web_search_20260209", "name": "web_search", "allowed_callers": ["direct"]},
+    {"type": "web_fetch_20260209", "name": "web_fetch", "allowed_callers": ["direct"]},
+    {"type": "code_execution_20260120", "name": "code_execution"},
+    {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+    {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
+    {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}
+  ]
+}
+```
+
+### 网页搜索、动态过滤与 Research
+
+按 Anthropic 的公开协议，`web_search_20260209` 和新版 `web_search_20260318` 默认可通过代码执行进行动态过滤。`allowed_callers: ["direct"]` 选择直接搜索。若要验证动态过滤，使用支持的模型，去掉该 `direct` 限制。新版 `web_fetch` 同样可用动态过滤。过滤结果以减少上下文用量是该设计的用途，搜索质量还取决于查询与检索结果。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
+
+公开工具配置列出了动态过滤与版本化选项。当前镜像日志未提供能确认 `mode: "extended"` 请求契约的记录。Claude 网页的 Research 会迭代多轮搜索，适合多角度调研，当前要求付费账号。模型推理强度由 `reasoning.effort` 或 `output_config.effort` 独立控制。 [Claude Research](https://support.claude.com/en/articles/11088861-use-research-on-claude)
+
+### 镜像调用日志
+
+已核对的 9 条设置页 404 均由 `claude.ai` 返回，涉及 MFA 状态与密钥、Stripe 余额与账单、Claude Code 用户设置。它们在打开账号页面时触发。新版本只排除这些已观察到的路径上的上游 `not_found_error`，浏览器仍接收上游状态。
+
+另外 4 条 `completion` 409 都指向同一个网页会话，其中 3 条出现在 Write 参数生成和等候回执期间。该会话的 Write 回执最终成功，助手以 `end_turn` 结束，409 的具体拒绝原因仍需上游提供。真实生成失败继续进入调用日志。
+
+本次用本地模拟上游验证 Codex JSON/SSE 补丁和回执、DEEIX 服务端结果、搜索描述符及镜像日志，Render 旧版用于读取已有证据。新版上游工具的执行权限和搜索模式仍需用实际部署账号确认。
+
 ## 网页协议覆盖配置
 
 搜索转换已有 Clove 分支源码依据。抓取与代码执行不臆造 `web_fetch_v0`、`code_execution_v0` 或未经核实的开关。默认透传请求的类型；若你取得实际网页请求，可以用部署环境变量 `CLAUDE_WEB_TOOL_OVERRIDES` 指定对应类型与会话设置。
 
-下面只演示已知的搜索配置，与内置默认行为相同：
+下面演示已使用的直接搜索配置。
 
 ```json
 {"web_search":{"type":"web_search_v0","settings":{"enabled_web_search":true}}}
 ```
 
-允许的键为 `web_search`、`web_fetch`、`code_execution`。每项的 `type` 必填；`settings` 合并到该会话 PUT 请求。可选 `server_names` 是经实际网页事件确认的服务端子工具名列表，避免将云端子工具误当成客户端工具。该配置仅由部署者设置，客户端请求不能随意修改它。不接受此配置时，仍会返回明确的上游错误，绝不退回文本模拟。
+允许的键为 `web_search`、`web_fetch`、`code_execution`、`tool_search_tool_regex`、`tool_search_tool_bm25` 和 `advisor`。每项的 `type` 必填；`settings` 合并到该会话 PUT 请求。可选 `server_names` 是经实际网页事件确认的服务端子工具名列表，避免将云端子工具误当成客户端工具。该配置由部署者设置，上游拒绝时返回原生调用的错误。
 
 ## 远程 MCP
 

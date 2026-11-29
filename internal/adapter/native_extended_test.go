@@ -16,23 +16,23 @@ import (
 
 func TestBuiltinToolDescriptorsAndAliases(t *testing.T) {
 	definitions := `[{"type":"web_search_20250305","name":"web_search","max_uses":3,"allowed_domains":["example.com"]},{"type":"web_fetch_20250910","name":"web_fetch","citations":{"enabled":true}},{"type":"code_execution_20250825","name":"code_execution"},{"type":"bash_20250124","name":"bash"},{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"},{"type":"computer_20251124","name":"computer","display_width_px":1024,"display_height_px":768}]`
-	tools, err := nativeTools(json.RawMessage(definitions))
+	tools, _, err := nativeTools(json.RawMessage(definitions))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(tools) != 6 || tools[0]["max_uses"] != float64(3) || tools[5]["display_width_px"] != float64(1024) {
 		t.Fatal("native options lost")
 	}
-	tools, err = nativeTools(json.RawMessage(`[{"type":"web_search"},{"type":"code_interpreter","container":{"type":"auto"}}]`))
+	tools, _, err = nativeTools(json.RawMessage(`[{"type":"web_search"},{"type":"code_interpreter","container":{"type":"auto"}}]`))
 	if err != nil || len(tools) != 2 || tools[0]["type"] != "web_search_20250305" || tools[1]["name"] != "code_execution" {
 		t.Fatalf("alias failed: %v %v", tools, err)
 	}
 	for _, raw := range []string{`[{"type":"file_search","vector_store_ids":["vs_1"]}]`, `[{"type":"code_interpreter","container":"cntr_1"}]`, `[{"type":"custom","name":"grammar","format":{"type":"grammar","syntax":"lark","definition":"start: WORD"}}]`, `[{"type":"bash_20250124","name":"bash","strict":true}]`, `[{"type":"web_search","external_web_access":false}]`} {
-		if _, err := nativeTools(json.RawMessage(raw)); err == nil {
+		if _, _, err := nativeTools(json.RawMessage(raw)); err == nil {
 			t.Errorf("unsupported semantics silently accepted: %s", raw)
 		}
 	}
-	tools, err = nativeTools(json.RawMessage(`[{"type":"custom","name":"original","custom":{"input_schema":{"type":"object","properties":{"value":{"type":"integer"}}}}}]`))
+	tools, _, err = nativeTools(json.RawMessage(`[{"type":"custom","name":"original","custom":{"input_schema":{"type":"object","properties":{"value":{"type":"integer"}}}}}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestFreeTextToolCompatibilityRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !r.Freeform["run_text"] || r.Tools[0]["input_schema"] == nil {
+	if _, ok := r.Freeform["run_text"]; !ok || r.Tools[0]["input_schema"] == nil {
 		t.Fatal("free text wrapper not created")
 	}
 	b := service.NativeBlock{Type: "tool_use", ID: "free-1", Name: "run_text", Input: json.RawMessage(`{"input":"print(123)\n"}`), Freeform: true}

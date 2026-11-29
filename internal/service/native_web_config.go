@@ -35,7 +35,9 @@ func webNativeTools(tools []map[string]any) ([]map[string]any, map[string]any, e
 			return nil, nil, fmt.Errorf("invalid CLAUDE_WEB_TOOL_OVERRIDES JSON")
 		}
 		for family, override := range overrides {
-			if family != "web_search" && family != "web_fetch" && family != "code_execution" {
+			switch family {
+			case "web_search", "web_fetch", "code_execution", "tool_search_tool_regex", "tool_search_tool_bm25", "advisor":
+			default:
 				return nil, nil, fmt.Errorf("unknown web tool override family")
 			}
 			if override.Type == "" {
@@ -53,7 +55,6 @@ func webNativeTools(tools []map[string]any) ([]map[string]any, map[string]any, e
 		typ, _ := tool["type"].(string)
 		family, server := BuiltinToolKind(typ)
 		if server && family == "web_search" {
-			copy["type"] = "web_search_v0"
 			settings["enabled_web_search"] = true
 		}
 		if override, ok := overrides[family]; ok && server {
@@ -61,8 +62,27 @@ func webNativeTools(tools []map[string]any) ([]map[string]any, map[string]any, e
 			for key, value := range override.Settings {
 				settings[key] = value
 			}
+		} else if directWebSearch(typ, tool) {
+			copy["type"] = "web_search_v0"
+			delete(copy, "allowed_callers") // Direct is the v0 invocation path.
 		}
 		out = append(out, copy)
 	}
 	return out, settings, nil
+}
+
+func directWebSearch(typ string, tool map[string]any) bool {
+	if tool["response_inclusion"] != nil {
+		return false
+	}
+	callers := tool["allowed_callers"]
+	switch typ {
+	case "web_search_20250305":
+		return callers == nil || sameJSON(callers, []string{"direct"})
+	case "web_search_20260209", "web_search_20260318":
+		// Newer versions default to programmatic calls with dynamic filtering.
+		return sameJSON(callers, []string{"direct"})
+	default:
+		return false
+	}
 }

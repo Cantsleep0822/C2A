@@ -112,6 +112,15 @@ func NewMainEngine() *gin.Engine {
 	})
 
 	r.NoRoute(func(c *gin.Context) {
+		// Codex treats 426 on the Responses WebSocket handshake as a
+		// signal to send a fresh HTTP/SSE request.
+		if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/v1/responses" &&
+			strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
+			c.JSON(http.StatusUpgradeRequired, gin.H{"type": "error", "request_id": c.GetString("request_id"), "error": gin.H{
+				"type": "invalid_request_error", "code": "responses_websocket_unsupported", "message": "Use POST /v1/responses with stream=true for HTTP/SSE",
+			}})
+			return
+		}
 		if (c.Request.URL.Path == "/v1" || strings.HasPrefix(c.Request.URL.Path, "/v1/")) && !middleware.MirrorRequest(c.Request) {
 			c.JSON(http.StatusNotFound, gin.H{"type": "error", "request_id": c.GetString("request_id"), "error": gin.H{"type": "not_found_error", "message": "Unknown API endpoint"}})
 			return

@@ -65,7 +65,7 @@ func TestInternalSearchNeverLeaksOrCommitsEarlyHTTP200(t *testing.T) {
 func TestSearchDescriptorAndDeferredToolArePreserved(t *testing.T) {
 	for _, typ := range []string{"tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119", "tool_search_tool_regex", "tool_search_tool_bm25"} {
 		raw, _ := json.Marshal([]any{map[string]any{"type": typ, "name": "tool_search"}, map[string]any{"name": "mcp__exa__web_search_exa", "defer_loading": true, "input_schema": map[string]any{"type": "object"}}})
-		tools, err := nativeTools(raw)
+		tools, _, err := nativeTools(raw)
 		if err != nil || len(tools) != 2 || tools[0]["type"] != typ || tools[1]["defer_loading"] != true || !service.ServerToolName(tools, "tool_search") {
 			t.Fatalf("descriptor lost: %v %v", tools, err)
 		}

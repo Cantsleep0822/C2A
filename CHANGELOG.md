@@ -1,5 +1,13 @@
 # 更新记录
 
+## v1.3.12-native.14 · 2026-11-29
+
+- 核对 Render 的 Codex 请求 #1986、DEEIX 请求 #2008 和其余失败记录。镜像的 9 条 404 来自 Claude.ai 的 MFA、Stripe 和 Claude Code 设置读取。网关保留真实 HTTP 状态，只从调用日志排除这几条已知背景路径的上游 `not_found_error`。
+- Codex 的 Responses 请求现在可通过原生 schema 发送 `apply_patch`，网关校验两种 Codex Lark 文法后交付 `custom_tool_call` 和原调用 ID。支持 `custom_tool_call_output` 续接、文本和内联图片回执，以及 `external_web_access:true` 的网页搜索。WebSocket 探测返回 Codex 识别的 HTTP 回落状态。
+- DEEIX 的 Regex/BM25 使用官方工具名，兼容旧别名和网页服务端回包。配置多个参数相同的 `code_execution` 版本时选用较新的版本。保留 Advisor 及其结果，声明时须指定 advisor 模型。
+- 直接搜索使用 Claude.ai 的网页工具。新版动态过滤与结果包含选项按版本转发。调用方的网络、域名和搜索内容限制按可迁移范围处理。
+- 本地回归覆盖 Codex 补丁与回执、DEEIX 服务端工具块、搜索选项、WebSocket 回落以及镜像审计。Windows 启动与 Linux amd64 构建均通过。配置样例与线上验证范围见 [工具兼容范围](docs/NATIVE_TOOLS.md)。
+
 ## v1.3.11-native.13 · 2026-11-29
 
 - 核对 Render 调用 #1910–#1971 与 Claude Code 本机和镜像记录。HTTP 200 有 59 条。#1969–#1971 是同一次普通追问的 3 次 422。旧版在空闲 5 分钟后回收了已完成的会话索引，追问携带的历史工具 ID 命中了过期诊断。

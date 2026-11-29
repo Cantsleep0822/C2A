@@ -28,33 +28,40 @@ func useNative(c *gin.Context, raw json.RawMessage) bool {
 	return config.Get().ToolMode != "legacy"
 }
 
-func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
+func nativeTools(raw json.RawMessage) ([]map[string]any, service.NativeTextFormats, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var input []map[string]any
 	if err := json.Unmarshal(raw, &input); err != nil {
-		return nil, fmt.Errorf("tools must be an array")
+		return nil, nil, fmt.Errorf("tools must be an array")
 	}
 	out := make([]map[string]any, 0, len(input))
-	names := map[string]bool{}
+	names := map[string]int{}
+	freeform := service.NativeTextFormats{}
 	for _, tool := range input {
 		var err error
 		tool, err = normalizeBuiltinTool(tool)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		fn := tool
 		typ, _ := tool["type"].(string)
 		if tool["strict"] == true {
-			return nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
+			return nil, nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
 		}
 		if family, _ := service.BuiltinToolKind(typ); family != "" {
 			name, _ := tool["name"].(string)
-			if name == "" || names[name] {
-				return nil, fmt.Errorf("tools require unique nonempty names")
+			if i, exists := names[name]; exists {
+				if family == "code_execution" && equivalentCodeExecution(out[i], tool) {
+					if previous, _ := out[i]["type"].(string); typ > previous {
+						out[i] = tool
+					}
+					continue
+				}
+				return nil, nil, fmt.Errorf("duplicate tool name %q; declare one version per name", name)
 			}
-			names[name] = true
+			names[name] = len(out)
 			out = append(out, tool)
 			continue
 		}
@@ -67,13 +74,13 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
 				fn = nested
 			}
 		} else if typ != "" {
-			return nil, fmt.Errorf("unsupported tool type %q; see /v1/native/capabilities", typ)
+			return nil, nil, fmt.Errorf("unsupported tool type %q; see /v1/native/capabilities", typ)
 		}
 		name, _ := fn["name"].(string)
-		if name == "" || names[name] {
-			return nil, fmt.Errorf("tools require unique nonempty names")
+		if _, exists := names[name]; strings.TrimSpace(name) == "" || exists {
+			return nil, nil, fmt.Errorf("tools require unique nonempty names")
 		}
-		names[name] = true
+		names[name] = len(out)
 		schema, ok := fn["input_schema"]
 		if !ok {
 			schema, ok = fn["parameters"]
@@ -84,21 +91,17 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
 			}
 		}
 		if !ok && typ == "custom" {
-			format, _ := fn["format"].(map[string]any)
-			if kind, _ := format["type"].(string); kind != "" && kind != "text" {
-				return nil, fmt.Errorf("grammar-constrained tools are not supported by the web transport")
+			input, pattern, err := nativeTextInput(name, fn["format"])
+			if err != nil {
+				return nil, nil, err
 			}
-			schema = map[string]any{"type": "object", "properties": map[string]any{"input": map[string]any{"type": "string"}}, "required": []string{"input"}, "additionalProperties": false}
+			freeform[name] = pattern
+			schema = map[string]any{"type": "object", "properties": map[string]any{"input": input}, "required": []string{"input"}, "additionalProperties": false}
 			ok = true
-		}
-		if !ok {
-			if custom, yes := fn["custom"].(map[string]any); yes {
-				schema, ok = custom["input_schema"]
-			}
 		}
 		obj, yes := schema.(map[string]any)
 		if !ok || !yes || obj["type"] != "object" {
-			return nil, fmt.Errorf("tool %q requires an object input schema", name)
+			return nil, nil, fmt.Errorf("tool %q requires an object input schema", name)
 		}
 		outTool := map[string]any{"name": name, "input_schema": schema}
 		if description, ok := fn["description"].(string); ok {
@@ -109,7 +112,7 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
 			}
 		}
 		if strict, ok := fn["strict"].(bool); ok && strict {
-			return nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
+			return nil, nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
 		}
 		for _, key := range []string{"allowed_callers", "input_examples", "cache_control", "eager_input_streaming", "defer_loading"} {
 			if value, ok := fn[key]; ok {
@@ -132,7 +135,7 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, error) {
 		}
 		out = append(out, outTool)
 	}
-	return out, nil
+	return out, freeform, nil
 }
 
 // The audited Clove web request has no verified tool_choice/strict contract.

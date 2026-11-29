@@ -113,7 +113,7 @@ func TestNativeAPIFormatsAndToolResultWithoutTools(t *testing.T) {
 
 func TestNativeSchemasPreservedAndUnsupportedControlsRejected(t *testing.T) {
 	raw := json.RawMessage(`[{"type":"function","function":{"name":"echo","description":"full description","parameters":{"type":"object","properties":{"nested":{"oneOf":[{"type":"string"},{"type":"integer"}]}},"additionalProperties":false}}}]`)
-	tools, err := nativeTools(raw)
+	tools, _, err := nativeTools(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

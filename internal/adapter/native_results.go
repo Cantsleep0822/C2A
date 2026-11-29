@@ -1,8 +1,10 @@
 package adapter
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -88,6 +90,11 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 				return fmt.Errorf("invalid tool result content")
 			}
 		}
+		if endpoint == "responses" {
+			if err := normalizeResponseToolResult(result.Content); err != nil {
+				return err
+			}
+		}
 		if raw := item["is_error"]; len(raw) > 0 && string(raw) != "null" {
 			if json.Unmarshal(raw, &result.IsError) != nil {
 				return fmt.Errorf("tool result is_error must be a boolean")
@@ -145,6 +152,39 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 		followup = ""
 	}
 	return results, strings.Join(accompanying, "\n\n"), followup, contextErr
+}
+
+func normalizeResponseToolResult(content any) error {
+	items, _ := content.([]any)
+	for i, item := range items {
+		part, _ := item.(map[string]any)
+		switch part["type"] {
+		case "input_text":
+			text, ok := part["text"].(string)
+			if !ok {
+				return fmt.Errorf("tool result input_text requires a string")
+			}
+			items[i] = map[string]any{"type": "text", "text": text}
+		case "input_image":
+			url, _ := part["image_url"].(string)
+			if !strings.HasPrefix(url, "data:") {
+				return fmt.Errorf("tool result input_image requires an inline base64 image")
+			}
+			data, err := imageBytes(url)
+			if err != nil {
+				return fmt.Errorf("invalid tool result image: %w", err)
+			}
+			items[i] = map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type": "base64", "media_type": http.DetectContentType(data), "data": base64.StdEncoding.EncodeToString(data),
+				},
+			}
+		case "input_file", "input_audio", "encrypted_content":
+			return fmt.Errorf("tool result content type %q has no portable Claude web equivalent", part["type"])
+		}
+	}
+	return nil
 }
 
 // A standalone Claude Code reminder is still context for the tool result,
