@@ -1062,8 +1062,11 @@ function renderLogResponse(value) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
       const callViews = calls.map((b) => `<details class="log-tools" open><summary>${b.type === "tool_use" ? "客户端工具调用" : "服务端工具调用"} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`).join("");
+      const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;
+      const compatibility = Array.isArray(omitted) && omitted.length
+        ? `<div class="log-detail-off"><b>上游拒绝原工具组合，本轮重试省略了以下工具</b><span>${esc(omitted.join("、"))}</span></div>` : "";
       const empty = calls.length ? "本轮返回工具调用，无正文。" : blocks.length ? "上游仅返回思考或内部内容，无可显示正文；请结合请求状态查看诊断。" : "未产生模型内容；如请求失败，请查看请求错误。";
-      return `<div class="log-response">${text ? renderMarkdown(text) : esc(empty)}</div>${callViews}<details class="log-tools"><summary>上游内容块（诊断记录，非客户端响应原文）</summary><pre>${esc(JSON.stringify(blocks, null, 2))}</pre></details>`;
+      return `${compatibility}<div class="log-response">${text ? renderMarkdown(text) : esc(empty)}</div>${callViews}<details class="log-tools"><summary>上游内容块（诊断记录，非客户端响应原文）</summary><pre>${esc(JSON.stringify(blocks, null, 2))}</pre></details>`;
     }
   } catch { /* Legacy responses are plain Markdown. */ }
   return `<div class="log-response">${renderMarkdown(value)}</div>`;

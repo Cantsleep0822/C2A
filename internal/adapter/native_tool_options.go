@@ -50,6 +50,9 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 				return nil, fmt.Errorf("%s requires an explicit advisor model", typ)
 			}
 		}
+		if family == "web_search" && !validWebSearchMode(tool["mode"]) {
+			return nil, fmt.Errorf("web search mode must be standard or extended")
+		}
 		return tool, nil
 	}
 	switch typ {
@@ -63,6 +66,11 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 				if value != nil && value != true {
 					return nil, fmt.Errorf("Claude web search requires external_web_access=true; in Codex select web_search=\"live\" or disable the tool")
 				}
+			case "mode":
+				if !validWebSearchMode(value) {
+					return nil, fmt.Errorf("web search mode must be standard or extended")
+				}
+				out[key] = value
 			case "search_context_size":
 				if value != nil && value != "medium" {
 					return nil, fmt.Errorf("web search context size %v has no portable Claude web equivalent", value)
@@ -131,6 +139,10 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("file_search needs a retrieval backend; OpenAI vector_store_ids cannot be used by Claude.ai; connect a retrieval MCP tool instead")
 	}
 	return tool, nil
+}
+
+func validWebSearchMode(value any) bool {
+	return value == nil || value == "standard" || value == "extended"
 }
 
 func equivalentCodeExecution(a, b map[string]any) bool {

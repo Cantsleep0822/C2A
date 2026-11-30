@@ -25,6 +25,9 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 		return gin.H{"type": "redacted_thinking", "data": data}, true
 	}
 	obj := nativeBlockObject(b)
+	if b.Type == "tool_result" {
+		translateWebToolResult(obj, b.InternalName)
+	}
 	for _, key := range []string{"start_timestamp", "stop_timestamp", "flags", "cut_off", "truncated", "summaries", "web_tool_updates",
 		"approval_key", "approval_key_legacy", "approval_options", "context", "display_content", "hidden_in_chat", "icon_name",
 		"integration_icon_url", "integration_name", "is_mcp_app", "mcp_server_url", "message", "tool_identifier", "tool_origin"} {
@@ -36,6 +39,41 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 		}
 	}
 	return obj, true
+}
+
+// The website returns knowledge blocks on the server call's original ID.
+// Messages consumers such as DEEIX associate server results by the block type
+// and tool_use_id. Keep available source metadata even if the website returned
+// no API document or encrypted result.
+func translateWebToolResult(obj gin.H, name string) {
+	if name != "web_search" && name != "web_fetch" {
+		return
+	}
+	obj["type"] = name + "_tool_result"
+	items, ok := obj["content"].([]any)
+	if !ok {
+		return
+	}
+	if obj["is_error"] == true {
+		obj["content"] = gin.H{"type": name + "_tool_result_error", "native_content": items}
+		return
+	}
+	if name == "web_fetch" {
+		result := gin.H{"type": "web_fetch_result", "native_content": items}
+		for _, item := range items {
+			if source, ok := item.(map[string]any); ok && source["type"] == "knowledge" && strValue(source["url"]) != "" {
+				result["url"] = source["url"]
+				break
+			}
+		}
+		obj["content"] = result
+		return
+	}
+	for _, item := range items {
+		if source, ok := item.(map[string]any); ok && source["type"] == "knowledge" && strValue(source["url"]) != "" {
+			source["type"] = "web_search_result"
+		}
+	}
 }
 
 func anthropicNativeContent(blocks []service.NativeBlock) []gin.H {

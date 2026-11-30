@@ -708,8 +708,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.events = readNativeEvents(streamCtx, s.stream, done)
 		s.opening = false
 	}
+	if annotated, ok := s.backend.(interface{ omittedNativeTools() []string }); ok {
+		out.OmittedTools = annotated.omittedNativeTools()
+	}
 	if emit != nil {
-		emit(NativeEvent{Type: "ready", SessionID: s.id})
+		emit(NativeEvent{Type: "ready", SessionID: s.id, OmittedTools: out.OmittedTools})
 	}
 	return m.readTurn(ctx, s, out, emit)
 }
@@ -813,6 +816,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if b.Type == "tool_result" && !b.WebInternal && (serverName == "" || s.managed[serverName] != nil) {
 						skipped[e.Index] = true
 						continue
+					}
+					if b.Type == "tool_result" {
+						b.InternalName = serverName
 					}
 				}
 				if b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking" && b.Type != "tool_use" && b.Type != "server_tool_use" && b.Type != "tool_result" && !ServerResultType(b.Type) {

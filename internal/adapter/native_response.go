@@ -117,6 +117,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			}
 			if e.Type == "ready" {
 				c.Header("X-Native-Session-ID", e.SessionID)
+				if len(e.OmittedTools) > 0 {
+					c.Header("X-Native-Tools-Omitted", strings.Join(e.OmittedTools, ", "))
+				}
 				return
 			}
 			if e.Type == "metadata" {
@@ -149,6 +152,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if wire == nil && outputSchema == nil && out.SessionID != "" {
 		c.Header("X-Native-Session-ID", out.SessionID)
+		if len(out.OmittedTools) > 0 {
+			c.Header("X-Native-Tools-Omitted", strings.Join(out.OmittedTools, ", "))
+		}
 	}
 	var usage repository.TextUsage
 	if err == nil {
@@ -256,9 +262,18 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		}
 		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
 	}
+	if len(out.OmittedTools) > 0 {
+		slog.Info("[API] retried without optional Claude API tools", "request_id", requestID, "tools", out.OmittedTools)
+	}
 	if config.Get().DetailedAPILog {
 		entry.Request, _ = utils.RequestLog(raw)
-		data, _ := json.Marshal(out.Blocks)
+		blocks := out.Blocks
+		if len(out.OmittedTools) > 0 {
+			notice := service.NativeBlock{Type: "native_tool_compatibility"}
+			notice.Set("omitted_tools", out.OmittedTools)
+			blocks = append([]service.NativeBlock{notice}, blocks...)
+		}
+		data, _ := json.Marshal(blocks)
 		entry.Response = utils.RedactMedia(string(data)).(string)
 	}
 	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 {

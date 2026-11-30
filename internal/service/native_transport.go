@@ -27,9 +27,12 @@ type claudeNativeBackend struct {
 	deleteChat   bool
 	toolSettings map[string]any
 	completionID string
+	omittedTools []string
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
+
+func (b *claudeNativeBackend) omittedNativeTools() []string { return b.omittedTools }
 
 func (b *claudeNativeBackend) retainedConversation() (string, string, []string) {
 	if b.deleteChat {
@@ -47,10 +50,12 @@ func (b *claudeNativeBackend) retainedConversation() (string, string, []string) 
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
 	b.completionID = ""
-	tools, settings, err := webNativeTools(r.Tools)
+	b.omittedTools = nil
+	plan, err := webNativeTools(r.Tools)
 	if err != nil {
 		return nil, err
 	}
+	settings := plan.settings
 	// Tool updates take effect on a new completion, including disabling a
 	// previously enabled web feature when it is absent from the new tool set.
 	for key, old := range b.toolSettings {
@@ -80,7 +85,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	payload := map[string]any{
 		"prompt": r.Text, "model": CanonicalModel(r.Model),
-		"tools": tools, "parent_message_uuid": parent,
+		"tools": plan.tools, "parent_message_uuid": parent,
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
 	}
@@ -105,6 +110,11 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 			break
 		}
 	}
+	if plan.searchMode != "" {
+		// The hosted tool owns its invocation input. A mode field in the
+		// descriptor is rejected; pass the preference as request instructions.
+		style += fmt.Sprintf("\n\nWhen you use Claude's built-in web_search, select mode=%q for the first and subsequent searches whenever that mode is available.", plan.searchMode)
+	}
 	if style != "" {
 		payload["personalized_styles"] = []map[string]any{{
 			"type": "default", "key": "Default", "name": "Normal",
@@ -119,6 +129,23 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	if first {
 		payload["prompt"] = "API request instructions:\n<api_instructions>\n" + style + "\n</api_instructions>\n\nAPI conversation:\n" + r.Text
 	}
+	body, err := b.openCompletion(ctx, payload)
+	failure, rejected := err.(*NativeError)
+	if !rejected || failure.Status != http.StatusBadRequest || failure.upstreamLabel != "invalid_request_error" ||
+		len(plan.fallbackOmissions) == 0 || ctx.Err() != nil {
+		return body, err
+	}
+	// The upstream rejected the request before SSE or tool execution. Keep all
+	// client tools and the hosted browsing tool. Try the same turn once.
+	payload["tools"] = plan.fallbackTools
+	body, err = b.openCompletion(ctx, payload)
+	if err == nil {
+		b.omittedTools = plan.fallbackOmissions
+	}
+	return body, err
+}
+
+func (b *claudeNativeBackend) openCompletion(ctx context.Context, payload map[string]any) (io.ReadCloser, error) {
 	// Match the web client's completion/stop correlation. A delayed cleanup
 	// must never stop a newer generation opened manually in the mirror.
 	b.completionID = uuid.NewString()
@@ -180,6 +207,7 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 		if failure, ok := rejection.(*NativeError); ok {
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 			if label := utils.UpstreamErrorLabel(data); label != "" {
+				failure.upstreamLabel = label
 				failure.Message += "; upstream_error=" + label
 			}
 			if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {

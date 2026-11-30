@@ -159,11 +159,11 @@ func TestNativeWebSearchConfigurationUsesWebProtocol(t *testing.T) {
 func TestNativeWebToolOverridesDoNotMutateDefinitions(t *testing.T) {
 	t.Setenv("CLAUDE_WEB_TOOL_OVERRIDES", `{"code_execution":{"type":"captured_type","settings":{"captured_setting":true}}}`)
 	original := []map[string]any{{"type": "code_execution_20250825", "name": "code_execution"}}
-	tools, settings, err := webNativeTools(original)
+	plan, err := webNativeTools(original)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tools[0]["type"] != "captured_type" || settings["captured_setting"] != true || original[0]["type"] != "code_execution_20250825" {
+	if plan.tools[0]["type"] != "captured_type" || plan.settings["captured_setting"] != true || original[0]["type"] != "code_execution_20250825" {
 		t.Fatal("override mutated public tool config")
 	}
 }

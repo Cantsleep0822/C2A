@@ -109,12 +109,13 @@ func (b NativeBlock) Field(key string) any {
 
 // NativeEvent is independent of the public API's streaming syntax.
 type NativeEvent struct {
-	SessionID string
-	Type      string
-	Index     int
-	Block     NativeBlock
-	Delta     map[string]any
-	Metadata  map[string]json.RawMessage
+	SessionID    string
+	OmittedTools []string
+	Type         string
+	Index        int
+	Block        NativeBlock
+	Delta        map[string]any
+	Metadata     map[string]json.RawMessage
 }
 
 type NativeTurn struct {
@@ -126,6 +127,7 @@ type NativeTurn struct {
 	StopSequence   *string
 	Metadata       map[string]json.RawMessage
 	Usage          map[string]json.RawMessage
+	OmittedTools   []string
 }
 
 type NativeError struct {
@@ -133,6 +135,7 @@ type NativeError struct {
 	Code, Message string
 	RetryAfter    int
 	Details       map[string]int
+	upstreamLabel string
 }
 
 func (e *NativeError) Error() string { return e.Message }

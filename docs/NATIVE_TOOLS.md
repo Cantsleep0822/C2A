@@ -1,6 +1,6 @@
 # 工具配置与兼容范围
 
-版本 `v1.3.12-native.14`。复现依据来自线上网关、镜像历史和 Codex 本机日志。Claude.ai 账号及私有网页接口决定服务端工具的实际可用范围。
+版本 `v1.3.13-native.15`。复现依据来自线上网关、镜像历史、Codex 本机日志和 Render 实测。Claude.ai 账号及网页接口决定服务端工具的实际可用范围。
 
 ## 支持清单
 
@@ -9,8 +9,8 @@
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
 | `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
-| `web_search_YYYYMMDD` / `web_search_v0` | 旧版和显式直接调用的网页搜索使用 `web_search_v0`；程序化调用和结果包含控制保留版本化描述符 | Claude 云端，动态过滤取决于模型和网页接口 |
-| `web_fetch_YYYYMMDD` | 描述符、参数、调用、结果、引用透传 | Claude 云端；尚未证实官方类型是否可直接用于当前网页接口 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具，默认请求 `extended` | Claude.ai 决定每次调用的实际模式。程序化参数留在原描述符中 |
+| `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
 | `code_execution_YYYYMMDD` | 描述符透传；同名、同配置的多个版本选较新版本 | Claude 云端，支持代码、Bash、文本编辑、文件引用和容器结果 |
 | `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
 | `bash_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须提供 Bash 环境 |
@@ -52,7 +52,7 @@ Claude Code 的 `SubagentHandback` 在本地交付报告后会结束该轮子代
 
 ## Claude 服务端工具示例
 
-向 `/v1/messages` 发送以下结构；模型使用号池 `/v1/models` 返回的 ID。
+向 `/v1/messages` 发送以下结构。模型使用号池 `/v1/models` 返回的 ID。
 
 ```json
 {
@@ -60,9 +60,8 @@ Claude Code 的 `SubagentHandback` 在本地交付报告后会结束该轮子代
   "max_tokens": 2048,
   "messages": [{"role": "user", "content": "搜索 Python 官方文档，然后读取相关页面。"}],
   "tools": [
-    {"type": "web_search_20250305", "name": "web_search"},
-    {"type": "web_fetch_20250910", "name": "web_fetch"},
-    {"type": "code_execution_20250825", "name": "code_execution"}
+    {"type": "web_search_20260209", "name": "web_search", "allowed_callers": ["direct"]},
+    {"type": "web_fetch_20260209", "name": "web_fetch", "allowed_callers": ["direct"]}
   ],
   "stream": true
 }
@@ -70,7 +69,7 @@ Claude Code 的 `SubagentHandback` 在本地交付报告后会结束该轮子代
 
 服务端调用不应要求客户端提交结果。网关会等待同一上游连接上的结果和最终回答。若上游返回 `pause_turn`，将返回的 assistant 内容追加到历史，并携带 `X-Native-Session-ID` 再请求；网关只允许真实暂停中的会话如此续接。上游返回的容器 ID 可以随同会话回传，不能跨会话使用。
 
-Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。网页私有 `tool_result`／knowledge 结构不一定满足官方 SDK 的全部类型约束，会保留原内容，不伪造 `encrypted_content`。OpenAI Responses 将可映射的搜索、代码执行、MCP 活动转成相应 output item，并保留 `native_content` 扩展；Chat Completions 用 `native_content` 扩展保留云端活动，不把它伪装成需要客户端执行的 `tool_calls`。
+Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。OpenAI Responses 将可映射的搜索、打开网页、代码执行和 MCP 活动转成相应 output item，并保留 `native_content`。Chat Completions 使用同一扩展记录云端活动。
 
 网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
 
@@ -80,38 +79,27 @@ Anthropic Messages 保留服务端内容块、引用、结果错误和文件标�
 
 后台 #1986 与 Codex 本机记录对应。它同时声明了 Lark 格式的 `apply_patch`、一个叫 `tool_search` 的客户端函数及实时网页搜索。补丁用原生函数参数承载，并校验完整输入后返回 `custom_tool_call`。Codex 按原 ID 执行和回传，Claude.ai 的解码能力决定模型如何生成参数。 [Codex 的补丁工具源码](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/apply_patch_spec.rs)
 
-DEEIX 选 Messages 协议。以下是可用于验证网关解析的定义。可按工具逐项启用以验证网页账号是否完成执行。工具搜索需要调用方提供可延迟加载的工具，例如在自定义函数上指定 `defer_loading: true`。`advisor` 需要与执行模型相容的 `model`。 [DEEIX 的 Anthropic 适配器](https://github.com/DEEIX-AI/DEEIX-Chat/blob/main/backend/internal/infra/llm/anthropic.go#L399-L465) · [Anthropic 工具搜索](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [Anthropic Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
+DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取即可发送上述两个声明。最小抓取实测 #2102 只声明了网页浏览工具，Claude.ai 执行了 `web_fetch` 并返回指定页面。#2099 在增加官方版 `web_fetch_20260209` 声明后返回 400，旧版 `web_fetch_20250910` 在独立实测中也返回 400。新版利用同一个已验证的浏览工具承接这两个操作，并输出 DEEIX 用于关联结果的 `*_tool_result` 类型。 [DEEIX 的 Anthropic 适配器](https://github.com/DEEIX-AI/DEEIX-Chat/blob/main/backend/internal/infra/llm/anthropic.go#L1254-L1312)
 
-```json
-{
-  "tools": [
-    {"type": "web_search_20260209", "name": "web_search", "allowed_callers": ["direct"]},
-    {"type": "web_fetch_20260209", "name": "web_fetch", "allowed_callers": ["direct"]},
-    {"type": "code_execution_20260120", "name": "code_execution"},
-    {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
-    {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
-    {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}
-  ]
-}
-```
+当前部署的 Claude.ai 拒绝 `code_execution_20260120`、Regex 和 BM25 的独立声明。混合请求会先提交完整工具组合。遇到开始生成前的 HTTP 400 `invalid_request_error` 时，含直接浏览的请求可保留原生浏览和客户端工具重试一次。工具描述符已配置部署覆盖，或请求含延迟加载及程序化调用依赖时，保留原有约束。重试成功后可在 `X-Native-Tools-Omitted` 响应头和详细日志查看实际省略的工具。上述可选工具的执行需要上游支持。工具搜索还需要可延迟加载的候选工具，`advisor` 需要与执行模型相容的 `model`。 [Anthropic 工具搜索](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) · [Anthropic Advisor](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
 
-### 网页搜索、动态过滤与 Research
+### 网页搜索模式与思考强度
 
-按 Anthropic 的公开协议，`web_search_20260209` 和新版 `web_search_20260318` 默认可通过代码执行进行动态过滤。`allowed_callers: ["direct"]` 选择直接搜索。若要验证动态过滤，使用支持的模型，去掉该 `direct` 限制。新版 `web_fetch` 同样可用动态过滤。过滤结果以减少上下文用量是该设计的用途，搜索质量还取决于查询与检索结果。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
+`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。线上 #2100 在同一轮分别执行过 `standard` 和 `extended`。实测把 `mode` 加进网页工具声明会得到 400。#2106 通过既有指令通道设置偏好，实际执行了 `extended` 并抓取了对应的官方文档页。新版对直接浏览默认施加同一偏好。客户端可在 `web_search` 工具上给网关传 `"mode": "standard"` 进行覆盖，实际执行模式仍以每次调用日志中的 `input.mode` 为准。
 
-公开工具配置列出了动态过滤与版本化选项。当前镜像日志未提供能确认 `mode: "extended"` 请求契约的记录。Claude 网页的 Research 会迭代多轮搜索，适合多角度调研，当前要求付费账号。模型推理强度由 `reasoning.effort` 或 `output_config.effort` 独立控制。 [Claude Research](https://support.claude.com/en/articles/11088861-use-research-on-claude)
+搜索与抓取的定义和回包都保留结构化工具协议。模式偏好只影响模型选用工具时的参数，推理强度仍由 `reasoning.effort` 或 `output_config.effort` 控制。官方 Claude API 的程序化动态过滤有单独的 `allowed_callers` 契约，当前 Render 账号实测拒绝默认使用程序化调用的 `web_search_20260209` 声明。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
 
 ### 镜像调用日志
 
-已核对的 9 条设置页 404 均由 `claude.ai` 返回，涉及 MFA 状态与密钥、Stripe 余额与账单、Claude Code 用户设置。它们在打开账号页面时触发。新版本只排除这些已观察到的路径上的上游 `not_found_error`，浏览器仍接收上游状态。
+本轮 #2094 和 #2095 是同一网页会话的 `composer_notices` 和历史读取。两条都来自 `claude.ai` 的 `not_found_error`。使用原账号打开后台只读快照时同样返回 404。上游日志能确认会话当前不可读，具体不可读的原因没有返回。新版将这两个有明确会话标识的只读请求从模型调用日志移出。浏览器和后台只读页保留正确状态。原先已识别的 MFA、Stripe 账单和 Claude Code 设置读取仍按同类规则处理。
 
-另外 4 条 `completion` 409 都指向同一个网页会话，其中 3 条出现在 Write 参数生成和等候回执期间。该会话的 Write 回执最终成功，助手以 `end_turn` 结束，409 的具体拒绝原因仍需上游提供。真实生成失败继续进入调用日志。
+前次调查的 4 条 `completion` 409 都指向同一个网页会话，其中 3 条出现在 Write 参数生成和等候回执期间。该会话的 Write 回执最终成功，助手以 `end_turn` 结束，409 的具体拒绝原因仍需上游提供。真实生成失败继续进入调用日志。
 
-本次用本地模拟上游验证 Codex JSON/SSE 补丁和回执、DEEIX 服务端结果、搜索描述符及镜像日志，Render 旧版用于读取已有证据。新版上游工具的执行权限和搜索模式仍需用实际部署账号确认。
+当前 Render 版本用于确认上游行为。本地新版回归验证搜索与抓取的组合、兼容重试、结果关联及镜像只读审计。
 
 ## 网页协议覆盖配置
 
-搜索转换已有 Clove 分支源码依据。抓取与代码执行不臆造 `web_fetch_v0`、`code_execution_v0` 或未经核实的开关。默认透传请求的类型；若你取得实际网页请求，可以用部署环境变量 `CLAUDE_WEB_TOOL_OVERRIDES` 指定对应类型与会话设置。
+抓取走实测可用的 Claude.ai 浏览工具。其他服务端工具保留版本化定义，部署者可用 `CLAUDE_WEB_TOOL_OVERRIDES` 指定已验证的网页类型与会话设置。
 
 下面演示已使用的直接搜索配置。
 

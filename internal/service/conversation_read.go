@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -42,6 +43,9 @@ func (client *ClaudeAI) readConversation(ctx context.Context, base, conversation
 		return nil, nativeError(502, "upstream_connection_error", "Cannot read the upstream conversation")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nativeError(http.StatusNotFound, "conversation_not_found", "Claude.ai 找不到这条会话。可从调用日志查看已有记录，或打开该账号的镜像新对话。")
+	}
 	if resp.StatusCode != 200 {
 		return nil, upstreamRejection(resp.StatusCode, "conversation read")
 	}

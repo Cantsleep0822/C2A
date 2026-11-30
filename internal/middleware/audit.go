@@ -56,8 +56,9 @@ func APIAudit() gin.HandlerFunc {
 		if mirror {
 			entry.Source, entry.Endpoint = "mirror", "mirror"
 			if trace := MirrorAuditFrom(c.Request); trace != nil {
-				if expectedMirrorSettingsMiss(c.Request, w.Status(), trace) {
-					return // The web client handles these optional settings reads.
+				if expectedMirrorReadMiss(c.Request, w.Status(), trace) {
+					slog.Debug("[mirror] upstream resource not found", "request_id", id, "path", c.Request.URL.Path)
+					return
 				}
 				entry.Account, entry.ConversationID, entry.Model = trace.Account, trace.ConversationID, trace.Model
 				if config.Get().DetailedAPILog {
@@ -118,13 +119,16 @@ func APIAudit() gin.HandlerFunc {
 	}
 }
 
-func expectedMirrorSettingsMiss(r *http.Request, status int, trace *MirrorAudit) bool {
+func expectedMirrorReadMiss(r *http.Request, status int, trace *MirrorAudit) bool {
 	if r.Method != http.MethodGet || status != http.StatusNotFound || trace.UpstreamStatus != status ||
 		trace.Account == "" || trace.UpstreamHost != "claude.ai" || trace.UpstreamError != "not_found_error" {
 		return false
 	}
 	path := r.URL.Path
 	if path == "/api/auth/mfa" || path == "/api/auth/mfa/keys" {
+		return true
+	}
+	if trace.ConversationID != "" && mirrorConversationRead(path, trace.ConversationID) {
 		return true
 	}
 	for _, route := range []struct{ prefix, key string }{
@@ -140,4 +144,24 @@ func expectedMirrorSettingsMiss(r *http.Request, status int, trace *MirrorAudit)
 		}
 	}
 	return false
+}
+
+// Opening an old chat can issue both a conversation read and a composer notice
+// read. An unavailable conversation is still a 404 on both browser requests.
+func mirrorConversationRead(path, conversation string) bool {
+	suffix, ok := strings.CutPrefix(path, "/api/organizations/")
+	if !ok {
+		return false
+	}
+	org, suffix, _ := strings.Cut(suffix, "/")
+	if _, err := uuid.Parse(org); err != nil {
+		return false
+	}
+	collection, suffix, _ := strings.Cut(suffix, "/")
+	if collection != "chat_conversations" && collection != "chat_conversations_v2" {
+		return false
+	}
+	id, action, hasAction := strings.Cut(suffix, "/")
+	chat, err := uuid.Parse(id)
+	return err == nil && chat.String() == conversation && (!hasAction || action == "composer_notices")
 }

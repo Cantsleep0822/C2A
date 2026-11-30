@@ -91,6 +91,9 @@ func ServerToolName(tools []map[string]any, name string) bool {
 		if name == t["name"] || name == "tool_search" && strings.HasPrefix(family, "tool_search_tool_") {
 			return true
 		}
+		if family == "web_search" && name == "web_fetch" {
+			return true // The hosted search tool can open pages in the same turn.
+		}
 		if overriddenServerName(family, name) {
 			return true
 		}
