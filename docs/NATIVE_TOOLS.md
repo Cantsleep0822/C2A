@@ -1,6 +1,6 @@
 # 工具配置与兼容范围
 
-版本 `v1.3.13-native.15`。复现依据来自线上网关、镜像历史、Codex 本机日志和 Render 实测。Claude.ai 账号及网页接口决定服务端工具的实际可用范围。
+版本 `v1.3.14-native.16`。复现依据来自线上网关、镜像历史、Codex 本机日志和 Render 实测。Claude.ai 账号及网页接口决定服务端工具的实际可用范围。
 
 ## 支持清单
 
@@ -46,6 +46,8 @@ Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工
 
 只读会话页直接读取工具输入、结果及失败详情。网关在当前进程中按 API 密钥保留 15 分钟的活动流失败原因。两个 OpenAI 接口用 422 报告已丢失或失败的会话与已消费的回执，Anthropic Messages 返回 409。
 
+网页额度耗尽返回 `429 upstream_rate_limited`。若已发送流式内容，各协议通过自己的流错误事件报告。空结束时可以限时读取原网页会话，按本次助手消息的 `usage_limit` 确认额度错误。已经终止的空续接或额度错误使用 `x-should-retry: false`，流内错误使用 `retryable: false`。失败记录有效期内，同一回执再次到达时返回原错误。
+
 Claude Code 的 `SubagentHandback` 在本地交付报告后会结束该轮子代理运行。独立的协调者消息与成功回执一起到达时，网关先提交回执并停止原生成，然后以该消息开启同一网页会话的新回合。只有回执时继续读取原流。45 秒没有回执时，下一次清理会停止对应上游生成。
 
 显式 `is_error` 通过三种入口回传。Claude Code 转用 Chat Completions 时，工具输出可能只有文字。网关仅对已知的本地工具错误格式推断缺失的标志，显式字段优先。错误文本、调用 ID 与参数保留。
@@ -75,7 +77,7 @@ Anthropic Messages 保留服务端内容块、引用、结果错误和文件标�
 
 ## Codex 与 DEEIX
 
-在 Codex 的模型提供商配置中，将网关地址带 `/v1` 作为 `base_url`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。需要网页搜索时，可设置顶层 `web_search = "live"`，客户端随工具发送 `external_web_access: true`。网关收到 WebSocket 升级请求时返回 Codex 用于切换到 HTTP 的 `426`。 [Codex 配置参考](https://developers.openai.com/codex/config-reference/)
+在 Codex 的模型提供商配置中，将网关地址带 `/v1` 作为 `base_url`，使用 `wire_api = "responses"` 和 `supports_websockets = false`。需要网页搜索时，可设置顶层 `web_search = "live"`，客户端随工具发送 `external_web_access: true`。网关收到 WebSocket 升级请求时返回 Codex 用于切换到 HTTP 的 `426`，并在调试日志记录本次协商。 [Codex 配置参考](https://developers.openai.com/codex/config-reference/)
 
 后台 #1986 与 Codex 本机记录对应。它同时声明了 Lark 格式的 `apply_patch`、一个叫 `tool_search` 的客户端函数及实时网页搜索。补丁用原生函数参数承载，并校验完整输入后返回 `custom_tool_call`。Codex 按原 ID 执行和回传，Claude.ai 的解码能力决定模型如何生成参数。 [Codex 的补丁工具源码](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/apply_patch_spec.rs)
 

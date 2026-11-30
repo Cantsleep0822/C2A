@@ -3,14 +3,19 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"github.com/google/uuid"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
+	"github.com/google/uuid"
 )
 
 func TestNativeTransportStopTargetsItsOwnCompletion(t *testing.T) {
@@ -235,5 +240,120 @@ func TestNativeTransportStructuredRoundTrip(t *testing.T) {
 	}
 	if len(payloads["completion"]["attachments"].([]any)) != 0 {
 		t.Fatal("system instructions must not create a downloadable context attachment")
+	}
+}
+
+func TestNativeTransportVerifiesEmptyToolContinuationStopReason(t *testing.T) {
+	for _, tc := range []struct {
+		name, assistantStop, code, stop string
+		status                          int
+	}{
+		{"matching_quota", "usage_limit", "upstream_rate_limited", "usage_limit", 429},
+		{"unrelated_quota", "end_turn", "native_empty_response", "stop_sequence", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resultArrived := make(chan struct{})
+			var opens, receipts, reads atomic.Int32
+			const conversation = "/api/organizations/org/chat_conversations/conversation"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case conversation + "/completion":
+					opens.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, event := range toolEvents("quota-tool") {
+						fmt.Fprintf(w, "data: %s\n\n", event)
+					}
+					w.(http.Flusher).Flush()
+					select {
+					case <-resultArrived:
+						fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"stop_sequence\",\"stop_sequence\":null}}\n\n"+
+							"data: {\"type\":\"message_stop\"}\n\n")
+					case <-r.Context().Done():
+					}
+				case conversation + "/tool_result":
+					var result NativeResult
+					if err := json.NewDecoder(r.Body).Decode(&result); err != nil || result.ID != "quota-tool" || result.Type != "tool_result" {
+						t.Errorf("bad structured receipt: %+v %v", result, err)
+					}
+					if receipts.Add(1) == 1 {
+						close(resultArrived)
+					}
+					w.WriteHeader(http.StatusOK)
+				case conversation:
+					reads.Add(1)
+					if r.Method != http.MethodGet || r.URL.Query().Get("rendering_mode") != "messages" {
+						t.Errorf("unexpected snapshot operation: %s %s", r.Method, r.URL)
+					}
+					fmt.Fprintf(w, `{"chat_messages":[{"uuid":"older","sender":"assistant","stop_reason":"usage_limit"},{"uuid":"parent-1","sender":"assistant","stop_reason":%q}]}`, tc.assistantStop)
+				default:
+					t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			m, _ := nativeFixture(t, 1)
+			m.backend = func(context.Context, string, string) (NativeBackend, error) {
+				return &claudeNativeBackend{baseURL: server.URL, client: NewClaudeAI("test-only", "", "account-0", "org"), conversation: "conversation"}, nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			r := nativeReq()
+			first, err := m.Run(ctx, r, nil)
+			if err != nil || first.StopReason != "tool_use" || first.Blocks[0].ID != "quota-tool" {
+				t.Fatalf("tool ID lost: %+v %v", first, err)
+			}
+			r.Results = []NativeResult{{ID: "quota-tool", Content: "tool completed"}}
+			for range 2 {
+				out, err := m.Run(ctx, r, nil)
+				requireNativeError(t, err, tc.code)
+				var ne *NativeError
+				if !errors.As(err, &ne) || !ne.NoRetry || ne.Status != tc.status || out.StopReason != tc.stop ||
+					out.SessionID != first.SessionID || out.Account != first.Account || out.ConversationID != first.ConversationID {
+					t.Fatalf("wrong failure or correlation: %+v %+v", ne, out)
+				}
+			}
+			r.Owner = "other-owner"
+			_, err = m.Run(ctx, r, nil)
+			requireNativeError(t, err, "native_session_lost")
+			if opens.Load() != 1 || receipts.Load() != 1 || reads.Load() != 1 || m.Status(nil).ActiveCompletions != 0 {
+				t.Fatalf("duplicated work or leaked slot: opens=%d receipts=%d reads=%d", opens.Load(), receipts.Load(), reads.Load())
+			}
+		})
+	}
+}
+
+func TestUpstreamHeaderTimeoutDistinguishesClientCancellation(t *testing.T) {
+	previous := upstreamHeaderTimeout
+	upstreamHeaderTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { upstreamHeaderTimeout = previous })
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	client := NewClaudeAI("test-only", "", "test", "org")
+	defer client.client.CloseIdleConnections()
+	for _, want := range []error{context.DeadlineExceeded, context.Canceled} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if want == context.Canceled {
+			cancel()
+		}
+		req, err := fhttp.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		resp, err := doUpstream(client.client, req)
+		cancel()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("want %v, got %v", want, err)
+		}
 	}
 }

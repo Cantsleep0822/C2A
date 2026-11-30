@@ -43,6 +43,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 			}
 			var event struct {
 				Type         string                   `json:"type"`
+				StopReason   string                   `json:"stop_reason"`
 				MessageLimit *repository.AccountUsage `json:"message_limit"`
 				Message      struct {
 					Model string `json:"model"`
@@ -55,12 +56,15 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 					Text        string `json:"text"`
 					Thinking    string `json:"thinking"`
 					PartialJSON string `json:"partial_json"`
+					StopReason  string `json:"stop_reason"`
 				} `json:"delta"`
 			}
 			if err := json.Unmarshal(decoder.Event().Data, &event); err != nil {
 				slog.Warn("[账号用量] 解析失败", "email", record.Account)
+				if !failed {
+					failureCode = "upstream_invalid_stream"
+				}
 				failed = true
-				failureCode = "upstream_invalid_stream"
 				continue
 			}
 			switch event.Type {
@@ -81,8 +85,18 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				}
 			case "content_block_stop":
 				flush()
-			case "message_stop":
-				completed = true
+			case "message_delta", "message_stop":
+				if event.Type == "message_stop" {
+					completed = true
+				}
+				reason := event.Delta.StopReason
+				if reason == "" {
+					reason = event.StopReason
+				}
+				if mapped := nativeStopError(reason); mapped != nil {
+					failed = true
+					failureStatus, failureCode = mapped.Status, mapped.Code
+				}
 			case "error":
 				failed = true
 				if mapped, ok := nativeStreamError(event.Error.Type).(*NativeError); ok {

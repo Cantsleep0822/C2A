@@ -45,6 +45,8 @@ type NativeManager struct {
 type nativeFailure struct {
 	code, message string
 	expires       time.Time
+	resultStatus  int
+	turn          *NativeTurn
 }
 
 type nativeSession struct {
@@ -165,9 +167,14 @@ func (m *NativeManager) expire(now time.Time) {
 	for _, s := range sessions {
 		if s.mu.TryLock() {
 			dead := s.streamContext != nil && s.events != nil && s.streamContext.Err() != nil
+			var quota *NativeError
+			var stopReason string
 			select {
 			case <-s.readerDone:
-				dead = dead || len(s.pending) > 0
+				if len(s.pending) > 0 {
+					dead = true
+					stopReason, quota = closedStreamQuota(s.events)
+				}
 			default:
 			}
 			idle := now.Sub(s.last)
@@ -179,14 +186,38 @@ func (m *NativeManager) expire(now time.Time) {
 				} else if terminal {
 					code, message = "native_terminal_tool_expired", "Claude Code's terminal handoff received no tool result at the gateway"
 				}
-				if s.events != nil || s.paused {
-					m.rememberFailure(s, nativeError(409, code, message))
+				if quota != nil {
+					m.cooldownAfter(s, quota)
+					m.rememberFailure(s, closedToolStreamFailure(quota), stopReason)
+					s.closeStream()
+				} else if s.events != nil || s.paused {
+					m.rememberFailure(s, nativeError(409, code, message), "")
 				}
 				m.drop(s)
 			}
 			s.mu.Unlock()
 		}
 	}
+}
+
+// Once readerDone is closed there can still be terminal events queued while
+// the client was running a tool. Keep the upstream diagnosis before eviction.
+func closedStreamQuota(events <-chan nativePacket) (string, *NativeError) {
+	for packet := range events {
+		event := packet.event
+		switch event.Type {
+		case "message_delta", "message_stop":
+			reason := event.stopReason()
+			if limit := nativeStopError(reason); limit != nil {
+				return reason, limit
+			}
+		case "error":
+			if ne, ok := nativeStreamError(event.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
+				return "", ne
+			}
+		}
+	}
+	return "", nil
 }
 
 func (m *NativeManager) drop(s *nativeSession) {
@@ -233,6 +264,13 @@ func (m *NativeManager) drop(s *nativeSession) {
 
 type nativeCompletionAborter interface {
 	Abort(context.Context) error
+}
+
+func (s *nativeSession) conversationID() string {
+	if backend, ok := s.backend.(interface{ ConversationID() string }); ok {
+		return backend.ConversationID()
+	}
+	return ""
 }
 
 func (s *nativeSession) closeStream() {
@@ -460,6 +498,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}()
 	s, err := m.locate(ctx, r)
 	if err != nil {
+		var ne *NativeError
+		if errors.As(err, &ne) && ne.previousTurn != nil {
+			out = *ne.previousTurn
+		}
 		return out, err
 	}
 	if !s.mu.TryLock() {
@@ -475,11 +517,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}()
 	out.SessionID = s.id
 	out.Account = s.account
-	defer func() {
-		if backend, ok := s.backend.(interface{ ConversationID() string }); ok {
-			out.ConversationID = backend.ConversationID()
-		}
-	}()
+	defer func() { out.ConversationID = s.conversationID() }()
 	if s.closed {
 		return out, nativeError(409, "native_session_lost", "Native session expired")
 	}
@@ -556,26 +594,23 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		r.ResultContext += r.ResultFollowup
 	}
+	submissionAttempted := false
 	defer func() {
 		s.last = time.Now()
 		if err != nil {
 			var ne *NativeError
-			if errors.As(err, &ne) && ne.Code == "native_account_capacity" {
+			errors.As(err, &ne)
+			if ne != nil && ne.Code == "native_account_capacity" {
 				return
 			}
-			if ctx.Err() == nil && errors.As(err, &ne) && ne.Code != "native_continuation_database_unavailable" &&
-				(ne.Status == 429 || ne.Status == 529 || ne.Status == 503 || ne.Code == "upstream_connection_error") {
-				delay := ne.RetryAfter
-				if delay <= 0 {
-					delay = 60
-					if ne.Status != 429 {
-						delay = 5
-					}
-				}
-				ne.RetryAfter = delay
-				m.mu.Lock()
-				m.cooldown[s.account] = time.Now().Add(time.Duration(delay) * time.Second)
-				m.mu.Unlock()
+			if ne != nil && (submissionAttempted || out.managedToolRan) {
+				// A failed request can still have delivered the receipt or run a tool.
+				// A retry must not repeat that side effect.
+				ne = closedToolStreamFailure(ne)
+				err = ne
+			}
+			if ctx.Err() == nil && ne != nil {
+				m.cooldownAfter(s, ne)
 			}
 			if s.completed != nil {
 				m.releaseCompletion(s)
@@ -585,7 +620,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
 				failure = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
 			}
-			m.rememberFailure(s, failure)
+			m.rememberFailure(s, failure, out.StopReason)
 			m.drop(s)
 		} else if r.CloseAfterTurn {
 			m.drop(s)
@@ -629,6 +664,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if i == len(r.Results)-1 && r.ResultContext != "" {
 			result = withNativeResultContext(result, r.ResultContext)
 		}
+		submissionAttempted = true
 		if err = s.backend.Submit(ctx, result); err != nil {
 			return out, err
 		}
@@ -714,7 +750,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if emit != nil {
 		emit(NativeEvent{Type: "ready", SessionID: s.id, OmittedTools: out.OmittedTools})
 	}
-	return m.readTurn(ctx, s, out, emit)
+	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
 }
 
 // Claude.ai only accepts tool_result on an open completion. Preserve the
@@ -742,7 +778,7 @@ func sameJSON(a, b any) bool {
 	return string(x) == string(y)
 }
 
-func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent)) (NativeTurn, error) {
+func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent), afterToolResult bool) (NativeTurn, error) {
 	indexes := map[int]int{}
 	completed := map[int]int{}
 	partial := map[int]*strings.Builder{}
@@ -761,6 +797,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 		case <-ctx.Done():
 			return out, nativeError(499, "request_cancelled", "Request cancelled while reading Claude.ai")
 		case packet, ok := <-s.events:
+			if !ok || packet.err != nil {
+				if limit := nativeStopError(out.StopReason); limit != nil {
+					s.closeStream()
+					return out, limit
+				}
+			}
 			if !ok {
 				return out, nativeProtocolError("stream ended before message_stop")
 			}
@@ -1002,6 +1044,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						return out, nativeError(502, "mcp_call_limit", "Remote MCP call limit reached for this turn")
 					}
 					handler := s.managed[b.InternalName]
+					out.managedToolRan = true
 					content, isError, callErr := handler.Call(ctx, b.Input)
 					if callErr != nil {
 						content = []map[string]any{{"type": "text", "text": "Remote MCP tool failed"}}
@@ -1025,7 +1068,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					out.StopReason = "tool_use"
 					return out, nil
 				}
-			case "message_delta":
+			case "message_delta", "message_stop":
 				if container, ok := e.Delta["container"]; ok {
 					out.Metadata["container"], _ = json.Marshal(container)
 					s.metadata = out.Metadata
@@ -1033,13 +1076,19 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				for k, v := range e.Usage {
 					out.Usage[k] = v
 				}
-				if reason, ok := e.Delta["stop_reason"].(string); ok {
+				if reason := e.stopReason(); reason != "" {
 					out.StopReason = reason
 				}
 				if sequence, ok := e.Delta["stop_sequence"].(string); ok {
 					out.StopSequence = &sequence
 				}
-			case "message_stop":
+				if e.Type != "message_stop" {
+					continue
+				}
+				if limit := nativeStopError(out.StopReason); limit != nil {
+					s.closeStream()
+					return out, limit
+				}
 				if len(indexes) > 0 {
 					return out, nativeProtocolError("message stopped with unfinished blocks")
 				}
@@ -1052,15 +1101,36 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				if out.StopReason == "tool_use" {
 					return out, nativeProtocolError("upstream closed instead of waiting for a tool result")
 				}
-				if out.StopReason == "end_turn" && !nativeHasAnswer(out.Blocks) {
-					return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content; upstream thinking and web sandbox activity are available in diagnostic logs")
+				s.closeStream()
+				if (out.StopReason == "end_turn" || out.StopReason == "stop_sequence") && !nativeHasAnswer(out.Blocks) {
+					// The web stream can report stop_sequence while the saved
+					// assistant message records the real reason, such as usage_limit.
+					saved := s.savedStopReason(ctx)
+					if limit := nativeStopError(saved); limit != nil {
+						out.StopReason = saved
+						return out, limit
+					}
+					if out.StopReason != "stop_sequence" || out.StopSequence == nil || *out.StopSequence == "" || (afterToolResult && saved != "stop_sequence") {
+						return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content. Check the upstream conversation for details.")
+					}
 				}
 				s.paused = out.StopReason == "pause_turn"
-				s.closeStream()
 				return out, nil
 			}
 		}
 	}
+}
+
+func (s *nativeSession) savedStopReason(ctx context.Context) string {
+	reader, ok := s.backend.(interface {
+		savedStopReason(context.Context, string) string
+	})
+	if !ok || !s.parentKnown {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return reader.savedStopReason(ctx, s.parent)
 }
 
 func nativeHasAnswer(blocks []NativeBlock) bool {
@@ -1083,10 +1153,10 @@ func nativeHasAnswer(blocks []NativeBlock) bool {
 func readNativeEvents(ctx context.Context, body io.Reader, finished ...chan struct{}) <-chan nativePacket {
 	out := make(chan nativePacket, 2)
 	go func() {
-		defer close(out)
 		if len(finished) > 0 {
 			defer close(finished[0])
 		}
+		defer close(out)
 		send := func(p nativePacket) bool {
 			select {
 			case out <- p:

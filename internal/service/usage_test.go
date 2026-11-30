@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -37,5 +38,21 @@ func TestCapturedCompletionUsage(t *testing.T) {
 		if record.InputTokens != 7 || record.OutputTokens != utils.EstimateTokens("17 × 23 = **391**") || record.ThinkingTokens != 0 || record.Model != "claude-sonnet-4-6" || record.Success != complete {
 			t.Fatalf("采集结果不符合真实样本，complete=%v record=%+v", complete, record)
 		}
+	}
+}
+
+func TestCapturedUsageLimitKeepsMirrorStreamIntact(t *testing.T) {
+	input := "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"usage_limit\"}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+	record := &repository.UsageRecord{CreatedAt: time.Now().UTC()}
+	var status int
+	var code string
+	stream := CaptureAccountUsage(io.NopCloser(strings.NewReader(input)), record, 0, func(s int, c string) {
+		status, code = s, c
+	})
+	body, err := io.ReadAll(stream)
+	closeErr := stream.Close()
+	if err != nil || closeErr != nil || string(body) != input || record.Success || status != 429 || code != "upstream_rate_limited" {
+		t.Fatalf("quota outcome was lost or stream mutated: %q %v %v %+v %d %s", body, err, closeErr, record, status, code)
 	}
 }

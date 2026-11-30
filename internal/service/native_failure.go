@@ -7,14 +7,30 @@ import (
 
 const nativeFailureTTL = 15 * time.Minute
 
+func closedToolStreamFailure(ne *NativeError) *NativeError {
+	failure := *ne
+	failure.NoRetry = true
+	switch ne.Code {
+	case "upstream_rate_limited":
+		failure.Message += ". The original tool stream is closed. Start a new conversation after quota recovers."
+	case "native_empty_response":
+		failure.Message += " The original tool stream is closed. Start a new conversation."
+	}
+	return &failure
+}
+
 // Keep only bounded diagnostic tombstones, never streams, credentials, tool
 // content or replayable work. A retry must not execute the same tool twice.
-func (m *NativeManager) rememberFailure(s *nativeSession, err error) {
+func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason string) {
 	var ne *NativeError
 	if !errors.As(err, &ne) {
 		return
 	}
 	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL)}
+	if ne.NoRetry && (ne.Code == "upstream_rate_limited" || ne.Code == "native_empty_response") {
+		failure.resultStatus = ne.Status
+		failure.turn = &NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: stopReason}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failures == nil {
@@ -44,6 +60,9 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 	f, ok := m.failures[owner+"\x00"+kind+"\x00"+id]
 	if !ok || time.Now().After(f.expires) {
 		return nil
+	}
+	if result && f.turn != nil {
+		return &NativeError{Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."
 	if result {

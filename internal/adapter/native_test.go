@@ -189,9 +189,11 @@ type discoveryBackend struct {
 	input      json.RawMessage
 	results    chan service.NativeResult
 	opens      atomic.Int32
+	submits    atomic.Int32
 	toolName   string
 	wantEffort string
 	lastResult atomic.Pointer[service.NativeResult]
+	exhausted  bool
 }
 
 func (b *discoveryBackend) Open(ctx context.Context, _ string, r service.NativeRequest) (io.ReadCloser, error) {
@@ -227,6 +229,11 @@ func (b *discoveryBackend) Open(ctx context.Context, _ string, r service.NativeR
 			return
 		case <-b.results:
 		}
+		if b.exhausted {
+			send(map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "usage_limit"}})
+			send(map[string]any{"type": "message_stop"})
+			return
+		}
 		send(map[string]any{"type": "content_block_delta", "index": 7, "delta": map[string]any{"type": "tool_use_block_update_delta", "display_content": map[string]any{"status": "complete"}}})
 		send(map[string]any{"type": "content_block_start", "index": 8, "content_block": map[string]any{"type": "text", "text": "file received"}})
 		send(map[string]any{"type": "content_block_stop", "index": 8})
@@ -239,6 +246,7 @@ func (b *discoveryBackend) Submit(ctx context.Context, result service.NativeResu
 	if result.ID != "large-write" {
 		return fmt.Errorf("incorrect ID")
 	}
+	b.submits.Add(1)
 	b.lastResult.Store(&result)
 	select {
 	case b.results <- result:
@@ -304,6 +312,60 @@ func TestNativeSDKLargeWriteAndLateMCPDiscovery(t *testing.T) {
 	}
 }
 
+func TestNativeUsageLimitAfterToolAcrossAPIFormats(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint     string
+		handler      gin.HandlerFunc
+		call, result string
+	}{
+		{"messages", AnthropicMessages,
+			`"messages":[{"role":"user","content":"run the environment check"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}}]`,
+			`"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"large-write","content":"completed"}]}]`},
+		{"chat/completions", OpenAIChat,
+			`"messages":[{"role":"user","content":"run the environment check"}],"tools":[{"type":"function","function":{"name":"Bash","parameters":{"type":"object"}}}]`,
+			`"messages":[{"role":"tool","tool_call_id":"large-write","content":"completed"}]`},
+		{"responses", OpenAIResponses,
+			`"input":"run the environment check","tools":[{"type":"function","name":"Bash","parameters":{"type":"object"}}]`,
+			`"input":[{"type":"function_call_output","call_id":"large-write","output":"completed"}]`},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			backend := &discoveryBackend{input: json.RawMessage(`{"command":"printf fixture"}`), toolName: "Bash", results: make(chan service.NativeResult), exhausted: true}
+			manager := service.NewNativeManager(func() []repository.Account {
+				return []repository.Account{{Email: "fixture", Status: "active", SubscriptionPlan: "claude_free", Cookies: map[string]string{"sessionKey": "test-only"}, Models: []repository.AccountModel{{ID: "claude-sonnet-test"}}}}
+			}, func(context.Context, string, string) (service.NativeBackend, error) { return backend, nil })
+			t.Cleanup(manager.Close)
+			old := runNative
+			runNative = manager.Run
+			t.Cleanup(func() { runNative = old })
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			request := func(fields string) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				body := `{"model":"claude-sonnet-test","stream":true,` + fields + `}`
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+tc.endpoint, strings.NewReader(body)).WithContext(ctx)
+				tc.handler(c)
+				return w
+			}
+			first := request(tc.call)
+			session := first.Header().Get("X-Native-Session-ID")
+			if first.Code != 200 || session == "" || !strings.Contains(first.Body.String(), "large-write") {
+				t.Fatalf("tool was not delivered: %d %s", first.Code, first.Body.String())
+			}
+			for range 2 {
+				w := request(tc.result)
+				if w.Code != 429 || w.Header().Get("X-Native-Session-ID") != session || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" ||
+					!strings.Contains(w.Body.String(), `"type":"rate_limit_error"`) || !strings.Contains(w.Body.String(), `"code":"upstream_rate_limited"`) {
+					t.Fatalf("lost quota or retry disposition: %d %v %s", w.Code, w.Header(), w.Body.String())
+				}
+			}
+			if backend.opens.Load() != 1 || backend.submits.Load() != 1 || backend.lastResult.Load().Content != "completed" {
+				t.Fatal("receipt was changed or submitted more than once")
+			}
+		})
+	}
+}
+
 func TestNativeOmittedAndEmptyToolsRemainDistinct(t *testing.T) {
 	for _, extra := range []string{"", `,"tools":[]`} {
 		raw := json.RawMessage(`{"messages":[{"role":"user","content":"hi"}]` + extra + `}`)
@@ -321,18 +383,20 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 		status    int
 		code, typ string
 		retry     int
+		noRetry   bool
 	}{
-		{429, "native_accounts_busy", "rate_limit_error", 2},
-		{429, "native_accounts_cooling_down", "rate_limit_error", 60},
-		{404, "native_model_unavailable", "not_found_error", 0},
-		{503, "native_database_unavailable", "overloaded_error", 5},
-		{503, "native_accounts_missing", "overloaded_error", 0},
+		{429, "native_accounts_busy", "rate_limit_error", 2, false},
+		{429, "native_accounts_cooling_down", "rate_limit_error", 60, false},
+		{429, "upstream_rate_limited", "rate_limit_error", 60, true},
+		{404, "native_model_unavailable", "not_found_error", 0, false},
+		{503, "native_database_unavailable", "overloaded_error", 5, false},
+		{503, "native_accounts_missing", "overloaded_error", 0, false},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Set("request_id", "req-test")
-			err := &service.NativeError{Status: tc.status, Code: tc.code, Message: "diagnosis", RetryAfter: tc.retry, Details: map[string]int{"total": 1}}
+			err := &service.NativeError{Status: tc.status, Code: tc.code, Message: "diagnosis", RetryAfter: tc.retry, NoRetry: tc.noRetry, Details: map[string]int{"total": 1}}
 			nativeAPIError(c, err)
 			var response struct {
 				RequestID string `json:"request_id"`
@@ -344,7 +408,7 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 			if json.Unmarshal(w.Body.Bytes(), &response) != nil || w.Code != tc.status || response.Error.Type != tc.typ || response.Error.Code != tc.code || response.RequestID != "req-test" || response.Error.Details["total"] != 1 {
 				t.Fatalf("bad error: %d %s", w.Code, w.Body.String())
 			}
-			if (tc.retry > 0) != (w.Header().Get("Retry-After") != "") || w.Header().Get("X-Native-Error") != tc.code {
+			if (tc.retry > 0 && !tc.noRetry) != (w.Header().Get("Retry-After") != "") || tc.noRetry != (w.Header().Get("X-Should-Retry") == "false") || w.Header().Get("X-Native-Error") != tc.code {
 				t.Fatalf("bad error headers: %v", w.Header())
 			}
 			for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
@@ -352,7 +416,8 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 				c, _ := gin.CreateTestContext(w)
 				out := newNativeOutput(c, endpoint, "claude-sonnet-test")
 				out.fail(err)
-				if !strings.Contains(w.Body.String(), tc.typ) || !strings.Contains(w.Body.String(), tc.code) {
+				if !strings.Contains(w.Body.String(), tc.typ) || !strings.Contains(w.Body.String(), tc.code) ||
+					strings.Contains(w.Body.String(), `"retryable":false`) != tc.noRetry || strings.Contains(w.Body.String(), `"retry_after":`) != (tc.retry > 0 && !tc.noRetry) {
 					t.Fatalf("stream diagnosis lost: %s", w.Body.String())
 				}
 			}

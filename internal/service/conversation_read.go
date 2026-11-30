@@ -32,30 +32,43 @@ func ReadConversation(ctx context.Context, account *repository.Account, conversa
 }
 
 func (client *ClaudeAI) readConversation(ctx context.Context, base, conversation string) (map[string]any, error) {
+	var value map[string]any
+	if err := client.fetchConversation(ctx, base, conversation, &value); err != nil {
+		return nil, err
+	}
+	if value["chat_messages"] == nil {
+		return nil, nativeError(502, "conversation_format_error", "Upstream did not return a conversation with chat_messages; check account authentication and web protocol")
+	}
+	return utils.RedactMedia(value).(map[string]any), nil
+}
+
+func (client *ClaudeAI) fetchConversation(ctx context.Context, base, conversation string, dst any) error {
+	if base == "" {
+		base = claudeAIBaseURL
+	}
 	target := base + "/api/organizations/" + url.PathEscape(client.orgUUID) + "/chat_conversations/" + url.PathEscape(conversation) + "?tree=True&rendering_mode=messages&render_all_tools=true"
 	req, err := client.request(fhttp.MethodGet, target, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := doUpstream(client.client, req.WithContext(ctx))
 	if err != nil {
-		return nil, nativeError(502, "upstream_connection_error", "Cannot read the upstream conversation")
+		return nativeError(502, "upstream_connection_error", "Cannot read the upstream conversation")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, nativeError(http.StatusNotFound, "conversation_not_found", "Claude.ai 找不到这条会话。可从调用日志查看已有记录，或打开该账号的镜像新对话。")
+		return nativeError(http.StatusNotFound, "conversation_not_found", "Claude.ai 找不到这条会话。可从调用日志查看已有记录，或打开该账号的镜像新对话。")
 	}
 	if resp.StatusCode != 200 {
-		return nil, upstreamRejection(resp.StatusCode, "conversation read")
+		return upstreamRejection(resp.StatusCode, "conversation read")
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil || len(data) > 16<<20 {
-		return nil, nativeError(502, "conversation_read_failed", "Conversation response was interrupted or exceeded 16 MiB")
+		return nativeError(502, "conversation_read_failed", "Conversation response was interrupted or exceeded 16 MiB")
 	}
-	var value map[string]any
-	if json.Unmarshal(data, &value) != nil || value == nil || value["chat_messages"] == nil {
-		return nil, nativeError(502, "conversation_format_error", "Upstream did not return a conversation with chat_messages; check account authentication and web protocol")
+	if err := json.Unmarshal(data, dst); err != nil {
+		return nativeError(502, "conversation_format_error", "Upstream did not return a conversation with chat_messages; check account authentication and web protocol")
 	}
-	return utils.RedactMedia(value).(map[string]any), nil
+	return nil
 }

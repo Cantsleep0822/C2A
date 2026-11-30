@@ -30,10 +30,20 @@ func (b *upstreamDuplex) Close() error { b.cancel(); return b.ReadWriteCloser.Cl
 // Bound connection/response-header waiting without limiting an active SSE or
 // WebSocket to that deadline. A 101 body must keep its Writer implementation.
 func doUpstream(client tlsclient.HttpClient, req *fhttp.Request) (*fhttp.Response, error) {
-	ctx, cancel := context.WithCancel(req.Context())
-	timer := time.AfterFunc(upstreamHeaderTimeout, cancel)
+	ctx, cancelCause := context.WithCancelCause(req.Context())
+	cancel := func() { cancelCause(nil) }
+	timer := time.AfterFunc(upstreamHeaderTimeout, func() { cancelCause(context.DeadlineExceeded) })
 	resp, err := client.Do(req.WithContext(ctx))
-	timer.Stop()
+	if !timer.Stop() {
+		cancelCause(context.DeadlineExceeded)
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		cancel()
+		return nil, cause
+	}
 	if err != nil {
 		cancel()
 		return nil, err

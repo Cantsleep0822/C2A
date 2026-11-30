@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -175,7 +176,7 @@ func protocolLabel(value string) string {
 
 func nativeStreamError(kind string) error {
 	switch kind {
-	case "rate_limit_error", "rate_limit_exceeded", "message_limit_error", "usage_limit_error":
+	case "rate_limit_error", "rate_limit_exceeded", "message_limit_error", "usage_limit", "usage_limit_error":
 		return nativeError(429, "upstream_rate_limited", "Claude.ai account quota or upstream rate limit reached")
 	case "overloaded_error":
 		return nativeError(529, "upstream_overloaded", "Claude.ai is temporarily overloaded; retry shortly")
@@ -188,4 +189,18 @@ func nativeStreamError(kind string) error {
 	default:
 		return nativeError(502, "native_upstream_error", "Claude.ai returned an error event ("+protocolLabel(kind)+")")
 	}
+}
+
+func nativeStopError(reason string) *NativeError {
+	if reason == "usage_limit" {
+		return &NativeError{Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", Message: "Claude.ai stopped generation because the account reached its usage limit"}
+	}
+	return nil
+}
+
+func (e nativeWireEvent) stopReason() string {
+	if reason, _ := e.Delta["stop_reason"].(string); reason != "" {
+		return reason
+	}
+	return e.StopReason
 }

@@ -50,12 +50,20 @@ func APIAudit() gin.HandlerFunc {
 		if w.Status() < 400 || c.GetBool("api_logged") {
 			return
 		}
+		if c.GetBool("responses_websocket_fallback") && w.Status() == http.StatusUpgradeRequired {
+			slog.Debug("[HTTP] Responses WebSocket fallback to SSE", "request_id", id)
+			return
+		}
 		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: time.Since(started).Milliseconds()}
 		entry.RequestID = id
 		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 		if mirror {
 			entry.Source, entry.Endpoint = "mirror", "mirror"
 			if trace := MirrorAuditFrom(c.Request); trace != nil {
+				if trace.ClientCanceled {
+					slog.Debug("[mirror] client cancelled the request", "request_id", id, "path", c.Request.URL.Path)
+					return
+				}
 				if expectedMirrorReadMiss(c.Request, w.Status(), trace) {
 					slog.Debug("[mirror] upstream resource not found", "request_id", id, "path", c.Request.URL.Path)
 					return
@@ -87,6 +95,8 @@ func APIAudit() gin.HandlerFunc {
 					entry.Error = "upstream_session_expired: Claude.ai redirected to login; refresh the account session"
 				case "upstream_connection_error":
 					entry.Error = "upstream_connection_error: Check outbound connectivity and CLAUDE_PROXY"
+				case "upstream_timeout":
+					entry.Error = "upstream_timeout: Claude.ai did not return response headers in time"
 				default:
 					entry.Error = fmt.Sprintf("Mirror request failed (HTTP %d)", w.Status())
 					if code == fmt.Sprintf("upstream_http_%d", w.Status()) {
@@ -120,11 +130,18 @@ func APIAudit() gin.HandlerFunc {
 }
 
 func expectedMirrorReadMiss(r *http.Request, status int, trace *MirrorAudit) bool {
-	if r.Method != http.MethodGet || status != http.StatusNotFound || trace.UpstreamStatus != status ||
-		trace.Account == "" || trace.UpstreamHost != "claude.ai" || trace.UpstreamError != "not_found_error" {
+	if status != http.StatusNotFound || trace.UpstreamStatus != status || trace.Account == "" || trace.UpstreamHost != "claude.ai" {
 		return false
 	}
 	path := r.URL.Path
+	// The browser may read the timeline through a server-streaming Connect
+	// RPC using POST. Preserve its response and keep it out of model logs.
+	if r.Method == http.MethodPost && path == "/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/StreamTimeline" {
+		return trace.UpstreamError == "" || trace.UpstreamError == "not_found" || trace.UpstreamError == "not_found_error"
+	}
+	if r.Method != http.MethodGet || trace.UpstreamError != "not_found_error" {
+		return false
+	}
 	if path == "/api/auth/mfa" || path == "/api/auth/mfa/keys" {
 		return true
 	}

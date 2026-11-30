@@ -116,6 +116,7 @@ func NewMainEngine() *gin.Engine {
 		// signal to send a fresh HTTP/SSE request.
 		if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/v1/responses" &&
 			strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
+			c.Set("responses_websocket_fallback", true)
 			c.JSON(http.StatusUpgradeRequired, gin.H{"type": "error", "request_id": c.GetString("request_id"), "error": gin.H{
 				"type": "invalid_request_error", "code": "responses_websocket_unsupported", "message": "Use POST /v1/responses with stream=true for HTTP/SSE",
 			}})

@@ -128,14 +128,17 @@ type NativeTurn struct {
 	Metadata       map[string]json.RawMessage
 	Usage          map[string]json.RawMessage
 	OmittedTools   []string
+	managedToolRan bool
 }
 
 type NativeError struct {
 	Status        int
 	Code, Message string
 	RetryAfter    int
+	NoRetry       bool
 	Details       map[string]int
 	upstreamLabel string
+	previousTurn  *NativeTurn
 }
 
 func (e *NativeError) Error() string { return e.Message }
@@ -178,6 +181,7 @@ type nativeWireEvent struct {
 	Index        int            `json:"index"`
 	ContentBlock NativeBlock    `json:"content_block"`
 	Delta        map[string]any `json:"delta"`
+	StopReason   string         `json:"stop_reason"`
 	Message      struct {
 		UUID      string                     `json:"uuid"`
 		Container json.RawMessage            `json:"container"`

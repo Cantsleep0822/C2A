@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.13-native.15` 适配 Codex 和 DEEIX 的网页搜索与抓取，默认偏好 `extended`，并处理镜像历史会话的 404 日志。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本 `v1.3.14-native.16` 适配 Codex 和 DEEIX 的网页搜索与抓取，默认偏好 `extended`，并处理镜像历史会话的 404 日志。详见 [更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

@@ -1,12 +1,15 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"claude2api/internal/config"
+	"claude2api/internal/repository"
 	"gopkg.in/yaml.v3"
 )
 
@@ -85,5 +88,29 @@ func TestBillingProbesUseAPIAuthenticationAndNeverMirror(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestResponsesWebSocketFallbackDoesNotCreateModelLog(t *testing.T) {
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.CloseDB() })
+	router := NewMainEngine()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	router.ServeHTTP(w, r)
+	if w.Code != 426 || !strings.Contains(w.Body.String(), "responses_websocket_unsupported") || w.Header().Get("Request-ID") == "" {
+		t.Fatalf("lost Codex fallback contract: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/responses", nil))
+	logs, _, err := repository.LoadAPILogs(context.Background(), 5, 0)
+	if err != nil || w.Code != 404 || len(logs) != 1 || logs[0].StatusCode != 404 || logs[0].RequestID != w.Header().Get("Request-ID") {
+		t.Fatalf("only the non-upgrade API failure should be logged: %+v %v", logs, err)
 	}
 }

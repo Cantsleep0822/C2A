@@ -8,6 +8,7 @@ import (
 // This travels in request context, never a client-supplied or public header.
 type MirrorAudit struct {
 	Account        string `json:"-"`
+	ClientCanceled bool   `json:"-"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Model          string `json:"-"`
 	UpstreamHost   string `json:"upstream_host,omitempty"`

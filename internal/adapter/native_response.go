@@ -39,7 +39,7 @@ func nativeHTTPStatus(c *gin.Context, ne *service.NativeError) int {
 }
 
 func nativePermanentError(ne *service.NativeError) bool {
-	return (ne.Status == 409 && ne.Code != "native_session_busy") || ne.Code == "native_protocol_error" ||
+	return ne.NoRetry || (ne.Status == 409 && ne.Code != "native_session_busy") || ne.Code == "native_protocol_error" ||
 		ne.Code == "native_empty_response" || ne.Code == "native_turn_timeout" || ne.Code == "native_structured_output_invalid"
 }
 
@@ -55,14 +55,13 @@ func nativeAPIError(c *gin.Context, err error) {
 	if retryAfter == 0 && (status == 429 || status == 529) {
 		retryAfter = 2
 	}
-	if retryAfter > 0 {
-		c.Header("Retry-After", strconv.Itoa(retryAfter))
-	}
 	c.Header("X-Native-Error", code)
 	// Both official SDKs retry HTTP 409 by default. A lost session or schema
 	// conflict cannot heal through replay; only concurrent consumption can.
 	if ne != nil && nativePermanentError(ne) {
 		c.Header("x-should-retry", "false")
+	} else if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
 	payload := gin.H{"type": typ, "code": code, "message": message}
 	if len(details) > 0 {
@@ -606,14 +605,13 @@ func (n *nativeOutput) fail(err error) {
 		payload["type"] = ne.APIType()
 		payload["code"] = ne.Code
 		payload["message"] = ne.Message
-		if ne.RetryAfter > 0 {
-			payload["retry_after"] = ne.RetryAfter
-		}
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details
 		}
 		if nativePermanentError(ne) {
 			payload["retryable"] = false
+		} else if ne.RetryAfter > 0 {
+			payload["retry_after"] = ne.RetryAfter
 		}
 	}
 	if n.requestID != "" {

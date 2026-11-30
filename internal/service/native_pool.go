@@ -117,6 +117,25 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 	return "ready", time.Time{}
 }
 
+func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
+	if e.Code == "native_continuation_database_unavailable" ||
+		(e.Status != 429 && e.Status != 529 && e.Status != 503 && e.Code != "upstream_connection_error") {
+		return
+	}
+	if e.RetryAfter <= 0 {
+		e.RetryAfter = 5
+		if e.Status == 429 {
+			e.RetryAfter = 60
+		}
+	}
+	until := time.Now().Add(time.Duration(e.RetryAfter) * time.Second)
+	m.mu.Lock()
+	if until.After(m.cooldown[s.account]) {
+		m.cooldown[s.account] = until
+	}
+	m.mu.Unlock()
+}
+
 // chooseAccount is called with m.mu held; no database or network I/O here.
 func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time) (string, error) {
 	counts := map[string]int{"total": len(accounts)}

@@ -6,11 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
+	"claude2api/internal/config"
 	"claude2api/internal/middleware"
 	"claude2api/internal/repository"
+	"github.com/gin-gonic/gin"
+	"gopkg.in/yaml.v3"
 )
 
 func TestMirrorKeepsFrameRoutingAndExpectedAccount(t *testing.T) {
@@ -143,5 +147,85 @@ func TestMirrorErrorDiagnosticsAreBoundedAndDoNotChangeStatus(t *testing.T) {
 		if resp.StatusCode != status || resp.Header.Get("Cache-Control") != "no-store" || trace.UpstreamError != "generation_already_in_progress" || strings.Contains(trace.UpstreamError, "private") {
 			t.Fatalf("unsafe diagnostic or status mutation: %+v", trace)
 		}
+	}
+}
+
+func TestMirrorTimelineAuditSeparatesDisconnectTimeoutAndUpstream404(t *testing.T) {
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	settings := config.Get()
+	before, _ := yaml.Marshal(settings)
+	settings.AdminPassword = "timeline-test"
+	settings.DetailedAPILog = true
+	data, _ := yaml.Marshal(settings)
+	if err := config.ConfigurePersistence(data, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.CloseDB() })
+	account := repository.Account{Email: "timeline@example.test", OrgUUID: "fixture-org", Status: "active", Cookies: map[string]string{"sessionKey": "fixture-only"}}
+	if err := repository.UpsertAccount(&account); err != nil {
+		t.Fatal(err)
+	}
+	old := newProxy
+	newProxy = buildReverseProxy()
+	t.Cleanup(func() { newProxy = old })
+	router := gin.New()
+	router.Use(middleware.APIAudit())
+	router.NoRoute(ServeMainProxy)
+	const timeline = "/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/StreamTimeline"
+	const completion = "/api/organizations/org/chat_conversations/74aa6184-246c-438c-8646-99d83f742a23/completion"
+	for _, tc := range []struct {
+		name, path, body string
+		status           int
+		auditError       string
+	}{
+		{"disconnect", timeline, "", 499, ""},
+		{"upstream_timeout", timeline, "", 504, "upstream_timeout"},
+		{"timeline_missing", timeline, `{"code":"not_found"}`, 404, ""},
+		{"timeline_permission_error", timeline, `{"code":"permission_denied"}`, 404, "permission_denied"},
+		{"generation_missing", completion, `{"error":{"type":"not_found_error"}}`, 404, "upstream_http_404"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := repository.CountAPILogs()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			newProxy.Transport = mirrorRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != upstreamHost || r.Method != http.MethodPost || r.URL.Path != tc.path {
+					t.Fatalf("unexpected upstream request: %s %s", r.Method, r.URL)
+				}
+				switch tc.name {
+				case "disconnect":
+					cancel()
+					return nil, context.Canceled
+				case "upstream_timeout":
+					return nil, context.DeadlineExceeded
+				default:
+					return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.body)), Request: r}, nil
+				}
+			})
+			r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{}")).WithContext(ctx)
+			r.AddCookie(&http.Cookie{Name: middleware.AuthCookieName, Value: settings.AdminPassword})
+			r.AddCookie(&http.Cookie{Name: "pool_acct", Value: url.QueryEscape(account.Email)})
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != tc.status || tc.status == 404 && w.Body.String() != tc.body {
+				t.Fatalf("wrong browser response: %d %s", w.Code, w.Body.String())
+			}
+			logs, total, err := repository.LoadAPILogs(context.Background(), 1, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.auditError == "" {
+				if total != int64(before) {
+					t.Fatal("non-model request was recorded as a model log")
+				}
+			} else if total != int64(before+1) || len(logs) != 1 || logs[0].Account != account.Email || !strings.Contains(logs[0].Error, tc.auditError) {
+				t.Fatalf("missing mirror error details: %+v", logs)
+			}
+		})
 	}
 }

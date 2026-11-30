@@ -127,6 +127,47 @@ func TestNativeRoundTripPinsAccountAndResumesStream(t *testing.T) {
 	}
 }
 
+func TestNativeQuotaWhileWaitingForToolResult(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r := nativeReq()
+	go f.send(t, toolEvents("pending-result")...)
+	first, err := m.Run(ctx, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	s := m.sessions[first.SessionID]
+	m.mu.Unlock()
+	s.mu.Lock()
+	done := s.readerDone
+	s.mu.Unlock()
+	go func() {
+		f.send(t, `{"type":"message_delta","delta":{"stop_reason":"usage_limit"}}`, `{"type":"message_stop"}`)
+		f.mu.Lock()
+		f.writer.Close()
+		f.mu.Unlock()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("upstream stream did not close")
+	}
+	r.Results = []NativeResult{{ID: "pending-result", Content: "client finished"}}
+	out, err := m.Run(ctx, r, nil)
+	requireNativeError(t, err, "upstream_rate_limited")
+	if !err.(*NativeError).NoRetry || out.StopReason != "usage_limit" || out.SessionID != first.SessionID || m.Status(nil).ActiveCompletions != 0 {
+		t.Fatalf("closed stream lost its quota diagnosis: %+v %v", out, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.results) != 0 {
+		t.Fatal("submitted a receipt to an already closed completion")
+	}
+}
+
 func requireNativeError(t *testing.T, err error, code string) {
 	t.Helper()
 	var ne *NativeError

@@ -116,7 +116,19 @@ func buildReverseProxy() *httputil.ReverseProxy {
 					slog.Error("[用量统计] 保存失败请求用量失败", "err", saveErr)
 				}
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, http.ErrAbortHandler) {
+			if errors.Is(r.Context().Err(), context.Canceled) {
+				if trace := middleware.MirrorAuditFrom(r); trace != nil {
+					trace.ClientCanceled = true
+				}
+				w.WriteHeader(499)
+				return
+			}
+			if errors.Is(err, http.ErrAbortHandler) {
+				return
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				w.Header().Set("X-Mirror-Error", "upstream_timeout")
+				http.Error(w, "Claude.ai did not return response headers in time", http.StatusGatewayTimeout)
 				return
 			}
 			slog.Error("[反代] 上游连接失败", "method", r.Method, "host", r.URL.Host, "path", r.URL.Path)
@@ -200,6 +212,10 @@ func proxyModifyResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return nil
 	}
+	trace := middleware.MirrorAuditFrom(resp.Request)
+	if trace != nil {
+		trace.UpstreamHost, trace.UpstreamStatus = resp.Request.URL.Host, resp.StatusCode
+	}
 	// Only locally assigned, bounded labels enter the audit log. Never copy
 	// arbitrary upstream error HTML, cookies or tokens into diagnostics.
 	resp.Header.Del("X-Mirror-Error")
@@ -214,10 +230,6 @@ func proxyModifyResponse(resp *http.Response) error {
 		}
 	}
 	ct := resp.Header.Get("content-type")
-	trace := middleware.MirrorAuditFrom(resp.Request)
-	if trace != nil {
-		trace.UpstreamHost, trace.UpstreamStatus = resp.Request.URL.Host, resp.StatusCode
-	}
 	if pc.onMain && strings.Contains(ct, "text/html") {
 		// Account HTML and its versioned module graph must be fetched together.
 		resp.Header.Set("Cache-Control", "no-store")
@@ -293,9 +305,13 @@ func proxyModifyResponse(resp *http.Response) error {
 		resp.Header.Set("X-Accel-Buffering", "no")
 		if pc.usage != nil {
 			method, path := resp.Request.Method, resp.Request.URL.Path
+			conversationID := ""
+			if trace != nil {
+				conversationID = trace.ConversationID
+			}
 			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens, func(status int, code string) {
 				repository.InsertAPILog(repository.APILog{RequestID: pc.requestID, Endpoint: "mirror", Source: "mirror", Method: method, Path: path,
-					Account: pc.email, Model: pc.usage.Model, Stream: true, StatusCode: status, DurationMs: pc.usage.DurationMs,
+					Account: pc.email, Model: pc.usage.Model, ConversationID: conversationID, Stream: true, StatusCode: status, DurationMs: pc.usage.DurationMs,
 					Error: code + ": Mirror upstream stream failed after HTTP headers; the stream was forwarded unchanged"})
 			})
 		}
