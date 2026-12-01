@@ -12,7 +12,8 @@
 - 默认 `TOOL_MODE=native`，工具 schema 通过上游 `tools` 字段发送，接收上游 `tool_use` 和 JSON 参数增量。
 - 客户端执行工具后，结果通过同一 Claude.ai 会话的 `/tool_result` 回传，继续读取原 completion 连接。
 - 账号与会话绑定，按 API 密钥隔离，校验调用 ID、重复结果、模型与工具集合；过期、取消和协议失败明确返回错误。
-- 首次连接失败且尚未输出时可换号；额度耗尽时另可尝试经过完整校验的服务端分叉。已经被上游接收的回执不重复提交，不重新执行本地工具，不自动退回文本历史协议。
+- 明确的生成前失败可按重试配置处理。提交结果未知的上游生成按原请求停止，额度分叉沿用已有的完整校验流程。原生工具结果按调用 ID 去重。
+- Chat 和 Responses 实时输出网页公开思考摘要。Messages 保留真实签名；调用详情显示上游、思考、正文及工具的首次到达时间。
 - Turso 持久化账号、密钥、UI 配置和日志；环境变量覆盖部署配置。`/healthz` 与 `/readyz` 分别检查进程和数据库。
 - 扩展网页搜索、抓取和代码执行的配置与事件通路，保留云端结果和引用；支持远程 MCP 与自由文本工具兼容。具体成熟度与配置见 [工具能力说明](docs/NATIVE_TOOLS.md)。
 
@@ -32,14 +33,9 @@
 | `TURSO_DATABASE_URL` | Turso **libSQL** 数据库地址 |
 | `TURSO_AUTH_TOKEN` | 数据库读写令牌 |
 
-部署后导入免费账号、创建网关 API 密钥，使用 `/v1/models` 返回的模型 ID。用 Python 3 运行闭环验收：
+部署后导入账号并创建网关 API 密钥。使用 `/v1/models` 返回的模型 ID，在 API 客户端验证普通生成、结构化工具结果回传和 SSE 结束事件。[部署验收步骤](docs/DEPLOY_RENDER.md#7-先验证入口再验证模型和工具闭环)
 
-```sh
-python scripts/verify_native.py
-python scripts/verify_native.py --stream
-```
-
-脚本读取 `GATEWAY_BASE_URL`、`GATEWAY_API_KEY`、`GATEWAY_MODEL`，检查结构化调用、工具结果续接和最终回答。密钥不应放入仓库。
+同一逻辑请求的每次提交可以沿用同一个 `Idempotency-Key`，新操作使用新键。重复命中返回 HTTP 422 和 `X-Native-Original-Request-ID`，可用时一并返回原生会话 ID。单进程在请求运行期间保留记录，结束后显式键、失败和工具交付保留 15 分钟，普通自动去重匹配保留 90 秒。Claude Code 流式请求可自动匹配同密钥、同端点和同请求内容，转发器保留会话头时也按该头隔离。
 
 ## 能力边界
 
@@ -52,19 +48,16 @@ python scripts/verify_native.py --stream
 - 工具结果的 ID、内容和显式 `is_error` 保持结构化。同轮附加文字以带标签的内容块提交，Claude Code 在成功交接后发来的独立消息会作为新用户轮次处理。结果内部的多模态块保留。
 - 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
 - 每次 API 生成最多 20 分钟，待回执/暂停会话空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，并受上游自身等待期限约束。识别出的 Claude Code 结束工具在 45 秒无回执后由清理器停止生成。已完成回合释放生成名额；开启保留网页会话时，SQLite/Turso 保存续接位置。冷恢复时重新发送已使用的工具定义和 system 指令。主动 DELETE 会话会撤销续接绑定。
-- 真实额度/容量限制仍返回 429 和 `Retry-After`；不可恢复的工具续接返回 422 或流内错误，携带 `retryable:false` 和原始原因。网关不会将已执行工具换号重放。
+- 生成前的额度或容量限制返回 429 和 `Retry-After`。生成已开始后的额度错误携带 `retryable:false`。不可恢复的工具续接返回 422 或流内错误，保留原始原因。
 - Token 数是本地估算；未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
 - `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 
 ## 开发验证
 
 ```sh
-go test ./... -count=1
-go test -race ./... -count=1
 go vet ./...
+node --check web/app.js
 CGO_ENABLED=0 go build ./cmd/server
 ```
 
-测试默认不访问真实 Claude 账号。Turso 协议测试使用本地 HTTP 服务和真实 SQLite，验证 libSQL Go 驱动与 GORM 迁移、事务及序列化；远程 MCP 使用本地 HTTPS 测试服务。真实数据库测试需要显式设置 `RUN_LIVE_TURSO_TESTS=1` 和专用测试库凭据。
-
-验证记录见 [docs/VALIDATION.md](docs/VALIDATION.md)。上游参考和许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；原项目文档保存在 [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)。
+历史验证记录见 [docs/VALIDATION.md](docs/VALIDATION.md)。上游参考和许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。[原项目文档](docs/UPSTREAM_README.md)

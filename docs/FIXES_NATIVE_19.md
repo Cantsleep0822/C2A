@@ -119,4 +119,4 @@ GET /api/native/recoveries/{X-Native-Session-ID}
 
 隔离 Windows 启动检查确认 `/healthz`、`/readyz`、版本和原生能力接口正常；恢复接口未鉴权为 401，管理员访问不存在记录为 404；SQLite 自动建立恢复表及保护字段。测试服务器使用临时数据库和临时管理员凭据，已停止，不连接生产账号池。
 
-Docker 守护进程在本机未运行，无法执行 CI 中的容器 build/run 检查；Dockerfile 没有因本次功能改动。临时下载、Go 构建缓存和测试可执行文件在交付前清理，永久回归测试保留在源码中。
+Docker 守护进程在本机未运行，无法执行 CI 中的容器 build/run 检查。原生分叉测试在同版本流式修复后再运行，当前工作树与发布包随后清理了测试文件。[同版本变更记录](../CHANGELOG.md)

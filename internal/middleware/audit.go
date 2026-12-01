@@ -21,6 +21,8 @@ type auditWriter struct {
 	body bytes.Buffer
 }
 
+func (w *auditWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *auditWriter) Write(data []byte) (int, error) {
 	if w.body.Len() < 32768 {
 		w.body.Write(data[:min(len(data), 32768-w.body.Len())])
@@ -132,6 +134,10 @@ func APIAudit() gin.HandlerFunc {
 					entry.Request, _ = utils.RequestLog(raw)
 				}
 			}
+		}
+		if original := c.GetString("native_original_request_id"); original != "" {
+			entry.OriginalRequestID = original
+			entry.NativeSessionID = w.Header().Get("X-Native-Session-ID")
 		}
 		entry.Error = utils.RedactMedia(entry.Error).(string)
 		slog.Warn("[HTTP] request rejected", "request_id", id, "source", entry.Source, "method", entry.Method, "path", entry.Path, "status", entry.StatusCode, "error", entry.Error)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -68,6 +67,12 @@ func nativeAPIError(c *gin.Context, err error) {
 	if len(details) > 0 {
 		payload["details"] = details
 	}
+	if original := c.GetString("native_original_request_id"); original != "" {
+		payload["original_request_id"] = original
+		if id := c.Writer.Header().Get("X-Native-Session-ID"); id != "" {
+			payload["native_session_id"] = id
+		}
+	}
 	c.JSON(status, gin.H{"type": "error", "error": payload, "request_id": c.GetString("request_id")})
 }
 
@@ -87,16 +92,55 @@ func DeleteNativeSession(c *gin.Context) {
 
 func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool) {
 	started := time.Now()
+	key, digest, err := nativeAdmissionKey(c, raw, endpoint, stream)
+	if err != nil {
+		nativeAPIError(c, err)
+		return
+	}
+	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started)
+	if err != nil {
+		if original.requestID != "" {
+			c.Set("native_original_request_id", original.requestID)
+			c.Header("X-Native-Original-Request-ID", original.requestID)
+		}
+		if original.sessionID != "" {
+			c.Header("X-Native-Session-ID", original.sessionID)
+		}
+		nativeAPIError(c, err)
+		return
+	}
+
 	var out service.NativeTurn
-	var firstTokenMs int64
+	timing := nativeStreamTiming{started: started}
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	var ran bool
+	var ready, toolID string
+	var wire *nativeOutput
+	var heartbeat *sseWriter
 	r, err := prepareNative(c, raw, endpoint, model)
 	var outputSchema *jsonschema.Schema
 	if err == nil {
 		outputSchema, err = prepareNativeJSONOutput(raw, endpoint, &r)
 	}
 	defer func() {
+		writeFailed := (wire != nil && wire.sseWriter.err != nil) || (heartbeat != nil && heartbeat.err != nil)
+		disconnected := stream && ran && (writeFailed || c.Request.Context().Err() != nil)
+		if disconnected && toolID != "" {
+			service.DefaultNativeManager().CancelUndeliveredTool(r.Owner, ready, toolID)
+		}
+		if disconnected && err == nil {
+			err = cancelledNativeStream()
+		}
+		if admission != nil {
+			var failure *service.NativeError
+			if err != nil && !errors.As(err, &failure) {
+				failure = &service.NativeError{Status: 502, Code: "native_upstream_error"}
+			}
+			admission.finish(out, failure, ran, time.Now())
+		}
 		c.Set("api_logged", true)
-		logNative(c, raw, endpoint, model, stream, r, out, err, started, firstTokenMs)
+		logNative(c, raw, endpoint, model, stream, r, out, err, timing)
 	}()
 	if err != nil {
 		err = &service.NativeError{Status: 400, Code: "invalid_request_error", Message: err.Error()}
@@ -111,50 +155,80 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	if outputSchema != nil {
 		c.Header("X-Structured-Output", "validated-tool")
 	}
-	var wire *nativeOutput
 	var metadata map[string]json.RawMessage
 	var emit func(service.NativeEvent)
+	startOutput := func() {
+		wire = newNativeOutput(c, endpoint, model, metadata)
+		wire.timing = &timing
+	}
 	if stream {
 		// Start lazily so early validation/upstream failures retain HTTP status.
 		internalBlocks := map[int]bool{}
 		emit = func(e service.NativeEvent) {
-			if outputSchema != nil {
-				return // Publish this response only after validating the whole JSON object.
-			}
 			if e.Type == "ready" {
+				ready = e.SessionID
+				if admission != nil {
+					admission.ready(ready)
+				}
+				if outputSchema != nil {
+					return
+				}
 				c.Header("X-Native-Session-ID", e.SessionID)
 				if len(e.OmittedTools) > 0 {
 					c.Header("X-Native-Tools-Omitted", strings.Join(e.OmittedTools, ", "))
 				}
 				return
 			}
+			timing.mark(&timing.firstUpstream)
+			if outputSchema != nil {
+				return // Publish this response only after validating the whole JSON object.
+			}
 			if e.Type == "metadata" {
 				metadata = e.Metadata
 				return
 			}
-			// Hidden web search/sandbox progress is not a public API event. Do
-			// not commit HTTP 200 or record first-token latency for it.
+			// Hidden web search/sandbox progress is not a public API event.
 			if e.Type == "start" {
 				internalBlocks[e.Index] = e.Block.WebInternal
+				if !e.Block.WebInternal && e.Block.Type == "tool_use" {
+					toolID = e.Block.ID
+				}
 			}
 			if internalBlocks[e.Index] {
 				return
 			}
 			if wire == nil {
-				firstTokenMs = max(1, time.Since(started).Milliseconds())
-				wire = newNativeOutput(c, endpoint, model, metadata)
+				startOutput()
 			}
 			wire.event(e)
+			if wire.sseWriter.err != nil {
+				cancel()
+			}
 		}
 	}
+	ran = true
 	if stream {
-		out, err = runNativeWithHeartbeat(c.Request.Context(), r, emit, func() {
-			newSSE(c)
-			_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
-			c.Writer.Flush()
+		out, err = runNativeWithHeartbeat(ctx, r, emit, func() {
+			if wire != nil {
+				heartbeat = wire.sseWriter
+			} else if heartbeat == nil {
+				heartbeat = newSSE(c)
+				heartbeat.writeTimeout = nativeStreamWriteTimeout
+			}
+			heartbeat.frame(": ping\n\n")
+			if heartbeat.err != nil {
+				cancel()
+			}
 		})
 	} else {
-		out, err = runNative(c.Request.Context(), r, nil)
+		if admission != nil {
+			emit = func(e service.NativeEvent) {
+				if e.Type == "ready" {
+					admission.ready(e.SessionID)
+				}
+			}
+		}
+		out, err = runNative(ctx, r, emit)
 	}
 	if wire == nil && outputSchema == nil && out.SessionID != "" {
 		c.Header("X-Native-Session-ID", out.SessionID)
@@ -175,11 +249,20 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 	}
 	if err != nil {
+		var limit *service.NativeError
+		if stream && timing.firstUpstream != 0 && errors.As(err, &limit) && limit.Code == "upstream_rate_limited" {
+			terminal := *limit
+			terminal.NoRetry = true
+			err = &terminal
+		}
+		if stream && ctx.Err() != nil {
+			return
+		}
 		if wire == nil && !c.Writer.Written() {
 			nativeAPIError(c, err)
 		} else {
 			if wire == nil {
-				wire = newNativeOutput(c, endpoint, model, metadata)
+				startOutput()
 			}
 			wire.fail(err)
 		}
@@ -187,8 +270,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if stream {
 		if wire == nil {
-			firstTokenMs = max(1, time.Since(started).Milliseconds())
-			wire = newNativeOutput(c, endpoint, model)
+			startOutput()
 		}
 		if outputSchema != nil {
 			wire.completeText(out.Blocks[0])
@@ -199,7 +281,13 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
 }
 
-var nativeHeartbeatInterval = 15 * time.Second
+var nativeHeartbeatInterval = 10 * time.Second
+
+const nativeStreamWriteTimeout = 10 * time.Second
+
+func cancelledNativeStream() *service.NativeError {
+	return &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client disconnected while receiving the native stream"}
+}
 
 // Only the HTTP handler goroutine writes to Gin. Slow initialization and long
 // thinking phases still send heartbeats; fast failures keep their HTTP status.
@@ -245,19 +333,49 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 			emit(e.event)
 			close(e.consumed)
 		case v := <-done:
+			if ctx.Err() != nil && v.err == nil {
+				return v.out, cancelledNativeStream()
+			}
 			return v.out, v.err
 		case <-ticker.C:
 			heartbeat()
 		case <-ctx.Done():
-			return correlation, &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client cancelled the request"}
+			return correlation, cancelledNativeStream()
 		}
 	}
 }
 
-func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream bool, r service.NativeRequest, out service.NativeTurn, err error, started time.Time, firstTokenMs int64) {
+type nativeStreamTiming struct {
+	started                                             time.Time
+	firstUpstream, firstReasoning, firstText, firstTool int64
+}
+
+func (t *nativeStreamTiming) mark(value *int64) {
+	if *value == 0 {
+		*value = max(1, time.Since(t.started).Milliseconds())
+	}
+}
+
+func (t nativeStreamTiming) firstVisible() int64 {
+	var first int64
+	for _, value := range []int64{t.firstReasoning, t.firstText, t.firstTool} {
+		if value != 0 && (first == 0 || value < first) {
+			first = value
+		}
+	}
+	return first
+}
+
+func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream bool, r service.NativeRequest, out service.NativeTurn, err error, timing nativeStreamTiming) {
 	u := nativeUsage(r, out)
 	requestID := c.GetString("request_id")
-	entry := repository.APILog{Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200, DurationMs: time.Since(started).Milliseconds(), FirstTokenMs: firstTokenMs, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens}
+	firstTokenMs := timing.firstVisible()
+	entry := repository.APILog{
+		Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200,
+		DurationMs: time.Since(timing.started).Milliseconds(), FirstTokenMs: firstTokenMs,
+		FirstUpstreamMs: timing.firstUpstream, FirstReasoningMs: timing.firstReasoning, FirstTextMs: timing.firstText, FirstToolMs: timing.firstTool,
+		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens,
+	}
 	entry.RequestID = requestID
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
@@ -292,7 +410,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
 	repository.InsertAPILog(entry)
-	if saveErr := repository.InsertUsage(repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u}); saveErr != nil {
+	if saveErr := repository.InsertUsage(repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u}); saveErr != nil {
 		slog.Error("[用量统计] 数据库写入失败", "request_id", c.GetString("request_id"))
 	}
 }
@@ -387,6 +505,8 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 }
 
 type nativeOutput struct {
+	*sseWriter
+	timing              *nativeStreamTiming
 	metadata            map[string]json.RawMessage
 	endpoint, model, id string
 	created             int64
@@ -400,18 +520,21 @@ type nativeOutput struct {
 	argumentsSent       map[int]bool
 	messageIndexes      map[int]int
 	serverItems         map[string]int
+	reasoning           map[int]*strings.Builder
 	requestID           string
 }
 
 func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[string]json.RawMessage) *nativeOutput {
-	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, messageIndexes: map[int]int{}, serverItems: map[string]int{}}
+	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, messageIndexes: map[int]int{}, serverItems: map[string]int{}, reasoning: map[int]*strings.Builder{}}
+	n.sseWriter = newSSE(c)
+	n.sseWriter.writeTimeout = nativeStreamWriteTimeout
 	n.requestID = c.GetString("request_id")
 	if len(metadata) > 0 {
 		n.metadata = metadata[0]
 	}
 	switch endpoint {
 	case "messages":
-		n.message = &messageStream{newSSE(c), -1}
+		n.message = &messageStream{n.sseWriter, -1}
 		msg := gin.H{"id": "msg_" + n.id, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": gin.H{"input_tokens": 0, "output_tokens": 0}}
 		if len(metadata) > 0 {
 			for key, value := range metadata[0] {
@@ -420,10 +543,10 @@ func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[str
 		}
 		n.message.event("message_start", gin.H{"type": "message_start", "message": msg})
 	case "chat/completions":
-		n.chat = newChatStream(c, model)
+		n.chat = &chatStream{n.sseWriter, "chatcmpl-" + n.id, model, n.created}
 		n.chat.send(gin.H{"role": "assistant"}, nil)
 	default:
-		n.response = newResponseStream(c)
+		n.response = &responseStream{sseWriter: n.sseWriter}
 		obj := responseObject("resp_"+n.id, model, "in_progress", "", n.created)
 		obj["output"] = []any{}
 		n.response.emit("response.created", gin.H{"response": obj})
@@ -439,6 +562,17 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 	b := n.blocks[e.Index]
 	if b.WebInternal {
 		return
+	}
+	if n.timing != nil {
+		if b.Type == "text" && (e.Type == "start" && b.Text != "" || e.Delta["type"] == "text_delta" && strValue(e.Delta["text"]) != "") {
+			n.timing.mark(&n.timing.firstText)
+		}
+		switch b.Type {
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			if e.Type == "start" {
+				n.timing.mark(&n.timing.firstTool)
+			}
+		}
 	}
 	if n.message != nil {
 		n.messageEvent(e, b)
@@ -560,6 +694,9 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 func strValue(v any) string { s, _ := v.(string); return s }
 
 func (n *nativeOutput) completeText(b service.NativeBlock) {
+	if n.timing != nil && b.Text != "" {
+		n.timing.mark(&n.timing.firstText)
+	}
 	n.event(service.NativeEvent{Type: "start", Block: service.NativeBlock{Type: "text"}})
 	for text := b.Text; text != ""; {
 		end := min(len(text), 16<<10)

@@ -49,4 +49,4 @@
 
 本次临时 Go 测试、Python 联测脚本、模拟进程、下载的连接器、跨平台测试二进制、临时 SQLite/日志及 `.tunnel-work` 目录均在验收后删除；已有测试、历史源码包和历史记录保留。
 
-`scripts/verify_ingress.py` 是随项目交付的部署验收工具，不是临时测试产物。详细设置见 [Cloudflare Tunnel 部署](DEPLOY_CLOUDFLARE_TUNNEL.md)。
+此版本曾附带部署入口探测脚本。当前部署验收改用普通 HTTP 请求。[Cloudflare Tunnel 部署](DEPLOY_CLOUDFLARE_TUNNEL.md)

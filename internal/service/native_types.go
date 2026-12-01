@@ -125,20 +125,22 @@ type NativeEvent struct {
 	Index          int
 	Block          NativeBlock
 	Delta          map[string]any
+	Progress       string // Public website summary, separate from signed thinking.
 	Metadata       map[string]json.RawMessage
 }
 
 type NativeTurn struct {
-	SessionID      string
-	ConversationID string
-	Account        string
-	Blocks         []NativeBlock
-	StopReason     string
-	StopSequence   *string
-	Metadata       map[string]json.RawMessage
-	Usage          map[string]json.RawMessage
-	OmittedTools   []string
-	managedToolRan bool
+	SessionID         string
+	ConversationID    string
+	Account           string
+	Blocks            []NativeBlock
+	StopReason        string
+	StopSequence      *string
+	Metadata          map[string]json.RawMessage
+	Usage             map[string]json.RawMessage
+	OmittedTools      []string
+	managedToolRan    bool
+	generationStarted bool
 }
 
 type NativeError struct {

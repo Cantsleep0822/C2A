@@ -521,7 +521,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded") {
 			return previousOut, previousErr
 		}
-		if err == nil || attempt >= retries || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
+		if err == nil || attempt >= retries || out.generationStarted || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
 			return out, err
 		}
 		var ne *NativeError
@@ -834,6 +834,15 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if errors.As(err, &rejection) && rejection.Code == "upstream_rate_limited" && m.canFork(s) && len(s.metadata["container"]) == 0 && !r.Continue && ctx.Err() == nil {
 				m.cooldownAfter(s, rejection)
 				s.stream, err = m.forkCompletion(streamCtx, s, completed, r, rejection)
+			} else if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.completionID != "" &&
+				rejection != nil && (rejection.Code == "upstream_connection_error" || rejection.Code == "native_protocol_error") && ctx.Err() == nil {
+				// An unanswered POST may have opened a generation. Drop will
+				// try its scoped stop; the normal retry loop must not open a second one.
+				err = &NativeError{
+					Status: 422, Code: "native_completion_unconfirmed", NoRetry: true,
+					Message:   "Claude.ai did not confirm this completion. Its generation may already have started; the gateway is closing the original request.",
+					CauseCode: rejection.Code, CauseStatus: rejection.Status,
+				}
 			}
 		}
 		out.Account = s.account
@@ -1001,6 +1010,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				return out, failure
 			case "message_start":
+				out.generationStarted = true
 				if e.Message.UUID != "" {
 					s.parent = e.Message.UUID
 					s.parentKnown = true
@@ -1135,6 +1145,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				}
 				if delta == nil {
 					kind, _ := e.Delta["type"].(string)
+					if kind == "thinking_summary_delta" && emit != nil && !b.WebInternal {
+						if text := summaryText(e.Delta["summary"]); text != "" {
+							emit(NativeEvent{Type: "thinking_progress", Index: i, Progress: text})
+						}
+					}
 					label := protocolLabel(kind)
 					if kind != "thinking_summary_delta" && !ignored[label] {
 						slog.Debug("[native] ignored web display delta", "delta_type", label, "block_type", protocolLabel(b.Type), "index", e.Index)
@@ -1248,6 +1263,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 				}
 				if b.Type == "tool_use" {
+					if ctx.Err() != nil {
+						return out, nativeError(499, "request_cancelled", "Client disconnected during tool delivery")
+					}
 					out.StopReason = "tool_use"
 					return out, nil
 				}
@@ -1444,6 +1462,25 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 		}
 	}()
 	return out
+}
+
+// CancelUndeliveredTool closes only the completion that is still waiting for
+// this call. A tool result already being submitted owns the session instead.
+func (m *NativeManager) CancelUndeliveredTool(owner, id, callID string) {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil || s.owner != owner || !s.mu.TryLock() {
+		return
+	}
+	defer s.mu.Unlock()
+	if s.closed || !s.pending[callID] {
+		return
+	}
+	m.rememberFailure(s, closedToolStreamFailure(&NativeError{
+		Status: 409, Code: "native_tool_delivery_interrupted", Message: "The client connection closed during tool delivery",
+	}), "tool_use")
+	m.drop(s)
 }
 
 func (m *NativeManager) Cancel(owner, id string) error {

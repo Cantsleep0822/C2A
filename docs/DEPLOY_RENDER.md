@@ -97,7 +97,7 @@ Render 部署成功后，返回 Cloudflare 的该隧道，添加 **Published app
 - API 客户端无法完成浏览器 Managed Challenge 或交互式 Access 登录。若配置了这些策略，需要给机器客户端使用适合的规则或 Access service token。
 - 普通 **Bot Fight Mode 不支持 WAF Skip**，不能仅添加一条 Skip 就认为问题已解决；按官方限制选择适合该 API 域名的配置。
 - API、管理与健康路径不要套用 Cache Everything、强制 Edge TTL 等覆盖源站的缓存规则。API 路径应绕过缓存。
-- 项目 SSE 已设置 `no-transform` / `X-Accel-Buffering: no`，原生 API 保留 15 秒心跳。长生成使用 `stream=true`；非流式请求仍受 Cloudflare 读取超时限制。
+- 项目 SSE 已设置 `no-transform` / `X-Accel-Buffering: no`，原生 API 每 10 秒发送心跳。长生成使用 `stream=true`；非流式请求仍受 Cloudflare 读取超时限制。
 
 这些设置在你的 Cloudflare 账户中生效，代码更新不会自动修改 DNS、WAF 或 Access。
 
@@ -115,44 +115,22 @@ Render 部署成功后，返回 Cloudflare 的该隧道，添加 **Published app
 | --- | --- |
 | Claude Code `ANTHROPIC_BASE_URL` | `https://api.example.com` |
 | OpenAI 兼容客户端 Base URL | 通常为 `https://api.example.com/v1`，按客户端是否自动追加 `/v1` 确认 |
-| 本项目验收脚本 `GATEWAY_BASE_URL` | `https://api.example.com`，不加 `/v1` |
 
 客户端使用网关 API 密钥，不是 Cloudflare 令牌、Turso 令牌或 Claude sessionKey。升级后强制刷新后台页面，并在 Claude Code 新建会话；重启前的内存工具连接不能由 Turso 恢复。
 
 ## 7. 先验证入口，再验证模型和工具闭环
 
-在本机设置以下环境变量。`GATEWAY_API_KEY` 是网关 API 密钥，**不是 sessionKey**。Python 3 标准库即可运行脚本，无需安装包。
+在 PowerShell 中向部署地址发送空消息。使用后台创建的网关 API 密钥。
 
 ```powershell
 $env:GATEWAY_BASE_URL = 'https://api.example.com'
 $env:GATEWAY_API_KEY = '从后台创建的 API 密钥'
-python scripts/verify_ingress.py
-python scripts/verify_ingress.py --compare-url https://你的服务.onrender.com
+curl.exe -si -H "X-API-Key: $env:GATEWAY_API_KEY" -H "Content-Type: application/json" --data-raw '{"model":"ingress-validation","messages":[]}' "$env:GATEWAY_BASE_URL/v1/messages"
 ```
 
-入口脚本刻意发送空 `messages`，期望 **HTTP 400 + JSON + 应用请求 ID + messages 为空的校验错误**，此时输出 `status: ok`。这证明校验请求到达了 Go 应用，**不会调用模型**。`comparison` 是同样请求在原 Render 入口的结果；退出码由主目标是否通过决定。
+预期是 HTTP 400、包含空 `messages` 校验错误的 JSON 和 `X-Request-ID`。网关在调用模型之前完成这个检查。可以将地址换成 Render 公网入口执行相同请求，对比两侧返回。
 
-要比对可能误拦的 system/tools 内容，可以使用本地原请求 JSON：
-
-```powershell
-python scripts/verify_ingress.py --endpoint /v1/chat/completions --payload 请求.json --compare-url https://你的服务.onrender.com
-```
-
-脚本不修改文件、不打印正文/令牌、不跟随重定向。它会移除 messages，因此不是原请求的逐字重放，也不能覆盖仅由 messages 内容触发的规则；后续仍需重试实际误拦请求。只向你管理的域名发送原请求内容。
-
-入口正常后，从 `/v1/models` 选择当前账号可用的模型，执行会真实调用模型的闭环验收：
-
-```powershell
-$env:GATEWAY_MODEL = '从 /v1/models 选择的模型 ID'
-python scripts/verify_native.py
-python scripts/verify_native.py --stream
-```
-
-脚本注册一个自定义 `echo_nonce` 工具，要求模型调用，返回随机工具结果，然后检查模型是否使用该结果。它会验证 `X-Tool-Protocol: native-web`、工具名、调用 ID 和结果续接，并在结束时释放会话；不会打印密钥。最多接受四轮工具调用。
-
-第一条检查非流式接口，第二条检查 SSE 分片和结果续接。随后在真实客户端重试此前被 WAF 拦截的请求。
-
-测试失败会返回非零退出码和简短错误。HTTP 403/429 可能来自账号权限或额度；`native_upstream_rejected` 可能说明当前网页接口不接受此工具协议；`native_session_lost` 表示原连接已失效。此版本不会用文本工具协议掩盖失败。
+入口正常后，从 `/v1/models` 选择模型，在真实客户端发一次无副作用的工具请求。核对 `X-Tool-Protocol: native-web`，使用原调用 ID 提交实际工具结果，确认同一会话返回最终正文。流式请求还应检查进度事件和结束事件。遇到 403、429 或 `native_session_lost` 时，用应用请求 ID 对照后台错误及原会话。
 
 ## 8. 常见故障与回滚
 
@@ -161,7 +139,7 @@ python scripts/verify_native.py --stream
 | Tunnel 未连接 / 1033 | 核对运行令牌、Render 日志、连接器状态及出口 TCP 7844；变更令牌后重新部署 |
 | Tunnel Healthy，但访问域名 502 | 检查 HTTP Service URL、实际 PORT 和监听地址；不要回源 Render 公网域名或本地 HTTPS |
 | 403 HTML，无应用请求 ID | 检查当前域名的 WAF/Bot/Access Security Events；`CF-Ray` 用于关联事件，不能单凭它判断是哪一层拦截 |
-| 302 / Access 登录页 | 机器客户端不满足 Access 策略；入口脚本会阻止跳转 |
+| 302 / Access 登录页 | 核对机器客户端是否满足 Access 策略 |
 | JSON 错误且有应用请求 ID | 请求已经进入应用，按网关鉴权、Turso、Claude 出口或原生协议错误排查 |
 | `/readyz` 503、`component=tunnel` | 连接器尚未连接；`/healthz` 仍可正常，等待重连或检查日志 |
 | `/readyz` 503、`component=database` | 检查 Turso URL、令牌和网络 |
@@ -206,7 +184,7 @@ go run ./cmd/server
 
 本地自动测试覆盖三个 API 的 JSON/SSE、官方 SDK 解析、工具参数完整性、结果续接、账号和 API 密钥隔离、过期与取消、真实 HTTP 连接上的工具回传，以及 libSQL HTTP 驱动和 GORM 的建表/事务/日期/JSON 序列化。本地数据库协议测试使用 SQLite 实现的测试服务器，**不代表已连通 Turso Cloud**。
 
-部署后可执行 `python scripts/verify_server_tools.py` 和 `python scripts/verify_server_tools.py --stream`，分别验收搜索、抓取和代码执行。脚本逐项检查上游结构化调用与结果，不会把接受工具配置或生成普通文字当成执行成功。
+部署后可以分别验收搜索、抓取和代码执行。成功以匹配的上游结构化调用与结果为准，参见 [工具能力和事件](NATIVE_TOOLS.md)。
 
 Docker 守护进程在本机不可用，因此容器运行未测试；已提供 Linux 无 CGO 构建与 CI 工作流。真实 Claude 免费账号、Render 出口网络和 Turso Cloud 由你部署后验收。
 

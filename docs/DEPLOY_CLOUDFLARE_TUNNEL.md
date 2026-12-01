@@ -58,7 +58,7 @@ Docker Compose 已转发上述 token、token-file、protocol 及 `WEB_UC_HOST`�
 
 API 客户端无法完成交互式 Managed Challenge 或 Access 登录页面。若你为域名启用了这些规则，需给机器客户端配置适合的规则或 Access service token。普通 Bot Fight Mode 不支持 WAF Skip 规则；不要误以为新增 Skip 后必然放行，应按 Cloudflare 官方说明选择适合该 API 的配置。
 
-API、管理接口、健康检查禁止缓存；Messages、Chat、Responses、镜像 SSE 和账号导入流包含 `no-transform` / `X-Accel-Buffering: no`，原生 API 保留 15 秒心跳。域名侧不要用 Cache Everything / Edge TTL 等规则覆盖这些源站指令，API 路径应绕过缓存。长生成建议使用 `stream=true`；非流式请求仍受 Cloudflare 读取超时约束，不能通过设置本地超时解除。
+API、管理接口、健康检查禁止缓存；Messages、Chat、Responses、镜像 SSE 和账号导入流包含 `no-transform` / `X-Accel-Buffering: no`，原生 API 每 10 秒发送心跳。域名侧不要用 Cache Everything / Edge TTL 等规则覆盖这些源站指令，API 路径应绕过缓存。长生成建议使用 `stream=true`；非流式请求仍受 Cloudflare 读取超时约束，不能通过设置本地超时解除。
 
 ## 诊断与验收
 
@@ -66,33 +66,14 @@ API、管理接口、健康检查禁止缓存；Messages、Chat、Responses、�
 
 “隧道已连接”仅说明至少有一条 Cloudflare 连接。域名路由、DNS、TLS、WAF、Access 必须通过公网入口另行验证。认证诊断接口不返回令牌；公开就绪接口也不暴露连接器配置。
 
-使用 Python 3 标准库先检查入口，无需 Claude sessionKey 或调用模型：
-
-```powershell
-$env:GATEWAY_BASE_URL = 'https://api.example.com'
-$env:GATEWAY_API_KEY = '后台创建的网关 API 密钥'
-python scripts/verify_ingress.py
-python scripts/verify_ingress.py --compare-url https://你的服务.onrender.com
-```
-
-成功判据是 **HTTP 400 + JSON + 应用请求 ID + messages 为空的本地校验错误**。脚本强制 `messages=[]`，两个支持的接口都会在联系上游前拒绝请求。400 在此是刻意期望的结果，不表示实际生成已经验收。
-
-如需比较会被误拦的 system/tools 内容，可提供本地原请求 JSON：
-
-```powershell
-python scripts/verify_ingress.py --endpoint /v1/chat/completions --payload 请求.json --compare-url https://你的服务.onrender.com
-```
-
-脚本保留其他字段，替换 messages 并关闭 stream，不打印正文/密钥/完整 URL，不跟随跳转；可能被拒绝的请求体最多读取 64 KiB。参数文件只读取、不改写。**messages 内容会被移除，所以这不是原请求的逐字复现，也不能覆盖只由 messages 内容触发的 WAF 规则。** 原请求文件可能含敏感内容，仅对你管理的目标域名使用。脚本返回码只取决于主目标是否通过；比较入口失败仍会显示其分类。
-
-入口通过后运行现有 `python scripts/verify_native.py`、`python scripts/verify_native.py --stream`，并重试此前误拦的实际请求。这些闭环脚本会真实调用账号，用于检验模型、工具续接和 SSE。
+分别向隧道域名和 Render 公网入口发送空消息请求。收到 HTTP 400、JSON 校验错误和应用请求 ID，表示请求已到达网关。入口通过后，使用真实客户端验证模型、工具回执和 SSE，再对照此前误拦的请求。[入口与工具闭环验收](DEPLOY_RENDER.md#7-先验证入口再验证模型和工具闭环)
 
 | 现象 | 检查重点 |
 | --- | --- |
 | Tunnel 未连接 / 1033 | 令牌是否有效、部署日志、出口 7844、连接器是否存活 |
 | Tunnel 已连接，域名 502 | Service URL、HTTP/HTTPS、PORT、WEB_HOST 是否监听 loopback 或 0.0.0.0 |
 | 403 HTML，无应用请求 ID | 当前入口的 WAF、Bot、Access；CF-Ray 可帮助定位，但单凭此头不能判定是哪一层 |
-| 302 / Access 登录页 | 机器客户端没有满足 Access 策略；脚本会阻止跳转 |
+| 302 / Access 登录页 | 核对机器客户端是否满足 Access 策略 |
 | JSON 错误且有应用请求 ID | 请求已到应用；按认证、Turso、账号、Claude 出口或协议日志排查 |
 | SSE 最后一次性出现 | 缓存/压缩/缓冲规则、是否使用流式客户端读取 |
 

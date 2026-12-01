@@ -64,7 +64,7 @@ GitHub 图标使用[官方品牌资源](https://brand.github.com/foundations/log
 
 账号列表、详情和号池卡片显示最近记录的 5 小时、7 天已用比例及重置时间，时间按浏览器所在时区展示。数据来自对话的 `message_limit` 事件，通过本服务的 API 或官网镜像发送对话时采集，不额外发送消息查询额度。刷新列表只能读取最近记录；从未收到用量事件时显示“暂无记录”，超过重置时间后保留原值并提示待更新。
 
-字段依据 2026-10-29 用户从 `POST /api/organizations/{组织}/chat_conversations/{会话}/completion` 捕获的[真实响应](../internal/service/testdata/message_limit.json)：读取 `message_limit.windows` 中的 `utilization`（0.16 表示已用 16%）和 `resets_at`（Unix 秒）。这份响应的顶层 `resetsAt` 为 `null`，不用于重置时间展示。
+2026-10-29 用户捕获的真实 completion 响应在 `message_limit.windows` 内提供 `utilization`（0.16 表示已用 16%）和 `resets_at`（Unix 秒）。该响应的顶层 `resetsAt` 为 `null`。
 
 已有数据库可在升级启动前执行一次迁移：
 
@@ -76,7 +76,7 @@ sqlite3 data/app.db < migrations/20261029_add_account_usage.sql
 
 ## Token 用量记录
 
-2026-10-29 实测普通对话、启用思考模式的对话及会话详情，均未返回输入、输出、缓存或思考 Token 计数。保留的[真实对话流](../internal/service/testdata/completion.sse)包含模型、文本事件、额度窗口和结束事件，不能从额度百分比反推 Token 数。
+2026-10-29 实测普通对话、启用思考模式的对话及会话详情，均未返回输入、输出、缓存或思考 Token 计数。当时采集的流包含模型、文本事件、额度窗口和结束事件。
 
 新增记录使用 `tiktoken-go/tokenizer` 的 `cl100k_base` 参考词表估算文本，不再按 UTF-8 字节数除以 4。该词表属于 OpenAI，不能保证比字节估算更接近当前 Claude 的真实用量；[Anthropic 公开的旧分词器](https://github.com/anthropics/anthropic-tokenizer-typescript)也明确不适用于 Claude 3 及更新模型。只有实际模型返回的用量才能作为计费依据，不以本地分词结果冒充官方统计。
 
@@ -126,7 +126,7 @@ sk-ant-sid01-yyyyyyyy
 
 ### 支持的模型
 
-`GET /v1/models` 汇总可用账号当前套餐支持的模型。Claude.ai `GET /api/account` 的 `memberships[].organization.claude_ai_bootstrap_models_config` 是通用目录，不能直接当成账号权限：过滤 `inactive: true` 后，还需结合 `analytics_subscription_plan` 筛选。Free 仅保留 Sonnet、Haiku，Opus、Fable 属于付费套餐，依据 [Claude 官方套餐说明](https://academy.claude.com/tutorials/choosing-the-right-claude-model)。仅为 `paprika_modes` 包含 `extended` 的模型提供 `-thinking` 版本。字段依据 2026-10-29 捕获的 [Free 账号真实响应](../internal/service/testdata/account_models.json)。
+`GET /v1/models` 汇总可用账号当前套餐支持的模型。Claude.ai `GET /api/account` 的 `memberships[].organization.claude_ai_bootstrap_models_config` 是通用目录，不能直接当成账号权限：过滤 `inactive: true` 后，还需结合 `analytics_subscription_plan` 筛选。Free 仅保留 Sonnet、Haiku，Opus、Fable 属于付费套餐，依据 [Claude 官方套餐说明](https://academy.claude.com/tutorials/choosing-the-right-claude-model)。仅为 `paprika_modes` 包含 `extended` 的模型提供 `-thinking` 版本。相关字段在 2026-10-29 的 Free 账号响应中观测到。
 
 导入账号、手动刷新账号和定期巡检都会同步套餐和模型目录。升级后先刷新已有账号；没有套餐或模型记录时返回空列表，不使用旧名单兜底。账号页、在线测试、`/v1/models` 和账号调度共用套餐筛选规则；实际调用仍受账号当前额度及组织权限限制。
 

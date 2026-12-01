@@ -982,6 +982,8 @@ async function loadLogs() {
         const output = l.output_tokens + (l.thinking_tokens ?? 0);
         const hasUsage = l.success || l.input_tokens > 0 || output > 0;
         const firstTone = l.first_token_ms === 0 ? "muted" : l.first_token_ms <= 3000 ? "ok" : l.first_token_ms <= 10000 ? "warn" : "err";
+        const firstLabel = l.first_upstream_ms ? "首次输出" : "首字";
+        const outcome = logOutcome(l);
         const durationTone = l.duration_ms === 0 ? "muted" : l.duration_ms <= 30000 ? "ok" : l.duration_ms <= 60000 ? "warn" : "err";
         return `<tr data-log-id="${l.id}" class="${l.success ? "" : "log-failed"}">
         <td><input class="log-check" type="checkbox" value="${l.id}" aria-label="选择日志 ${l.id}"></td>
@@ -990,9 +992,9 @@ async function loadLogs() {
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
         <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
         <td class="log-tps">${l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
-        <td class="log-status-col"><span class="log-status ${l.success ? "ok" : "err"}">${l.success ? "成功" : "失败"}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
+        <td class="log-status-col"><span class="log-status ${l.success ? "ok" : "err"}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
         <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
-        <td class="log-performance"><span class="log-latency ${firstTone}"><small>首字</small><b>${fmtSeconds(l.first_token_ms)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
+        <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(l.first_token_ms)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
         <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(l.error)}">${l.error ? `<span class="log-error-preview">${esc(l.error)}</span>` : "查看详情"}</button></td>
       </tr>`;
       })
@@ -1052,12 +1054,14 @@ async function showLogDetail(id) {
         <div class="log-meta-item"><small>请求</small><b>${esc(l.endpoint)}</b><span class="model-icon-label">${esc(l.model || "—")}</span></div>
         ${logMeta("账号", l.account || "—")}
         ${logMeta("请求 ID", l.request_id || "—")}
+        ${l.original_request_id ? logMeta("原请求 ID", l.original_request_id) : ""}
 		${l.native_session_id ? logMeta("工具会话 ID", l.native_session_id) : ""}
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
-        ${logMeta("结果", `${l.success ? "成功" : "失败"} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
-        ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} 首字`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
+        ${logMeta("结果", `${logOutcome(l)} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
+        ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} ${l.first_upstream_ms ? "首次输出" : "首字"}`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
+        ${l.first_upstream_ms ? logMeta("流式进度", `上游 ${fmtSeconds(l.first_upstream_ms)} · 思考 ${fmtSeconds(l.first_reasoning_ms)}`, `正文 ${fmtSeconds(l.first_text_ms)} · 工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
         ${logMeta("用量来源", "可见文本估算", "缓存用量未提供")}
       </div>
@@ -1069,6 +1073,11 @@ async function showLogDetail(id) {
   } catch (e) {
     showMsg("加载日志详情失败: " + e.message, "err");
   }
+}
+
+function logOutcome(log) {
+  if (!log.success) return "失败";
+  return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
 }
 
 function logMeta(label, value, sub = "") {

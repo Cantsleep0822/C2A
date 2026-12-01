@@ -9,30 +9,35 @@ import (
 
 // APILog 是 2api 调用日志。
 type APILog struct {
-	NativeSessionID string          `json:"native_session_id,omitempty"`
-	ConversationID  string          `json:"conversation_id,omitempty"`
-	StopReason      string          `json:"stop_reason,omitempty"`
-	RequestID       string          `json:"request_id" gorm:"index"`
-	ID              int64           `json:"id" gorm:"primaryKey"`
-	CreatedAt       string          `json:"created_at"`
-	Endpoint        string          `json:"endpoint"`
-	Method          string          `json:"method"`
-	Path            string          `json:"path"`
-	Source          string          `json:"source"`
-	Model           string          `json:"model"`
-	Account         string          `json:"account"`
-	Stream          bool            `json:"stream"`
-	Success         bool            `json:"success"`
-	StatusCode      int             `json:"status_code"`
-	InputTokens     int             `json:"input_tokens"`
-	OutputTokens    int             `json:"output_tokens"`
-	ThinkingTokens  *int            `json:"thinking_tokens"`
-	DurationMs      int64           `json:"duration_ms"`
-	FirstTokenMs    int64           `json:"first_token_ms"`
-	TPS             float64         `json:"tps"`
-	Error           string          `json:"error"`
-	Request         json.RawMessage `json:"request" gorm:"type:text;serializer:json"`
-	Response        string          `json:"response" gorm:"type:text"`
+	NativeSessionID   string          `json:"native_session_id,omitempty"`
+	ConversationID    string          `json:"conversation_id,omitempty"`
+	StopReason        string          `json:"stop_reason,omitempty"`
+	RequestID         string          `json:"request_id" gorm:"index"`
+	OriginalRequestID string          `json:"original_request_id,omitempty"`
+	ID                int64           `json:"id" gorm:"primaryKey"`
+	CreatedAt         string          `json:"created_at"`
+	Endpoint          string          `json:"endpoint"`
+	Method            string          `json:"method"`
+	Path              string          `json:"path"`
+	Source            string          `json:"source"`
+	Model             string          `json:"model"`
+	Account           string          `json:"account"`
+	Stream            bool            `json:"stream"`
+	Success           bool            `json:"success"`
+	StatusCode        int             `json:"status_code"`
+	InputTokens       int             `json:"input_tokens"`
+	OutputTokens      int             `json:"output_tokens"`
+	ThinkingTokens    *int            `json:"thinking_tokens"`
+	DurationMs        int64           `json:"duration_ms"`
+	FirstTokenMs      int64           `json:"first_token_ms"`
+	FirstUpstreamMs   int64           `json:"first_upstream_ms,omitempty"`
+	FirstReasoningMs  int64           `json:"first_reasoning_ms,omitempty"`
+	FirstTextMs       int64           `json:"first_text_ms,omitempty"`
+	FirstToolMs       int64           `json:"first_tool_ms,omitempty"`
+	TPS               float64         `json:"tps"`
+	Error             string          `json:"error"`
+	Request           json.RawMessage `json:"request" gorm:"type:text;serializer:json"`
+	Response          string          `json:"response" gorm:"type:text"`
 }
 
 func GetAPILog(id int64) (APILog, bool) {

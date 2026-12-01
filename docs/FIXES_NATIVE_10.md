@@ -55,7 +55,7 @@ native.9 已有的 Frame 头、健康探测、HEAD、翻译文件回退和只读
 - 连续 17 个工具名的结构化协议回归包括 Bash、Write、Read、Glob、Grep、Edit、NotebookEdit、Monitor、CronCreate/List/Delete、WebSearch、WebFetch、Agent、TaskStop、AskUserQuestion 与 Exa MCP；验证结果/错误标记和一条连接。它验证通用协议，不代表执行了这 17 种真实工具环境。
 - 验证无效 JSON/未知可执行增量不交付、失败原因租户隔离、迟到摘要、公开诊断过滤、SSE 错误关联、取消/过期/正常退出停止行为与停止 ID 精确关联。
 - 镜像测试覆盖公开资源 403/404 备用读取、HTML 拒绝、凭据剥离及私有/POST 不重试；余额接口验证 API 鉴权与明确 501。
-- 新版本 Windows / Linux amd64 使用 `CGO_ENABLED=0` 构建；Windows 在隔离 SQLite 目录做启动和路由验证，摘要为 `artifacts/startup-validation-native10.json`。
+- 新版本 Windows / Linux amd64 使用 `CGO_ENABLED=0` 构建，Windows 在隔离 SQLite 目录完成启动和路由验证。
 
 本地工作区没有 Git 元数据，也没有执行 Render 推送或部署。上述新增代码尚未在真实 Sonnet 5.5 xhigh 上线验收，不能将模拟测试当作生产成功。停止接口以本次读取的官方网页代码为依据，网络/权限失败仍可能使停止无法确认；强制进程退出、Render 休眠和重启也无法由 Turso 恢复已丢失的 SSE。
 

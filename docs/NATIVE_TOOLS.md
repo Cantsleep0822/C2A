@@ -146,15 +146,7 @@ Responses 工具定义示例：
 
 ## 逐项验收
 
-设置 `GATEWAY_BASE_URL`、`GATEWAY_API_KEY`、`GATEWAY_MODEL` 后运行：
-
-```sh
-python scripts/verify_server_tools.py
-python scripts/verify_server_tools.py --stream
-python scripts/verify_server_tools.py --tool code_execution --stream
-```
-
-脚本每项独立建立并释放会话，检查匹配的结构化调用与结果、工具错误和最终回答；代码执行还检查随机算式的预期值出现在真正的工具结果中。失败返回非零退出码。可用 `GATEWAY_WEB_SEARCH_TYPE`、`GATEWAY_WEB_FETCH_TYPE`、`GATEWAY_CODE_EXECUTION_TYPE` 选择待测版本。此脚本尚未针对真实免费账号运行。
+用真实客户端为每项工具独立发起请求，检查匹配的结构化调用、结果和最终回答。代码执行可用短算式核对真实工具结果。用原生调用 ID 关联工具调用及其结果。
 
 `GET /v1/native/capabilities` 返回这版网关的静态能力清单，需要网关 API 密钥。它不是账号权限探测接口。
 

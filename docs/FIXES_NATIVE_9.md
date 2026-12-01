@@ -47,7 +47,7 @@
 - 镜像测试覆盖 Frame/账号头、健康探测、静态资源访问边界、CDN 备用读取、HTML 假资源拒绝、翻译键冲突、错误状态保留、后台只读页鉴权/转义及固定日志账号。
 - 真实 libSQL Go 驱动连接本地 Hrana 协议模拟服务：注入 SELECT 503 后账号与密钥读取恢复；测试取消、永久错误不重试、持久化和序列化。没有连接独立 Turso Cloud 测试库。
 - `go vet ./...`、`node --check web/app.js`、原 Python 离线测试通过。Windows amd64 与 Linux amd64 使用 `CGO_ENABLED=0` 构建。
-- 新 Windows 二进制在隔离 SQLite 启动：健康/就绪、HEAD 首页、客户端健康探测、版本记录、API 鉴权、只读页面 Cookie 鉴权、嵌入 JS 及能力说明检查通过。摘要保存在 `artifacts/startup-validation-native9.json`。
+- 新 Windows 二进制在隔离 SQLite 启动，健康/就绪、HEAD 首页、客户端健康探测、版本记录、API 鉴权、只读页面 Cookie 鉴权、嵌入 JS 及能力说明检查通过。
 
 这些是本地代码及协议验证，不等同于新版本上线后的真实 Haiku xhigh 生成验收。线上调查使用的是 native.8。
 
@@ -59,7 +59,7 @@ Claude Code 的 auto-mode 分类器记录另有 HTTP 403：`CtoA: a web page, no
 
 部署后确认后台版本为 `v1.3.7-native.9`，强制刷新镜像，再新建 Claude Code 会话验证 Bash/Write/Read/Edit → Exa/WebSearch → 结果续接。优先从只读入口检查工具记录。已断开或等待四分钟后超时的旧流无法继续。
 
-可用原脚本 `python scripts/verify_native.py` 与 `--stream` 验证普通原生闭环；模型取实际 `/v1/models` 返回值。若仍出现镜像 completion 409，读取新日志中的账号、会话、`upstream_error`；若分类器仍出现 CtoA 403，则结合该代理的同时间日志定位。
+验证普通原生闭环时，模型取实际 `/v1/models` 返回值。若仍出现镜像 completion 409，读取新日志中的账号、会话、`upstream_error`。若分类器仍出现 CtoA 403，则结合该代理的同时间日志定位。[当前验收方法](DEPLOY_RENDER.md#7-先验证入口再验证模型和工具闭环)
 
 Render 免费服务的空闲休眠、部署重启和网络断开仍会终止内存流，Turso 无法持久化 TCP 连接；账号额度和网页私有协议变化也不由本次修改消除。[Render 免费服务限制](https://render.com/docs/free)
 

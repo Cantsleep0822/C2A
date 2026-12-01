@@ -1,6 +1,8 @@
 package adapter
 
 import (
+	"strings"
+
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -93,6 +95,9 @@ func (n *nativeOutput) messageEvent(e service.NativeEvent, b service.NativeBlock
 		if e.Type == "stop" && b.Signature != "" {
 			n.message.open(gin.H{"type": "thinking", "thinking": "", "signature": ""})
 			if b.Thinking != "" {
+				if n.timing != nil {
+					n.timing.mark(&n.timing.firstReasoning)
+				}
 				n.message.delta(gin.H{"type": "thinking_delta", "thinking": b.Thinking})
 			}
 			n.message.delta(gin.H{"type": "signature_delta", "signature": b.Signature})
@@ -140,29 +145,67 @@ func (n *nativeOutput) messageEvent(e service.NativeEvent, b service.NativeBlock
 }
 
 func (n *nativeOutput) reasoningEvent(e service.NativeEvent, b service.NativeBlock) {
-	if e.Type != "stop" || b.Type != "thinking" {
+	if b.Type != "thinking" {
 		return
 	}
-	text := b.ReasoningText()
+	switch e.Type {
+	case "start":
+		if b.Thinking == "" {
+			n.reasoningUpdate(e.Index, b.ReasoningText())
+		}
+	case "thinking_progress":
+		n.reasoningUpdate(e.Index, e.Progress)
+	case "stop":
+		if n.reasoning[e.Index] == nil {
+			n.reasoningUpdate(e.Index, b.ReasoningText())
+		}
+		n.finishReasoning(e.Index)
+	}
+}
+
+func (n *nativeOutput) reasoningUpdate(index int, text string) {
 	if text == "" {
 		return
 	}
+	if n.timing != nil {
+		n.timing.mark(&n.timing.firstReasoning)
+	}
+	progress := n.reasoning[index]
+	if progress == nil {
+		progress = &strings.Builder{}
+		n.reasoning[index] = progress
+		if n.response != nil {
+			idx := len(n.items)
+			item := gin.H{"id": "rs_" + shortID(), "type": "reasoning", "summary": []any{}}
+			n.items[index], n.toolIndexes[index] = item, idx
+			n.response.emit("response.output_item.added", gin.H{"output_index": idx, "item": item})
+			n.response.emit("response.reasoning_summary_part.added", gin.H{
+				"output_index": idx, "item_id": item["id"], "summary_index": 0,
+				"part": gin.H{"type": "summary_text", "text": ""},
+			})
+		}
+	} else {
+		text = "\n\n" + text
+	}
+	progress.WriteString(text)
 	if n.chat != nil {
 		n.chat.send(gin.H{"reasoning_content": text}, nil)
 		return
 	}
-	idx := len(n.items)
-	item := gin.H{"id": "rs_" + shortID(), "type": "reasoning", "summary": []any{}}
-	n.items[e.Index] = item
-	n.toolIndexes[e.Index] = idx
-	n.response.emit("response.output_item.added", gin.H{"output_index": idx, "item": item})
+	n.response.emit("response.reasoning_summary_text.delta", gin.H{
+		"output_index": n.toolIndexes[index], "item_id": n.items[index]["id"], "summary_index": 0, "delta": text,
+	})
+}
+
+func (n *nativeOutput) finishReasoning(index int) {
+	progress := n.reasoning[index]
+	delete(n.reasoning, index)
+	if progress == nil || n.response == nil {
+		return
+	}
+	text := progress.String()
+	idx, item := n.toolIndexes[index], n.items[index]
 	p := gin.H{"output_index": idx, "item_id": item["id"], "summary_index": 0}
-	p["part"] = gin.H{"type": "summary_text", "text": ""}
-	n.response.emit("response.reasoning_summary_part.added", p)
-	delete(p, "part")
-	p["delta"] = text
-	n.response.emit("response.reasoning_summary_text.delta", p)
-	delete(p, "delta")
 	p["text"] = text
 	n.response.emit("response.reasoning_summary_text.done", p)
 	delete(p, "text")

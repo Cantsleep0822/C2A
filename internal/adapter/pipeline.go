@@ -3,7 +3,6 @@ package adapter
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -241,26 +240,56 @@ func (f *outputFilter) push(text string, final bool) string {
 }
 
 type sseWriter struct {
-	w       gin.ResponseWriter
-	flusher http.Flusher
+	w            gin.ResponseWriter
+	controller   *http.ResponseController
+	writeTimeout time.Duration
+	err          error
 }
 
 func newSSE(c *gin.Context) *sseWriter {
 	h := c.Writer.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache, no-store, no-transform")
-	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
-	flusher, _ := c.Writer.(http.Flusher)
-	return &sseWriter{c.Writer, flusher}
+	var writer http.ResponseWriter = c.Writer
+	// Gin's Flush discards the connection error. Write through Gin for
+	// accounting, then flush the underlying HTTP connection.
+	for {
+		wrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		writer = wrapper.Unwrap()
+	}
+	return &sseWriter{w: c.Writer, controller: http.NewResponseController(writer)}
 }
 
 func (s *sseWriter) write(prefix string, payload any) {
-	b, _ := json.Marshal(payload)
-	fmt.Fprintf(s.w, "%s%s\n\n", prefix, b)
-	if s.flusher != nil {
-		s.flusher.Flush()
+	if s.err != nil {
+		return
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		s.err = err
+		return
+	}
+	s.frame(prefix + string(b) + "\n\n")
+}
+
+func (s *sseWriter) frame(frame string) {
+	if s.err != nil {
+		return
+	}
+	if s.writeTimeout != 0 && s.controller.SetWriteDeadline(time.Now().Add(s.writeTimeout)) == nil {
+		defer s.controller.SetWriteDeadline(time.Time{})
+	}
+	_, s.err = s.w.WriteString(frame)
+	if s.err == nil {
+		s.err = s.controller.Flush()
+		if errors.Is(s.err, http.ErrNotSupported) {
+			s.err = nil
+		}
 	}
 }
 
@@ -271,10 +300,7 @@ func (s *sseWriter) event(name string, payload any) {
 }
 
 func (s *sseWriter) done() {
-	fmt.Fprint(s.w, "data: [DONE]\n\n")
-	if s.flusher != nil {
-		s.flusher.Flush()
-	}
+	s.frame("data: [DONE]\n\n")
 }
 
 func apiError(c *gin.Context, code int, msg string) {
