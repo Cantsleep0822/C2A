@@ -490,7 +490,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			return out, err
 		}
 		var ne *NativeError
-		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded") {
+		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
 			return out, err
 		}
 		previousOut, previousErr = out, err
@@ -664,6 +664,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.reserved = true
 		m.mu.Unlock()
 	}
+	newBackend := s.backend == nil && !s.restored
 	if s.backend == nil {
 		if s.restored {
 			s.backend, err = m.resumeBackend(ctx, s.completed)
@@ -672,6 +673,20 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		if err != nil {
 			return out, err
+		}
+	}
+	// Warm-up/conversation creation can take seconds. Another in-flight stream
+	// may exhaust this account meanwhile, so check again before generation.
+	if s.events == nil && len(r.Results) == 0 {
+		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
+			e := quotaError(until)
+			e.Code = "native_account_rate_limited"
+			if newBackend {
+				m.drop(s)
+			} else {
+				m.releaseCompletion(s)
+			}
+			return out, e
 		}
 	}
 	completed := s.completed

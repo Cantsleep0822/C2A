@@ -689,6 +689,7 @@ button.model-pill:hover {
 .log-table th.log-performance { width: 9%; }
 .log-table th.log-details { width: 7.5%; }
 .log-table .log-mode, .log-table .log-status-col, .log-table .log-details { text-align: center; }
+.log-source { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
 .log-table tbody tr { transition: background .16s ease; cursor: pointer; }
 .log-table tbody tr:last-child td { border-bottom: 0; }
 .log-table tbody tr.log-failed { background: color-mix(in srgb, var(--err) 4%, var(--bg)); }
@@ -1937,9 +1938,11 @@ body[data-page="login"] .err {
 .pool-page .st.active .dot {
   background: var(--ok);
 }
+.pool-page .st.limited,
 .pool-page .st.expired {
   color: var(--warn);
 }
+.pool-page .st.limited .dot,
 .pool-page .st.expired .dot {
   background: var(--warn);
 }

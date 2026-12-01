@@ -90,6 +90,32 @@ function errorMessage(data, status) {
   return (typeof data.error === "string" ? data.error : data.error?.message) || `HTTP ${status}`;
 }
 
+function fmtTime(t) {
+  if (!t) return "";
+  const d = new Date(t),
+    pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function activeRateLimits(account) {
+  return (account.rate_limits || []).filter((limit) => Date.parse(limit.until) > Date.now());
+}
+
+function statusOf(a) {
+  const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
+  if (credential !== "expired" && activeRateLimits(a).length) return "limited";
+  return credential || "unknown";
+}
+
+function rateLimitText(account) {
+  return activeRateLimits(account).map((limit) => {
+    const scope = limit.scope === "all" ? "全部模型" : limit.scope;
+    const source = { usage_window: "官方额度窗口", official_reset: "官方恢复时间", retry_after: "上游 Retry-After", fallback: "未提供官方时间，退避重试" }[limit.source] || "上游限额";
+    const remaining = Math.max(1, Math.ceil((Date.parse(limit.until) - Date.now()) / 60000));
+    return `${scope} · ${source}\n${fmtTime(limit.until)} 自动恢复调度（约 ${remaining} 分钟）`;
+  }).join("\n");
+}
+
 function initAdmin(initialPage = "overview", currentRole = "admin") {
   const adminRoot = document.querySelector(".view-admin");
   const $ = (sel) => adminRoot.querySelector(sel);
@@ -207,25 +233,6 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
   });
 }
 
-function statusOf(a) {
-  const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
-  if (credential !== "expired" && activeRateLimits(a).length) return "limited";
-  return credential || "unknown";
-}
-
-function activeRateLimits(account) {
-  return (account.rate_limits || []).filter((limit) => Date.parse(limit.until) > Date.now());
-}
-
-function rateLimitText(account) {
-  return activeRateLimits(account).map((limit) => {
-    const scope = limit.scope === "all" ? "全部模型" : limit.scope;
-    const source = { usage_window: "官方额度窗口", official_reset: "官方恢复时间", retry_after: "上游 Retry-After", fallback: "未提供官方时间，退避重试" }[limit.source] || "上游限额";
-    const remaining = Math.max(1, Math.ceil((Date.parse(limit.until) - Date.now()) / 60000));
-    return `${scope} · ${source}\n${fmtTime(limit.until)} 自动恢复调度（约 ${remaining} 分钟）`;
-  }).join("\n");
-}
-
 function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
   if (!limits.length || statusOf(account) === "expired") return statusBadge(statusOf(account));
@@ -276,13 +283,6 @@ function statusBadge(status) {
       unknown: "未查询",
     }[status] || status;
   return `<span class="badge ${status}">${esc(label)}</span>`;
-}
-
-function fmtTime(t) {
-  if (!t) return "";
-  const d = new Date(t),
-    pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function fmtSurvived(t) {
@@ -988,7 +988,7 @@ async function loadLogs() {
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
-        <td class="log-mode"><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
+        <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
         <td class="log-tps">${l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
         <td class="log-status-col"><span class="log-status ${l.success ? "ok" : "err"}">${l.success ? "成功" : "失败"}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
         <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
@@ -1430,6 +1430,7 @@ function initPool(poolRoot) {
 
   const statusLabel = {
     active: "正常",
+    limited: "限额",
     expired: "已失效",
     error: "错误",
     unknown: "未查询",
@@ -1453,7 +1454,7 @@ function initPool(poolRoot) {
 
     listEl.innerHTML = pageRows
       .map((a, i) => {
-        const st = a.status || "unknown";
+        const st = statusOf(a);
         const isCur = a.email === current;
         const no = start + i + 1;
         return `<div class="pool-card${isCur ? " current" : ""}" data-email="${esc(a.email)}">
@@ -1473,10 +1474,11 @@ function initPool(poolRoot) {
               <div><span class="pool-usage-label">7 天用量</span>${renderAccountUsage(a, "7d")}</div>
             </div>
             ${a.usage_updated_at ? `<div class="meta">记录于 ${esc(new Date(a.usage_updated_at).toLocaleString("zh-CN", { hour12: false }))}</div>` : ""}
+            ${rateLimitText(a) ? `<div class="meta">${esc(rateLimitText(a))}</div>` : ""}
           </div>
           <div class="pool-card-foot">
             <span class="account-plan" title="订阅套餐">${esc(accountPlanText(a.subscription_plan))}</span>
-            <span class="enter">进入使用 ${iconArrow}</span>
+            <span class="enter">${st === "limited" ? "查看会话" : "进入使用"} ${iconArrow}</span>
           </div>
         </div>`;
       })

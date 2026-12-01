@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本仍为 `v1.3.15-native.17`。2026-12-01 ultracode 补修区分真实限流与不可恢复工具会话，修复尾部系统消息遗漏回执、同负载账号选取不均及 StructuredOutput 结束后占用生成名额的问题。真实双代理测试已通过本地解析层与线上后端闭环；完整修改仍需重新部署。详见 [本次调查与修复](docs/FIXES_2026-12-01_ULTRACODE.md)、[账号限额修复](docs/FIXES_NATIVE_17.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本为 `v1.3.16-native.18`。2026-12-01 复查确认：所查 6 条 429 来自镜像网页，镜像生成入口和随机选号此前未检查已知限额；现已与 API 调度共用配额状态，并补齐号池展示、生成前二次检查与安全校验诊断。线上 native.17 的 ultracode 双代理实测 11 次 Messages 调用全部 200；本次新增修复已在本地回归，仍需重新部署。详见 [本次调查与修复](docs/FIXES_2026-12-01_MIRROR_QUOTA.md)、[此前 ultracode 修复](docs/FIXES_2026-12-01_ULTRACODE.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

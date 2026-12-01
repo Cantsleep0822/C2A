@@ -96,6 +96,7 @@ type proxyCtx struct {
 	usage          *repository.UsageRecord
 	inputTokens    int
 	requestID      string
+	model          string
 }
 
 type ctxKey struct{}
@@ -359,9 +360,10 @@ func proxyModifyResponse(resp *http.Response) error {
 	resp.Body.Close()
 	if trace != nil && resp.StatusCode >= 400 {
 		trace.UpstreamError = utils.UpstreamErrorLabel(data)
+		trace.Validation = utils.UpstreamValidationIssues(data)
 	}
 	if captureLimit {
-		service.RecordAccountRateLimit(pc.email, "", resp.Header.Get("Retry-After"), data)
+		service.RecordAccountRateLimit(pc.email, pc.model, resp.Header.Get("Retry-After"), data)
 	}
 	if needRewrite {
 		data = rewriteBody(data, pc.mainOrig, pc.ucOrig)
@@ -608,6 +610,25 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		// reject a request or hide the upstream quota response. Forward the
 		// original bytes and let Claude.ai validate its own completion schema.
 		_ = json.Unmarshal(body, &message)
+		// Decode dispatch metadata separately: a newer prompt/attachment shape
+		// must not erase the model used by admission, quota observation or logs.
+		var metadata struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &metadata)
+		pc.model, message.Model = metadata.Model, metadata.Model
+		if trace := middleware.MirrorAuditFrom(r); trace != nil {
+			trace.Model = pc.model
+			trace.RequestShape = utils.MirrorRequestShape(body)
+		}
+		if until := service.AccountRateLimitUntil(record, pc.model); !until.IsZero() {
+			if trace := middleware.MirrorAuditFrom(r); trace != nil {
+				trace.BlockedUntil = until.UTC().Format(time.RFC3339)
+			}
+			w.Header().Set("Retry-After", fmt.Sprint(max(1, int(time.Until(until).Seconds()+0.999))))
+			proxyAuthFailure(w, r, "mirror_account_rate_limited", "Selected account is rate limited until "+until.UTC().Format(time.RFC3339)+"; no upstream generation was started. Select an available account for a new conversation or wait for reset.", http.StatusTooManyRequests)
+			return
+		}
 		pc.inputTokens = utils.EstimateTokens(message.Prompt)
 		for _, attachment := range message.Attachments {
 			pc.inputTokens += utils.EstimateTokens(attachment.Text)
@@ -644,7 +665,9 @@ func proxyAuthFailure(w http.ResponseWriter, r *http.Request, code, message stri
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	typ := "authentication_error"
-	if status >= 500 {
+	if status == http.StatusTooManyRequests {
+		typ = "rate_limit_error"
+	} else if status >= 500 {
 		typ = "api_error"
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]string{"type": typ, "code": code, "message": message}})

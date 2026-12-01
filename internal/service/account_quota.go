@@ -290,6 +290,17 @@ func RecordAccountRateLimit(email, model, retryAfter string, data []byte) {
 	accountQuotas.observeLimit(email, model, responseQuotaHints(retryAfter, data, now), now)
 }
 
+// AccountRateLimitUntil shares the dispatcher's current quota view with mirror
+// admission. Credential validity alone says nothing about remaining quota.
+// An empty model conservatively checks every scope; reads never need this gate.
+func AccountRateLimitUntil(account *repository.Account, model string) time.Time {
+	if account == nil {
+		return time.Time{}
+	}
+	accountQuotas.hydrate(*account)
+	return accountQuotas.blocked(*account, model, time.Now())
+}
+
 func quotaError(until time.Time) *NativeError {
 	return &NativeError{Status: 429, Code: "upstream_rate_limited", Message: "Account is temporarily excluded from API dispatch until " + until.UTC().Format(time.RFC3339), RetryAfter: max(1, int(time.Until(until).Seconds()+0.999))}
 }

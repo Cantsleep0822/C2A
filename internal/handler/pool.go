@@ -2,10 +2,12 @@ package handler
 
 import (
 	"crypto/rand"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"strings"
+	"time"
 
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
@@ -26,11 +28,12 @@ func PoolList(c *gin.Context) {
 		if !service.AccountUsable(&account) {
 			continue
 		}
-		status := account.Status
+		view := service.PublicAccountView(&account)
+		status := view.Status
 		if status == "" {
 			status = "unknown"
 		}
-		items = append(items, gin.H{"email": account.Email, "status": status, "subscription_plan": account.SubscriptionPlan, "usage": account.Usage, "usage_updated_at": account.UsageUpdatedAt})
+		items = append(items, gin.H{"email": view.Email, "status": status, "credential_status": view.CredentialStatus, "subscription_plan": view.SubscriptionPlan, "usage": view.Usage, "usage_updated_at": view.UsageUpdatedAt, "rate_limits": view.RateLimits})
 	}
 	c.JSON(http.StatusOK, gin.H{"accounts": items, "current": current})
 }
@@ -53,12 +56,24 @@ func PoolSelect(c *gin.Context) {
 			return
 		}
 		var candidates []string
+		var earliest time.Time
 		for i := range accounts {
 			if service.AccountUsable(&accounts[i]) {
+				if until := service.AccountRateLimitUntil(&accounts[i], c.Query("model")); !until.IsZero() {
+					if earliest.IsZero() || until.Before(earliest) {
+						earliest = until
+					}
+					continue
+				}
 				candidates = append(candidates, accounts[i].Email)
 			}
 		}
 		if len(candidates) == 0 {
+			if !earliest.IsZero() {
+				c.Header("Retry-After", fmt.Sprint(max(1, int(time.Until(earliest).Seconds()+0.999))))
+				c.JSON(http.StatusTooManyRequests, gin.H{"error": "账号暂时限额，请等待恢复；仍可手动选择账号查看历史会话"})
+				return
+			}
 			c.JSON(http.StatusNotFound, gin.H{"error": "没有可用账号，请先导入或刷新账号"})
 			return
 		}

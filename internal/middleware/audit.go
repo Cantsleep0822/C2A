@@ -91,6 +91,8 @@ func APIAudit() gin.HandlerFunc {
 					entry.Error = "mirror_account_required: No valid selected account; select a mirror account"
 				case "mirror_database_unavailable":
 					entry.Error = "mirror_database_unavailable: Account database read failed; selected account was preserved"
+				case "mirror_account_rate_limited":
+					entry.Error = "mirror_account_rate_limited: Known account quota blocked this mirror generation locally; no upstream request was sent"
 				case "upstream_session_expired":
 					entry.Error = "upstream_session_expired: Claude.ai redirected to login; refresh the account session"
 				case "upstream_connection_error":
@@ -106,8 +108,16 @@ func APIAudit() gin.HandlerFunc {
 			}
 		}
 		if mirror {
-			if trace := MirrorAuditFrom(c.Request); trace != nil && trace.UpstreamError != "" {
-				entry.Error += "; upstream_error=" + trace.UpstreamError
+			if trace := MirrorAuditFrom(c.Request); trace != nil {
+				if trace.UpstreamError != "" {
+					entry.Error += "; upstream_error=" + trace.UpstreamError
+				}
+				if len(trace.Validation) > 0 {
+					entry.Error += "; validation=" + strings.Join(trace.Validation, ", ")
+				}
+				if trace.BlockedUntil != "" {
+					entry.Error += "; retry_at=" + trace.BlockedUntil
+				}
 			}
 		}
 		if value, ok := c.Get("api_request"); ok {
