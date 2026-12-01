@@ -9,6 +9,14 @@ import (
 	"claude2api/internal/repository"
 )
 
+const (
+	nativeQuotaBeforeGeneration      = "before_generation"
+	nativeQuotaDuringGeneration      = "during_generation"
+	nativeQuotaAwaitingToolResult    = "awaiting_tool_result"
+	nativeQuotaToolResultUnconfirmed = "tool_result_unconfirmed"
+	nativeQuotaAfterToolResult       = "after_tool_result_accepted"
+)
+
 // Keep only the current completion's real receipts. Never regenerate a tool
 // result or coerce it into a user message. The bounded copy is not a replay.
 func (s *nativeSession) keepReceipt(result NativeResult) {
@@ -68,21 +76,32 @@ func nativeReceiptSize(v any, depth int) int {
 	return n
 }
 
-func (m *NativeManager) retainQuotaRecovery(s *nativeSession, r NativeRequest, cause *NativeError, blocks ...NativeBlock) {
+func (m *NativeManager) retainQuotaRecovery(s *nativeSession, cause *NativeError, blocks ...NativeBlock) {
 	if m.forkBackend == nil || !m.forkPolicy.enabled {
 		return
 	}
 	preserveNativeSource(s.backend)
-	data, err := json.Marshal(map[string]any{
+	delivery := "unknown_verify_upstream_before_resubmit"
+	if cause.QuotaPhase == nativeQuotaAfterToolResult {
+		delivery = "accepted"
+	} else if cause.QuotaPhase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
+		delivery = "not_applicable"
+	}
+	evidence := map[string]any{
 		"receipts": s.receipts, "receipts_truncated": s.receiptsTruncated,
 		"original_request_base64": []byte(s.recoveryRequest), "original_request_omitted": s.recoveryRequestOmitted,
 		"observed_output_blocks_may_be_incomplete": blocks,
 		"pending_tool_ids":                         s.pending, "pending_tool_calls": s.pendingCalls, "tools": s.tools,
-		"system": s.system, "thinking": s.thinking, "delivery": "unknown_verify_upstream_before_resubmit",
+		"system": s.system, "thinking": s.thinking, "delivery": delivery, "quota_phase": cause.QuotaPhase,
 		"automatically_replayable": false,
-	})
+	}
+	if !cause.QuotaRetryAt.IsZero() {
+		evidence["quota_retry_at"] = cause.QuotaRetryAt.UTC().Format(time.RFC3339)
+	}
+	data, err := json.Marshal(evidence)
 	if err != nil || len(data) > 16<<20 {
 		slog.Warn("[native] quota recovery evidence exceeded its bound", "session", s.id)
+		cause.Message += "; recovery evidence exceeded its storage limit"
 		return
 	}
 	conversation := s.recoveryConversation
@@ -96,7 +115,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, r NativeRequest, c
 		slog.Warn("[native] quota recovery could not be persisted", "session", s.id)
 		cause.Message += "; recovery evidence could not be persisted"
 	} else {
-		cause.Message += "; original conversation and recovery evidence retained for 24 hours"
+		cause.Message += "; original conversation retained and recovery evidence saved for 24 hours"
 	}
 }
 
@@ -116,5 +135,5 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 	}
 	failure := *cause
 	m.cleanup.Add(1)
-	go func() { defer m.cleanup.Done(); m.retainQuotaRecovery(copy, NativeRequest{}, &failure) }()
+	go func() { defer m.cleanup.Done(); m.retainQuotaRecovery(copy, &failure) }()
 }

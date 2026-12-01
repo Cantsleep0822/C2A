@@ -30,7 +30,7 @@ type nativeRequestEntry struct {
 	digest                      [32]byte
 	requestID, sessionID, cause string
 	causeStatus                 int
-	quotaMessage                string
+	quota                       *service.NativeError
 	expires                     time.Time // Zero while the request owns the admission.
 }
 
@@ -144,23 +144,30 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 		if !prior.expires.IsZero() && !now.Before(prior.expires) {
 			delete(r.entries, key)
 		} else {
-			status := http.StatusUnprocessableEntity
-			code, message := "native_request_already_processed", "The original native request already ended. Inspect its result before starting new work."
+			failure := &service.NativeError{
+				Status: http.StatusUnprocessableEntity, NoRetry: true,
+				Code: "native_request_already_processed", Message: "The original native request already ended. Inspect its result before starting new work.",
+				CauseCode: prior.cause, CauseStatus: prior.causeStatus,
+			}
 			switch {
 			case digest != prior.digest:
-				code, message = "native_idempotency_conflict", "This Idempotency-Key already belongs to a different request."
+				failure.Code = "native_idempotency_conflict"
+				failure.Message = "This Idempotency-Key already belongs to a different request."
 			case prior.expires.IsZero():
-				code, message = "native_request_in_progress", "The original native request is still running. Inspect that request before submitting again."
-			case prior.quotaMessage != "":
+				failure.Code = "native_request_in_progress"
+				failure.Message = "The original native request is still running. Inspect that request before submitting again."
+			case prior.quota != nil:
 				// Claude Code probes thinking compatibility on 400/422 and
 				// retries with a changed body. An automatic replay depends on
 				// the original generation, which already failed on quota.
 				if key.explicitID == "" {
-					status = http.StatusFailedDependency
+					failure.Status = http.StatusFailedDependency
 				}
-				message = "Replay blocked for original request " + prior.requestID + " (upstream quota 429). " + prior.quotaMessage
+				failure.Message = "Replay blocked for original request " + prior.requestID + " (upstream quota 429). " + prior.quota.Message
+				failure.CauseCode, failure.CauseStatus = prior.quota.Code, prior.quota.Status
+				failure.QuotaPhase, failure.QuotaRetryAt = prior.quota.QuotaPhase, prior.quota.QuotaRetryAt
 			}
-			return nil, *prior, &service.NativeError{Status: status, Code: code, Message: message, NoRetry: true, CauseCode: prior.cause, CauseStatus: prior.causeStatus}
+			return nil, *prior, failure
 		}
 	}
 	if lookupOnly {
@@ -184,8 +191,9 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	r := a.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	uncertain := failure != nil && ran && (failure.Status == 499 || failure.Code == "native_completion_unconfirmed" || failure.Code == "native_session_failed")
-	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain) {
+	terminalQuota := failure != nil && failure.NoRetry && failure.IsUpstreamQuota()
+	uncertain := failure != nil && (failure.Status == 499 || failure.Code == "native_completion_unconfirmed" || failure.Code == "native_session_failed")
+	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain && !terminalQuota) {
 		delete(r.entries, a.key)
 		return
 	}
@@ -198,10 +206,11 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	}
 	if failure != nil {
 		a.entry.cause, a.entry.causeStatus = failure.Code, failure.Status
-		if failure.Status == http.StatusTooManyRequests && failure.Code == "upstream_rate_limited" && failure.NoRetry {
-			// This message is constructed locally and includes the known
-			// account dispatch deadline. Relays may drop the cause fields.
-			a.entry.quotaMessage = failure.Message
+		if terminalQuota {
+			a.entry.quota = &service.NativeError{
+				Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", Message: failure.Message,
+				QuotaPhase: failure.QuotaPhase, QuotaRetryAt: failure.QuotaRetryAt,
+			}
 		}
 	}
 	a.entry.expires = now.Add(ttl)

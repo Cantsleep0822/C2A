@@ -118,6 +118,7 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 		}
 		until := m.quotas.observeLimit(s.account, s.model, hints, now)
 		e.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
+		e.QuotaRetryAt = until
 		e.Message += "; account dispatch may be retried at " + until.UTC().Format(time.RFC3339)
 		return
 	}

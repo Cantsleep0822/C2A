@@ -62,7 +62,7 @@ func nativeAPIError(c *gin.Context, err error) {
 		if nativePermanentError(ne) {
 			payload["retryable"] = false
 		}
-		addNativeErrorCause(payload, ne)
+		addNativeErrorContext(payload, ne)
 	}
 	if len(details) > 0 {
 		payload["details"] = details
@@ -76,9 +76,15 @@ func nativeAPIError(c *gin.Context, err error) {
 	c.JSON(status, gin.H{"type": "error", "error": payload, "request_id": c.GetString("request_id")})
 }
 
-func addNativeErrorCause(payload gin.H, ne *service.NativeError) {
+func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
 	if ne.CauseCode != "" {
 		payload["cause"] = gin.H{"code": ne.CauseCode, "status": ne.CauseStatus}
+	}
+	if ne.QuotaPhase != "" {
+		payload["quota_phase"] = ne.QuotaPhase
+	}
+	if !ne.QuotaRetryAt.IsZero() {
+		payload["quota_retry_at"] = ne.QuotaRetryAt.UTC().Format(time.RFC3339)
 	}
 }
 
@@ -258,15 +264,17 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 	}
 	if err != nil {
-		var limit *service.NativeError
-		if stream && timing.firstUpstream != 0 && errors.As(err, &limit) && limit.Code == "upstream_rate_limited" {
-			terminal := *limit
-			terminal.NoRetry = true
-			err = &terminal
-			// An SSE flush can make the client retry before this handler returns.
-			// Publish the final quota outcome before sending the terminal frame.
-			if admission != nil {
-				admission.finish(out, &terminal, ran, time.Now())
+		var failure *service.NativeError
+		if errors.As(err, &failure) && failure.IsUpstreamQuota() {
+			if stream && timing.firstUpstream != 0 && !failure.NoRetry {
+				terminal := *failure
+				terminal.NoRetry = true
+				failure, err = &terminal, &terminal
+			}
+			// A client can retry as soon as the error reaches it. Publish the
+			// terminal quota outcome before writing HTTP or SSE errors.
+			if failure.NoRetry && admission != nil {
+				admission.finish(out, failure, ran, time.Now())
 				admission = nil
 			}
 		}
@@ -780,7 +788,7 @@ func (n *nativeOutput) fail(err error) {
 		payload["code"] = ne.Code
 		payload["message"] = ne.Message
 		payload["status"] = nativeHTTPStatus(ne)
-		addNativeErrorCause(payload, ne)
+		addNativeErrorContext(payload, ne)
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details
 		}

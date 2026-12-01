@@ -57,6 +57,8 @@ type nativeFailure struct {
 	turn          *NativeTurn
 	causeCode     string
 	causeStatus   int
+	quotaPhase    string
+	quotaRetryAt  time.Time
 }
 
 type nativeSession struct {
@@ -226,6 +228,7 @@ func (m *NativeManager) expire(now time.Time) {
 					code, message = "native_terminal_tool_expired", "Claude Code's terminal handoff received no tool result at the gateway"
 				}
 				if quota != nil {
+					quota.QuotaPhase = nativeQuotaAwaitingToolResult
 					m.cooldownAfter(s, quota)
 					if m.forkPending != nil && m.forkPolicy.enabled && idle <= ttl && !terminal {
 						preserveNativeSource(s.backend)
@@ -525,7 +528,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			return out, err
 		}
 		var ne *NativeError
-		if !errors.As(err, &ne) || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+		if !errors.As(err, &ne) || ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
 			return out, err
 		}
 		previousOut, previousErr = out, err
@@ -653,8 +656,30 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	defer func() {
 		s.last = time.Now()
 		if err != nil {
-			err = nativeContextError(ctx, err)
 			var ne *NativeError
+			quotaAfterStart := false
+			if errors.As(err, &ne) && ne.IsUpstreamQuota() {
+				if ne.QuotaPhase == "" {
+					switch {
+					case out.toolResultAccepted:
+						ne.QuotaPhase = nativeQuotaAfterToolResult
+						ne.Message += "; the upstream already accepted this tool result"
+					case submissionAttempted || out.managedToolRan:
+						ne.QuotaPhase = nativeQuotaToolResultUnconfirmed
+					case len(s.pending) > 0:
+						ne.QuotaPhase = nativeQuotaAwaitingToolResult
+					case out.generationStarted || len(out.Blocks) > 0 || (s.events != nil && s.parentKnown):
+						ne.QuotaPhase = nativeQuotaDuringGeneration
+					default:
+						ne.QuotaPhase = nativeQuotaBeforeGeneration
+					}
+				}
+				quotaAfterStart = ne.QuotaPhase != nativeQuotaBeforeGeneration
+				if quotaAfterStart {
+					ne.NoRetry = true
+				}
+			}
+			err = nativeContextError(ctx, err)
 			errors.As(err, &ne)
 			if ne != nil && (ne.Code == "native_account_capacity" || ne.Code == "native_account_rate_limited") {
 				if s.forkHeld {
@@ -669,11 +694,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			// Update account eligibility using the actual upstream error before
 			// converting an unrecoverable receipt into a client/session error.
-			if ctx.Err() == nil && ne != nil {
+			if ne != nil && (ctx.Err() == nil || quotaAfterStart) {
 				m.cooldownAfter(s, ne)
 			}
-			if ne != nil && ne.Code == "upstream_rate_limited" && (submissionAttempted || out.managedToolRan || len(s.pending) > 0) {
-				m.retainQuotaRecovery(s, r, ne, out.Blocks...)
+			if quotaAfterStart {
+				m.retainQuotaRecovery(s, ne, out.Blocks...)
 			}
 			if ne != nil && (submissionAttempted || out.managedToolRan) {
 				// A failed request can still have delivered the receipt or run a tool.
@@ -792,6 +817,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		delete(s.pending, result.ID)
 	}
+	out.toolResultAccepted = len(r.Results) > 0
 	s.terminalToolPending = false
 	if terminalAborter != nil {
 		// Claude Code already finished this run locally. Submit the real
@@ -928,13 +954,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if emit != nil {
 		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools})
 	}
-	out, err = m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
-	if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_rate_limited" && len(r.Results) > 0 && m.forkPending != nil && m.forkPolicy.enabled {
-		// Submit already confirmed acceptance. A stale pending projection must
-		// never override this stronger evidence and cause a second delivery.
-		failure.Message += "; native fork not attempted: the upstream already accepted this tool result"
-	}
-	return out, err
+	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
 }
 
 // Claude.ai only accepts tool_result on an open completion. Preserve the
@@ -1239,6 +1259,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 					handler := s.managed[b.InternalName]
 					out.managedToolRan = true
+					out.toolResultAccepted = false
 					content, isError, callErr := handler.Call(ctx, b.Input)
 					if callErr != nil {
 						content = []map[string]any{{"type": "text", "text": "Remote MCP tool failed"}}
@@ -1251,6 +1272,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if err := s.backend.Submit(ctx, receipt); err != nil {
 						return out, err
 					}
+					out.toolResultAccepted = true
 					result := NativeBlock{Type: "mcp_tool_result"}
 					result.Set("tool_use_id", b.ID)
 					result.Set("content", content)

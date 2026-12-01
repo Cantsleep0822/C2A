@@ -129,6 +129,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			out.Account = accountID
 			out.StopReason = ""
 			out.ConversationID = s.conversationID()
+			out.toolResultAccepted = true
 			if emit != nil {
 				emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID()})
 			}

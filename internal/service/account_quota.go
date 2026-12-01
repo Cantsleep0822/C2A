@@ -302,7 +302,12 @@ func AccountRateLimitUntil(account *repository.Account, model string) time.Time 
 }
 
 func quotaError(until time.Time) *NativeError {
-	return &NativeError{Status: 429, Code: "upstream_rate_limited", Message: "Account is temporarily excluded from API dispatch until " + until.UTC().Format(time.RFC3339), RetryAfter: max(1, int(time.Until(until).Seconds()+0.999))}
+	return &NativeError{
+		Status: 429, Code: "upstream_rate_limited",
+		Message:      "Account is temporarily excluded from API dispatch until " + until.UTC().Format(time.RFC3339),
+		RetryAfter:   max(1, int(time.Until(until).Seconds()+0.999)),
+		QuotaRetryAt: until,
+	}
 }
 
 func StartAccountQuotaMonitor() {

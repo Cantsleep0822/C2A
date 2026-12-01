@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
+	"time"
 
 	"claude2api/internal/repository"
 )
@@ -130,17 +132,18 @@ type NativeEvent struct {
 }
 
 type NativeTurn struct {
-	SessionID         string
-	ConversationID    string
-	Account           string
-	Blocks            []NativeBlock
-	StopReason        string
-	StopSequence      *string
-	Metadata          map[string]json.RawMessage
-	Usage             map[string]json.RawMessage
-	OmittedTools      []string
-	managedToolRan    bool
-	generationStarted bool
+	SessionID          string
+	ConversationID     string
+	Account            string
+	Blocks             []NativeBlock
+	StopReason         string
+	StopSequence       *string
+	Metadata           map[string]json.RawMessage
+	Usage              map[string]json.RawMessage
+	OmittedTools       []string
+	managedToolRan     bool
+	toolResultAccepted bool
+	generationStarted  bool
 }
 
 type NativeError struct {
@@ -150,6 +153,8 @@ type NativeError struct {
 	NoRetry       bool
 	CauseCode     string
 	CauseStatus   int
+	QuotaPhase    string
+	QuotaRetryAt  time.Time
 	Details       map[string]int
 	upstreamLabel string
 	previousTurn  *NativeTurn
@@ -158,6 +163,12 @@ type NativeError struct {
 }
 
 func (e *NativeError) Error() string { return e.Message }
+
+func (e *NativeError) IsUpstreamQuota() bool {
+	return (e.Status == http.StatusTooManyRequests && e.Code == "upstream_rate_limited") ||
+		(e.CauseStatus == http.StatusTooManyRequests && e.CauseCode == "upstream_rate_limited")
+}
+
 func nativeError(status int, code, message string) error {
 	return &NativeError{Status: status, Code: code, Message: message}
 }

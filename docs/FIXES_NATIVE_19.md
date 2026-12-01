@@ -63,7 +63,7 @@
 - 失败缓存按源账号、会话和模型/待决模式区分，5 分钟内避免重复探测，最多 1024 项。
 - 接管后的流不受这 8 秒预算限制，沿用每轮 20 分钟/工具空闲 60 分钟。迁移期和活动流的取消上下文独立，已测试不会在 8 秒后错误断流。
 - HTTP 树及 Connect 帧有 16 MiB 上限；SSE 前导 1 MiB；Timeline 内容数量和保留字节有界。复制范围超过限制会失败，不截断后宣称成功。
-- 工具 quota 失败写恢复证据时额外数据库等待最多 2 秒，原检查点认领/还原仍受已有 5 秒 DB 超时约束。因此 **8 秒不是整个错误 HTTP 请求绝对耗时上限**。
+- 已开始的生成或工具阶段因额度失败时，保存证据的数据库等待上限为 2 秒。原检查点认领和还原仍受已有的 5 秒数据库超时约束。
 
 环境变量（默认启用，无需新增才能测试）：
 
@@ -87,7 +87,7 @@ GET /api/native/recoveries/{X-Native-Session-ID}
 
 返回原账号/会话/父消息、实际回执、待决工具信息、部分已观察输出块及 `original_request_base64`。该字段保存本次 API 入站 JSON 字节，包含历史时也保持原始字节；它不含 HTTP 鉴权头，不会发送给模型。内容可能包括用户自己的工具密钥或其他私密输出，因此只允许管理员 Bearer 访问，设置 `Cache-Control: no-store`，不放进普通日志列表。
 
-超过上限会记录 omitted/truncated 或保存失败，不能把部分记录称为完整状态。`delivery=unknown_verify_upstream_before_resubmit` 和 `automatically_replayable=false` 表示记录本身不是重放授权或服务端未消费的证明。
+超过上限会记录 omitted/truncated 或保存失败。恢复记录仅提供观察到的状态。`delivery=unknown_verify_upstream_before_resubmit` 表示回执接收状态需要上游证据，`delivery=accepted` 表示上游已确认接收。记录使用 `automatically_replayable=false`。
 
 日志关键字：
 
@@ -132,3 +132,13 @@ GET /api/native/recoveries/{X-Native-Session-ID}
 隔离 Windows 启动检查确认 `/healthz`、`/readyz`、版本和原生能力接口正常；恢复接口未鉴权为 401，管理员访问不存在记录为 404；SQLite 自动建立恢复表及保护字段。测试服务器使用临时数据库和临时管理员凭据，已停止，不连接生产账号池。
 
 Docker 守护进程在本机未运行，无法执行 CI 中的容器 build/run 检查。原生分叉测试在同版本流式修复后再运行，当前工作树与发布包随后清理了测试文件。[同版本变更记录](../CHANGELOG.md)
+
+## 限额错误补修
+
+2026-12-01，未发布。
+
+- `#2513` 对应 `during_generation`。检测到已开始的生成被额度终止时，在已有恢复证据开关下保留原网页会话、有界的入站请求和已观测输出，证据保留 24 小时。该产物是部分记录，网关终止此轮并阻止原请求自动重提。
+- `#2528` 对应 `after_tool_result_accepted`。正常提交或已有待决工具续接收到上游确认后，标记该回执已接收。终止响应保留原始上游原因，恢复记录保留真实工具回执并标记 `delivery=accepted`。工具提交结果仍待确认时使用 `tool_result_unconfirmed`，工具尚待返回时使用 `awaiting_tool_result`。
+- 去重层统一识别直接和嵌套的 `upstream_rate_limited`。自动重提响应携带原请求 ID、`cause`、`quota_phase` 和已知的 `quota_retry_at`。该时间用于账号调度，并继续对旧请求标记 `retryable=false`。已开始的回合在发出 HTTP 或 SSE 终止响应前登记结果，避免正在重提的客户端读到旧状态。
+- 原生分叉依赖目标账号的上游授权和可接续的检查点。这两个场景使用保留的现场做诊断，已开始的生成和已消费的工具回执都需要上游提供对应的续跑操作。
+- 本地验证覆盖上述两类用例、等待回执、回执提交未确认以及生成前的额度拒绝。模拟客户端在 HTTP 或 SSE 终止错误写出时立即重提，确认响应保留根因且上游只调用一次。Chat Completions、Messages 和 Responses 的流错误字段已核对。全量 `go test`、`go vet` 及适配层和服务层竞态测试通过，临时测试文件已清理。

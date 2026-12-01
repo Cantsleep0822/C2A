@@ -8,8 +8,7 @@ import (
 
 const nativeFailureTTL = 15 * time.Minute
 
-// Classify cancellation before recording a dead stream. A receipt that already
-// failed permanently must keep its disposition when the outer deadline fires.
+// Keep confirmed terminal failures when the outer deadline fires.
 func nativeContextError(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() == nil {
 		return err
@@ -48,7 +47,10 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 	if !errors.As(err, &ne) {
 		return
 	}
-	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL), causeCode: ne.CauseCode, causeStatus: ne.CauseStatus}
+	failure := nativeFailure{
+		code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
+		causeCode: ne.CauseCode, causeStatus: ne.CauseStatus, quotaPhase: ne.QuotaPhase, quotaRetryAt: ne.QuotaRetryAt,
+	}
 	if ne.NoRetry {
 		failure.resultStatus = ne.Status
 		failure.turn = &NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: stopReason}
@@ -84,7 +86,10 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 		return nil
 	}
 	if result && f.turn != nil {
-		return &NativeError{Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn, CauseCode: f.causeCode, CauseStatus: f.causeStatus}
+		return &NativeError{
+			Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn,
+			CauseCode: f.causeCode, CauseStatus: f.causeStatus, QuotaPhase: f.quotaPhase, QuotaRetryAt: f.quotaRetryAt,
+		}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."
 	if result {
