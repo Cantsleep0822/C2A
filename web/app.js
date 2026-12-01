@@ -208,8 +208,9 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 }
 
 function statusOf(a) {
-  if (a.status !== "expired" && activeRateLimits(a).length) return "limited";
-  return a.status || "unknown";
+  const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
+  if (credential !== "expired" && activeRateLimits(a).length) return "limited";
+  return credential || "unknown";
 }
 
 function activeRateLimits(account) {
@@ -227,7 +228,7 @@ function rateLimitText(account) {
 
 function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
-  if (!limits.length || account.status === "expired") return statusBadge(account.status);
+  if (!limits.length || statusOf(account) === "expired") return statusBadge(statusOf(account));
   const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
   return `<span class="account-limit" title="${esc(rateLimitText(account))}">${statusBadge("limited")}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
 }
@@ -397,6 +398,7 @@ async function loadAccounts() {
   accountsLoading = true;
   try {
     const data = await api("/api/accounts");
+    checkDashboardRevision(data.web_revision);
     ACCOUNTS = data.accounts || [];
     nextQuotaExpiry = Math.min(Infinity, ...ACCOUNTS.flatMap((a) => activeRateLimits(a).map((limit) => Date.parse(limit.until))));
     rerender();
@@ -587,9 +589,7 @@ async function openDetail(email) {
     ["邮箱", a.email],
     [
       "状态",
-      { active: "正常", expired: "已失效", error: "错误", unknown: "未查询" }[
-        a.status || "unknown"
-      ] || a.status,
+      { active: "正常", limited: "限额", expired: "已失效", error: "错误", unknown: "未查询" }[statusOf(a)] || statusOf(a),
     ],
     ["组织 UUID", a.org_uuid || "—"],
     ["套餐", accountPlanText(a.subscription_plan)],
@@ -1645,6 +1645,7 @@ async function loadAppVersion() {
   try {
     const { response, data: version } = await requestJSON("/api/version");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    checkDashboardRevision(version.web_revision);
     document.querySelector("#app-version-text").textContent = version.version;
     document.querySelector("#version-update-dot").classList.toggle("hidden", !version.update_available);
     status.classList.toggle("hidden", !version.update_available);
@@ -1706,6 +1707,12 @@ async function openVersionHistory() {
   }
 }
 
+function checkDashboardRevision(revision) {
+  const loaded = document.querySelector('meta[name="web-revision"]')?.content;
+  if (revision && loaded && revision !== loaded) document.querySelector("#dashboard-update")?.classList.remove("hidden");
+}
+
+document.querySelector("#dashboard-reload")?.addEventListener("click", () => location.reload());
 document.querySelector("#app-version").addEventListener("click", openVersionHistory);
 document.querySelector("#version-close").addEventListener("click", () => document.querySelector("#version-dialog").close());
 document.querySelector("#version-dialog").addEventListener("click", (event) => {

@@ -10,6 +10,7 @@ import (
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
+	"claude2api/web"
 	"gopkg.in/yaml.v3"
 )
 
@@ -50,6 +51,20 @@ func TestFaviconDoesNotEnterMirrorAuthentication(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/organizations", nil))
 	if w.Code != 401 || w.Header().Get("X-Mirror-Error") != "mirror_auth_required" {
 		t.Fatalf("private mirror route did not require a cookie: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestDashboardAssetsRefreshWithinSameVersion(t *testing.T) {
+	router := NewMainEngine()
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != 200 || strings.Contains(w.Body.String(), "{{WEB_REVISION}}") || !strings.Contains(w.Body.String(), "/static/app.js?v="+web.Revision) || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("dashboard did not bind its assets to the deployed content")
+	}
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/static/app.js?v="+web.Revision, nil))
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatal("dashboard script reused without revalidation")
 	}
 }
 

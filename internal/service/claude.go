@@ -437,6 +437,9 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		now := time.Now().UTC()
+		if usage := responseAccountUsage(body, now); usage != nil {
+			accountQuotas.observeUsage(email, usage, now)
+		}
 		until := accountQuotas.observeLimit(email, model, responseQuotaHints(resp.Header.Get("Retry-After"), body, now), now)
 		return 429, nil, quotaError(until)
 	}

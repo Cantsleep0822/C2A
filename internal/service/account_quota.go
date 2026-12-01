@@ -251,7 +251,7 @@ func (q *accountQuotaTracker) observeLimit(email, model string, hints []reposito
 		e.limits["all"] = repository.AccountRateLimit{Scope: "all", Until: until, ObservedAt: now, Source: "fallback", Attempts: attempts}
 	}
 	e.updated, e.dirty = quotaUpdatedAfter(e.updated, now), true
-	if now.Sub(e.lastRefresh) >= time.Minute {
+	if e.limits["all"].Source == "fallback" && now.Sub(e.lastRefresh) >= time.Minute {
 		e.refresh = true
 	}
 	q.mu.Unlock()
@@ -282,6 +282,11 @@ func quotaUpdatedAfter(previous, observed time.Time) time.Time {
 
 func RecordAccountRateLimit(email, model, retryAfter string, data []byte) {
 	now := time.Now().UTC()
+	// The web 429 envelope carries the same snapshot as SSE message_limit.
+	// Retain its windows for the dashboard as well as its exclusion deadline.
+	if usage := responseAccountUsage(data, now); usage != nil {
+		accountQuotas.observeUsage(email, usage, now)
+	}
 	accountQuotas.observeLimit(email, model, responseQuotaHints(retryAfter, data, now), now)
 }
 
@@ -304,9 +309,13 @@ func StartAccountQuotaMonitor() {
 	q.cancel, q.done = cancel, make(chan struct{})
 	q.mu.Unlock()
 	go q.run(ctx)
-	// Refresh only accounts with evidence of exhausted quota, once at startup.
+	// An official deadline needs no probe. Retry only unresolved backoff records.
 	for _, a := range accounts {
-		if !q.blocked(a, "", time.Now()).IsZero() {
+		unresolved := false
+		for _, limit := range q.limits(a, "", time.Now()) {
+			unresolved = unresolved || limit.Source == "fallback"
+		}
+		if unresolved {
 			q.mu.Lock()
 			q.entry(a.Email).refresh = true
 			q.mu.Unlock()
@@ -406,7 +415,7 @@ func (q *accountQuotaTracker) probe(ctx context.Context) {
 			}
 			q.mu.Lock()
 			e := q.entry(email)
-			due := time.Since(e.lastRefresh) >= time.Minute
+			due := e.limits["all"].Source == "fallback" && time.Now().Before(e.limits["all"].Until) && time.Since(e.lastRefresh) >= time.Minute
 			if due {
 				e.lastRefresh = time.Now()
 			}

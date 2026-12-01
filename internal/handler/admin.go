@@ -13,6 +13,7 @@ import (
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
+	"claude2api/web"
 
 	"github.com/gin-gonic/gin"
 )
@@ -23,12 +24,13 @@ func AdminAccounts(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号数据库读取失败或超时，请检查 Turso 连接"})
 		return
 	}
+	capacity := service.DefaultNativeManager().Status(accounts)
 	public := make([]service.PublicAccount, 0, len(accounts))
 	for i := range accounts {
 		public = append(public, *service.PublicAccountView(&accounts[i]))
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"accounts": public, "native": service.DefaultNativeManager().Status(accounts)})
+	c.JSON(http.StatusOK, gin.H{"accounts": public, "native": capacity, "web_revision": web.Revision})
 }
 
 // AdminImportAccounts 批量导入账号。

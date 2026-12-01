@@ -142,6 +142,77 @@ func TestQuotaResponseTimingFormats(t *testing.T) {
 	}
 }
 
+// Sanitized metadata from the Free account's actual 2026-12-01 HTTP 429.
+// The official UI reads error.details.message_limit, also encoded in message.
+func freeQuotaSnapshot(reset time.Time) string {
+	return fmt.Sprintf(`{"type":"exceeded_limit","resetsAt":%d,"remaining":null,"perModelLimit":false,"representativeClaim":"five_hour","overageDisabledReason":"overage_not_provisioned","overageInUse":false,"windows":{"5h":{"status":"exceeded_limit","resets_at":%d,"utilization":1.01,"surpassed_threshold":1.0},"7d":{"status":"within_limit","resets_at":%d,"utilization":0.17}},"resolved":{"status":"exceeded","limit":{"kind":"session","group":"session","percent":100,"severity":"critical","resets_at":%q,"scope":null,"is_active":true},"spend":null,"disabled_reason":"overage_not_provisioned"}}`, reset.Unix(), reset.Unix(), reset.Add(3*24*time.Hour).Unix(), reset.Format(time.RFC3339))
+}
+
+func TestFreeQuotaHTTPResponseStopsDispatchAndUpdatesPublicView(t *testing.T) {
+	reset := time.Now().UTC().Truncate(time.Second).Add(4 * time.Hour)
+	snapshot := freeQuotaSnapshot(reset)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(429)
+		fmt.Fprintf(w, `{"type":"error","error":{"type":"rate_limit_error","message":%q,"details":{"message_limit":%s}}}`, snapshot, snapshot)
+	}))
+	defer server.Close()
+	m, _ := nativeFixture(t, 1)
+	m.backend = func(context.Context, string, string) (NativeBackend, error) {
+		return &claudeNativeBackend{baseURL: server.URL, client: NewClaudeAI("fixture", "", "account-0", "org"), conversation: "conv"}, nil
+	}
+	_, err := m.Run(context.Background(), nativeReq(), nil)
+	requireNativeError(t, err, "upstream_rate_limited")
+	accounts, _ := m.accounts(context.Background())
+	view := m.quotas.publicView(&accounts[0], time.Now())
+	if view.Status != "limited" || view.CredentialStatus != "active" || len(view.RateLimits) != 1 || !view.RateLimits[0].Until.Equal(reset) || view.Usage.Windows["5h"].Utilization != 1.01 {
+		t.Fatalf("429 did not reach the public view immediately: %+v", view)
+	}
+	if err.(*NativeError).RetryAfter < 14390 || !strings.Contains(err.Error(), reset.Format(time.RFC3339)) {
+		t.Fatalf("official recovery time lost: %v", err)
+	}
+	for range 2 {
+		_, err = m.Run(context.Background(), nativeReq(), nil)
+		requireNativeError(t, err, "native_quota_exceeded")
+	}
+	if requests.Load() != 1 || m.quotas.entries["account-0"].refresh {
+		t.Fatal("known official deadline caused extra upstream work")
+	}
+	if m.quotas.publicView(&accounts[0], reset).Status != "active" {
+		t.Fatal("account did not recover at the official deadline")
+	}
+}
+
+func TestQuotaResolvedSchemaAndModelSummary(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(4 * time.Hour)
+	for _, body := range []string{
+		fmt.Sprintf(`{"error":{"details":{"message_limit":{"type":"exceeded_limit","resolved":{"status":"exceeded","limit":{"kind":"session","percent":100,"resets_at":%q,"scope":null,"is_active":true}}}}}}`, end.Format(time.RFC3339)),
+		fmt.Sprintf(`{"error":{"message":"{\"type\":\"exceeded_limit\",\"reset\":%d}"}}`, end.Unix()),
+	} {
+		usage := responseAccountUsage([]byte(body), now)
+		if limits := usageLimits(usage, now, now); len(limits) != 1 || !limits[0].Until.Equal(end) {
+			t.Fatalf("structured official reset was ignored: %+v", limits)
+		}
+	}
+	body := fmt.Sprintf(`{"type":"exceeded_limit","perModelLimit":true,"resetsAt":%d,"representativeClaim":"seven_day_opus","windows":{"7d_opus":{"status":"exceeded_limit","resets_at":%d}}}`, end.Unix(), end.Unix())
+	for _, limit := range responseQuotaHints("", []byte(body), now) {
+		if limit.Scope != "opus" {
+			t.Fatal("representative model reset blocked all models")
+		}
+	}
+	body = fmt.Sprintf(`{"type":"exceeded_limit","resetsAt":%d,"representativeClaim":"concurrents"}`, end.Unix())
+	if len(responseQuotaHints("", []byte(body), now)) != 0 {
+		t.Fatal("concurrency reset became a five-hour quota")
+	}
+	usage := parseAccountUsage([]byte(fmt.Sprintf(`{"five_hour":null,"limits":[{"kind":"session","percent":100,"resets_at":%q,"is_active":true,"scope":null}]}`, end.Format(time.RFC3339))), now)
+	if usage == nil || usage.Windows["5h"].ResetsAt != end.Unix() {
+		t.Fatal("resolved usage list lost the official deadline")
+	}
+}
+
 func TestNativeSSEObservesQuotaWhileToolWaits(t *testing.T) {
 	q := newAccountQuotaTracker()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -323,6 +394,7 @@ func TestNativeTransportVerifiesEmptyToolContinuationStopReason(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resultArrived := make(chan struct{})
+			reset := time.Now().UTC().Truncate(time.Second).Add(4 * time.Hour)
 			var opens, receipts, reads atomic.Int32
 			const conversation = "/api/organizations/org/chat_conversations/conversation"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +426,7 @@ func TestNativeTransportVerifiesEmptyToolContinuationStopReason(t *testing.T) {
 					if r.Method != http.MethodGet || r.URL.Query().Get("rendering_mode") != "messages" {
 						t.Errorf("unexpected snapshot operation: %s %s", r.Method, r.URL)
 					}
-					fmt.Fprintf(w, `{"chat_messages":[{"uuid":"older","sender":"assistant","stop_reason":"usage_limit"},{"uuid":"parent-1","sender":"assistant","stop_reason":%q}]}`, tc.assistantStop)
+					fmt.Fprintf(w, `{"message_limit":%s,"chat_messages":[{"uuid":"older","sender":"assistant","stop_reason":"usage_limit"},{"uuid":"parent-1","sender":"assistant","stop_reason":%q}]}`, freeQuotaSnapshot(reset), tc.assistantStop)
 				default:
 					t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -380,6 +452,9 @@ func TestNativeTransportVerifiesEmptyToolContinuationStopReason(t *testing.T) {
 				if !errors.As(err, &ne) || !ne.NoRetry || ne.Status != tc.status || out.StopReason != tc.stop ||
 					out.SessionID != first.SessionID || out.Account != first.Account || out.ConversationID != first.ConversationID {
 					t.Fatalf("wrong failure or correlation: %+v %+v", ne, out)
+				}
+				if tc.status == 429 && ne.RetryAfter < 14390 {
+					t.Fatal("saved conversation quota reset lost")
 				}
 			}
 			r.Owner = "other-owner"

@@ -49,6 +49,7 @@ type nativeFailure struct {
 	expires       time.Time
 	resultStatus  int
 	turn          *NativeTurn
+	retryAt       time.Time
 }
 
 type nativeSession struct {
@@ -777,6 +778,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			if e.Type == "error" {
 				if ne, ok := nativeStreamError(e.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
+					if e.quotaUsage != nil {
+						m.quotas.observeUsage(s.account, e.quotaUsage, time.Now().UTC())
+					}
 					m.quotas.observeLimit(s.account, s.model, e.quotaHints, time.Now().UTC())
 				}
 			}
@@ -1145,7 +1149,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				if (out.StopReason == "end_turn" || out.StopReason == "stop_sequence") && !nativeHasAnswer(out.Blocks) {
 					// The web stream can report stop_sequence while the saved
 					// assistant message records the real reason, such as usage_limit.
-					saved := s.savedStopReason(ctx)
+					saved, messageLimit := s.savedStopReason(ctx)
+					if len(messageLimit) > 0 {
+						m.quotas.observeMessageLimit(s.account, s.model, messageLimit, time.Now().UTC())
+					}
 					if limit := nativeStopError(saved); limit != nil {
 						out.StopReason = saved
 						return out, limit
@@ -1161,12 +1168,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 	}
 }
 
-func (s *nativeSession) savedStopReason(ctx context.Context) string {
+func (s *nativeSession) savedStopReason(ctx context.Context) (string, json.RawMessage) {
 	reader, ok := s.backend.(interface {
-		savedStopReason(context.Context, string) string
+		savedStopReason(context.Context, string) (string, json.RawMessage)
 	})
 	if !ok || !s.parentKnown {
-		return ""
+		return "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -1244,6 +1251,7 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 			}
 			if event.Type == "error" || nativeStopError(event.stopReason()) != nil {
 				event.quotaHints = responseQuotaHints("", []byte(data), time.Now().UTC())
+				event.quotaUsage = responseAccountUsage([]byte(data), time.Now().UTC())
 			}
 			if event.Type == "" {
 				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})

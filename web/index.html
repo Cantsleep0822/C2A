@@ -2,13 +2,15 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta name="web-revision" content="{{WEB_REVISION}}" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Claude2API</title>
     <link rel="icon" type="image/svg+xml" href="/static/claude.svg" />
     <link rel="stylesheet" href="/static/vendor/tom-select.css" />
-    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/style.css?v={{WEB_REVISION}}" />
   </head>
   <body>
+    <div id="dashboard-update" class="dashboard-update hidden" role="status">后台已更新，请刷新页面以显示最新账号状态。<button type="button" id="dashboard-reload">刷新页面</button></div>
     <section class="view view-login hidden">
       <div class="login-shell">
         <div class="box">
@@ -703,7 +705,7 @@
     <script defer src="/static/vendor/chart.umd.min.js"></script>
     <script defer src="/static/vendor/tom-select.base.min.js"></script>
     <script defer src="/static/vendor/marked.umd.js"></script>
-    <script defer src="/static/overview.js"></script>
-    <script defer src="/static/app.js"></script>
+    <script defer src="/static/overview.js?v={{WEB_REVISION}}"></script>
+    <script defer src="/static/app.js?v={{WEB_REVISION}}"></script>
   </body>
 </html>

@@ -17,6 +17,7 @@ type PublicAccount struct {
 	Email            string                        `json:"email"`
 	OrgUUID          string                        `json:"org_uuid"`
 	Status           string                        `json:"status,omitempty"`
+	CredentialStatus string                        `json:"credential_status,omitempty"`
 	SubscriptionPlan string                        `json:"subscription_plan"`
 	CreatedAt        time.Time                     `json:"created_at"`
 	UpdatedAt        time.Time                     `json:"updated_at"`
@@ -67,19 +68,36 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 	if account == nil {
 		return nil
 	}
+	return accountQuotas.publicView(account, time.Now())
+}
+
+func (q *accountQuotaTracker) publicView(account *repository.Account, now time.Time) *PublicAccount {
+	limits := q.limits(*account, "", now)
+	status := account.Status
+	if status != "expired" && len(limits) > 0 {
+		status = "limited"
+	}
+	usage, usageAt := account.Usage, account.UsageUpdatedAt
+	q.mu.RLock()
+	if e := q.entries[account.Email]; e != nil && !e.usageAt.IsZero() && (usageAt == nil || !usageAt.After(e.usageAt)) {
+		at := e.usageAt
+		usage, usageAt = e.usage, &at
+	}
+	q.mu.RUnlock()
 	return &PublicAccount{
 		Email:            account.Email,
 		OrgUUID:          account.OrgUUID,
-		Status:           account.Status,
+		Status:           status,
+		CredentialStatus: account.Status,
 		SubscriptionPlan: account.SubscriptionPlan,
 		CreatedAt:        account.CreatedAt,
 		UpdatedAt:        account.UpdatedAt,
 		HasSession:       SessionKey(account) != "",
-		Usage:            account.Usage,
-		UsageUpdatedAt:   account.UsageUpdatedAt,
+		Usage:            usage,
+		UsageUpdatedAt:   usageAt,
 		Models:           AccountModels(account),
 		ModelsUpdatedAt:  account.ModelsUpdatedAt,
-		RateLimits:       accountQuotas.limits(*account, "", time.Now()),
+		RateLimits:       limits,
 	}
 }
 

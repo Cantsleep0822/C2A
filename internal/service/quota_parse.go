@@ -12,6 +12,36 @@ import (
 
 const quotaTimeHorizon = 35 * 24 * time.Hour
 
+func responseAccountUsage(data []byte, now time.Time) *repository.AccountUsage {
+	if len(data) > 1<<20 {
+		return nil
+	}
+	var find func([]byte, int) *repository.AccountUsage
+	find = func(data []byte, depth int) *repository.AccountUsage {
+		if depth > 8 {
+			return nil
+		}
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(data, &raw) != nil {
+			return nil
+		}
+		if usage := parseMessageLimit(data, now); usage != nil && (len(usage.Windows) > 0 || usage.Type == "exceeded_limit" || usage.Type == "within_limit") {
+			return usage
+		}
+		for _, field := range []string{"error", "details", "message_limit"} {
+			if usage := find(raw[field], depth+1); usage != nil {
+				return usage
+			}
+		}
+		var message string
+		if json.Unmarshal(raw["message"], &message) == nil && strings.HasPrefix(strings.TrimSpace(message), "{") {
+			return find([]byte(message), depth+1)
+		}
+		return nil
+	}
+	return find(data, 0)
+}
+
 func quotaTime(value any, now time.Time) time.Time {
 	var end time.Time
 	switch v := value.(type) {
@@ -68,12 +98,22 @@ func quotaScope(key string) (string, bool) {
 }
 
 func parseMessageLimit(data []byte, now time.Time) *repository.AccountUsage {
-	var usage repository.AccountUsage
-	if json.Unmarshal(data, &usage) != nil {
+	var payload struct {
+		repository.AccountUsage
+		Resolved *struct {
+			Status string         `json:"status"`
+			Limit  map[string]any `json:"limit"`
+		} `json:"resolved"`
+	}
+	if json.Unmarshal(data, &payload) != nil {
 		return nil
 	}
+	usage := payload.AccountUsage
 	if usage.Windows == nil {
 		usage.Windows = map[string]repository.UsageWindow{}
+	}
+	if payload.Resolved != nil {
+		addResolvedUsageWindow(&usage, payload.Resolved.Limit, payload.Resolved.Status == "exceeded", now)
 	}
 	// Some plans expose a single reset instead of the window map.
 	if usage.Type == "exceeded_limit" && !usage.OverageInUse && len(usage.Windows) == 0 {
@@ -118,8 +158,36 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 	var limits []repository.AccountRateLimit
 	var walk func(map[string]any, string, int)
 	walk = func(obj map[string]any, scope string, depth int) {
-		if depth > 4 {
+		if depth > 8 || obj["overageInUse"] == true || obj["type"] == "within_limit" {
 			return
+		}
+		// A representative reset can belong to a single model or to a short
+		// concurrency limit. Prefer the exhausted windows over that summary.
+		windows, _ := obj["windows"].(map[string]any)
+		windowLimit := false
+		for key, raw := range windows {
+			window, ok := raw.(map[string]any)
+			if s, known := quotaScope(key); ok && known && window["status"] == "exceeded_limit" {
+				before := len(limits)
+				walk(window, s, depth+1)
+				windowLimit = windowLimit || len(limits) > before
+			}
+		}
+		if resolved, ok := obj["resolved"].(map[string]any); ok && !windowLimit && resolved["status"] == "exceeded" {
+			if limit, ok := resolved["limit"].(map[string]any); ok {
+				usage := &repository.AccountUsage{Windows: map[string]repository.UsageWindow{}}
+				addResolvedUsageWindow(usage, limit, true, now)
+				hints := usageLimits(usage, now, now)
+				limits = append(limits, hints...)
+				windowLimit = len(hints) > 0
+			}
+		}
+		if claim, ok := obj["representativeClaim"].(string); ok && !windowLimit {
+			if s, known := quotaScope(claim); known {
+				scope = s
+			} else {
+				return
+			}
 		}
 		for _, field := range []string{"scope", "model"} {
 			if v, ok := obj[field].(string); ok {
@@ -130,7 +198,10 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 				}
 			}
 		}
-		for _, field := range []string{"resets_at", "resetsAt", "reset_at", "resetAt"} {
+		for _, field := range []string{"resets_at", "resetsAt", "reset_at", "resetAt", "reset"} {
+			if windowLimit {
+				break
+			}
 			if end := quotaTime(obj[field], now); !end.IsZero() {
 				limits = append(limits, repository.AccountRateLimit{Scope: scope, Until: end, ObservedAt: now, Source: "official_reset"})
 			}
@@ -145,14 +216,6 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 			}
 			if end := retryAfterTime(text, now); !end.IsZero() {
 				limits = append(limits, repository.AccountRateLimit{Scope: scope, Until: end, ObservedAt: now, Source: "retry_after"})
-			}
-		}
-		if windows, ok := obj["windows"].(map[string]any); ok && obj["overageInUse"] != true {
-			for key, raw := range windows {
-				window, ok := raw.(map[string]any)
-				if s, known := quotaScope(key); ok && known && window["status"] == "exceeded_limit" {
-					walk(window, s, depth+1)
-				}
 			}
 		}
 		for _, key := range []string{"error", "details", "message_limit", "limit"} {
@@ -178,6 +241,43 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 	return limits
 }
 
+// Current web responses also describe the active limit as resolved.limit or
+// /usage limits[]. Only chat session/weekly windows have scheduling meaning.
+func addResolvedUsageWindow(usage *repository.AccountUsage, limit map[string]any, exceeded bool, now time.Time) {
+	if limit["is_active"] == false {
+		return
+	}
+	kind, _ := limit["kind"].(string)
+	key := map[string]string{"session": "5h", "weekly": "7d", "five_hour": "5h", "seven_day": "7d"}[kind]
+	if key == "" {
+		return
+	}
+	if model, ok := limit["scope"].(string); ok && model != "" {
+		scope, known := quotaScope(model)
+		if !known || scope != "all" && key != "7d" {
+			return
+		}
+		if scope != "all" {
+			key += "_" + scope
+		}
+	} else if limit["scope"] != nil {
+		return
+	}
+	end := quotaTime(limit["resets_at"], now)
+	percent, hasPercent := limit["percent"].(float64)
+	if end.IsZero() || !hasPercent && !exceeded {
+		return
+	}
+	status := "within_limit"
+	if exceeded || percent >= 100 {
+		status = "exceeded_limit"
+	}
+	// The explicit windows map is more precise than the summary.
+	if _, present := usage.Windows[key]; !present {
+		usage.Windows[key] = repository.UsageWindow{Status: status, ResetsAt: end.Unix(), Utilization: percent / 100}
+	}
+}
+
 // The usage endpoint expresses utilization in percent; SSE windows use 0..1.
 // Null/unknown windows are not evidence of recovery (notably on Free plans).
 func parseAccountUsage(data []byte, now time.Time) *repository.AccountUsage {
@@ -191,6 +291,12 @@ func parseAccountUsage(data []byte, now time.Time) *repository.AccountUsage {
 	}
 	if usage.Windows == nil {
 		usage.Windows = map[string]repository.UsageWindow{}
+	}
+	var limits []map[string]any
+	if json.Unmarshal(raw["limits"], &limits) == nil {
+		for _, limit := range limits {
+			addResolvedUsageWindow(&usage, limit, false, now)
+		}
 	}
 	for key, dest := range map[string]string{"five_hour": "5h", "seven_day": "7d", "seven_day_sonnet": "7d_sonnet", "seven_day_opus": "7d_opus", "seven_day_haiku": "7d_haiku"} {
 		var window struct {

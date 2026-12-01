@@ -102,6 +102,9 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			res.StatusCode = failure.Status
 			if failure.Code == "upstream_rate_limited" {
 				now := time.Now().UTC()
+				if failure.quotaUsage != nil {
+					accountQuotas.observeUsage(email, failure.quotaUsage, now)
+				}
 				until := accountQuotas.observeLimit(email, reqModel, failure.quotaHints, now)
 				failure.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
 			}

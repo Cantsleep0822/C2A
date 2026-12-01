@@ -604,10 +604,10 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 				Prompt string `json:"prompt"`
 			} `json:"personalized_styles"`
 		}
-		if err := json.Unmarshal(body, &message); err != nil {
-			http.Error(w, "对话内容格式错误", http.StatusBadRequest)
-			return
-		}
+		// Accounting is best effort: a new web prompt/attachment shape must not
+		// reject a request or hide the upstream quota response. Forward the
+		// original bytes and let Claude.ai validate its own completion schema.
+		_ = json.Unmarshal(body, &message)
 		pc.inputTokens = utils.EstimateTokens(message.Prompt)
 		for _, attachment := range message.Attachments {
 			pc.inputTokens += utils.EstimateTokens(attachment.Text)

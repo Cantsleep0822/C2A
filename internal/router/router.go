@@ -30,6 +30,9 @@ func NewMainEngine() *gin.Engine {
 		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/v1/") || p == "/healthz" || p == "/readyz" {
 			c.Header("Cache-Control", "no-store")
 		}
+		if strings.HasPrefix(p, "/static/") && !strings.HasPrefix(p, "/static/vendor/") {
+			c.Header("Cache-Control", "no-cache")
+		}
 		c.Next()
 	})
 	r.Use(middleware.APIAudit())
@@ -149,6 +152,7 @@ func page(name string) gin.HandlerFunc {
 	if err != nil {
 		panic(err)
 	}
+	data = []byte(strings.ReplaceAll(string(data), "{{WEB_REVISION}}", web.Revision))
 	return func(c *gin.Context) {
 		// A missing attachment URL can resolve to /. Never let fetch/XHR save
 		// the dashboard HTML as context.txt (or consume it as an API response).

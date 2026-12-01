@@ -109,12 +109,16 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 	if e.Code == "upstream_rate_limited" {
 		now := time.Now().UTC()
+		if e.quotaUsage != nil {
+			m.quotas.observeUsage(s.account, e.quotaUsage, now)
+		}
 		hints := e.quotaHints
 		if len(hints) == 0 && e.RetryAfter > 0 {
 			hints = []repository.AccountRateLimit{{Scope: "all", Until: now.Add(time.Duration(e.RetryAfter) * time.Second), ObservedAt: now, Source: "retry_after"}}
 		}
 		until := m.quotas.observeLimit(s.account, s.model, hints, now)
 		e.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
+		e.Message += "; account dispatch may be retried at " + until.UTC().Format(time.RFC3339)
 		return
 	}
 	if e.Code == "native_continuation_database_unavailable" ||

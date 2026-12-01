@@ -142,6 +142,7 @@ type NativeError struct {
 	upstreamLabel string
 	previousTurn  *NativeTurn
 	quotaHints    []repository.AccountRateLimit
+	quotaUsage    *repository.AccountUsage
 }
 
 func (e *NativeError) Error() string { return e.Message }
@@ -194,6 +195,7 @@ type nativeWireEvent struct {
 	Error        struct{ Type, Message string } `json:"error"`
 	MessageLimit json.RawMessage                `json:"message_limit"`
 	quotaHints   []repository.AccountRateLimit
+	quotaUsage   *repository.AccountUsage
 }
 
 func nativeProtocolError(message string) error {

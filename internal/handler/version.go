@@ -6,6 +6,7 @@ import (
 
 	"claude2api"
 	"claude2api/internal/service"
+	"claude2api/web"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/mod/semver"
@@ -19,7 +20,7 @@ func AppVersion(c *gin.Context) {
 	}
 	latest, err := service.LatestVersion()
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"version": current, "latest_version": latest, "update_available": err == nil && semver.Compare(latest, current) > 0, "check_failed": err != nil, "check_enabled": service.UpdateCheckEnabled()})
+	c.JSON(http.StatusOK, gin.H{"version": current, "web_revision": web.Revision, "latest_version": latest, "update_available": err == nil && semver.Compare(latest, current) > 0, "check_failed": err != nil, "check_enabled": service.UpdateCheckEnabled()})
 }
 
 func AppChangelog(c *gin.Context) {

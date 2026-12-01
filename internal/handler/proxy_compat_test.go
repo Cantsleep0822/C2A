@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,104 @@ func TestMirror429ImmediatelyUpdatesAccountLimit(t *testing.T) {
 				t.Fatalf("mirror quota lost or response changed: %s %+v %v", data, account.RateLimits, err)
 			}
 		})
+	}
+}
+
+func TestMirrorFreeQuotaReachesSerializedAdminAccount(t *testing.T) {
+	before, _ := yaml.Marshal(config.Get())
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	config.Load()
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { service.CloseNativeSessions(); repository.CloseDB() })
+	a := &repository.Account{Email: "mirror-free@example.test", Status: "active", Cookies: map[string]string{"sessionKey": "fixture"}, SubscriptionPlan: "claude_free", Models: []repository.AccountModel{{ID: "claude-sonnet-test"}}}
+	if err := repository.UpsertAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	reset := time.Now().UTC().Truncate(time.Second).Add(4 * time.Hour)
+	body := fmt.Sprintf(`{"error":{"type":"rate_limit_error","details":{"message_limit":{"type":"exceeded_limit","resetsAt":%d,"representativeClaim":"five_hour","windows":{"5h":{"status":"exceeded_limit","resets_at":%d,"utilization":1.01}}}}}}`, reset.Unix(), reset.Unix())
+	req := httptest.NewRequest("POST", "https://claude.ai/api/organizations/org/chat_conversations/conv/completion", nil)
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, &proxyCtx{onMain: true, email: a.Email}))
+	resp := &http.Response{StatusCode: 429, Request: req, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
+	if err := proxyModifyResponse(resp); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(data) != body {
+		t.Fatal("mirror 429 body changed")
+	}
+	router := gin.New()
+	router.GET("/api/accounts", AdminAccounts)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/api/accounts", nil))
+	var result struct {
+		Accounts []service.PublicAccount  `json:"accounts"`
+		Native   service.NativePoolStatus `json:"native"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Accounts) != 1 {
+		t.Fatalf("account response failed: %d %s", w.Code, w.Body.String())
+	}
+	account := result.Accounts[0]
+	if account.Status != "limited" || len(account.RateLimits) != 1 || !account.RateLimits[0].Until.Equal(reset) || account.Usage.Windows["5h"].Utilization != 1.01 || result.Native.Accounts[0].Reason != "quota" {
+		t.Fatalf("public account and scheduler disagree: %s", w.Body.String())
+	}
+}
+
+func TestMirrorCompletionAccountingCannotHideQuotaResponse(t *testing.T) {
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	settings := config.Get()
+	before, _ := yaml.Marshal(settings)
+	settings.AdminPassword = "mirror-quota-test"
+	data, _ := yaml.Marshal(settings)
+	if err := config.ConfigurePersistence(data, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.CloseDB() })
+	account := repository.Account{Email: "mirror-shape@example.test", OrgUUID: "fixture-org", Status: "active", Cookies: map[string]string{"sessionKey": "fixture-only"}}
+	if err := repository.UpsertAccount(&account); err != nil {
+		t.Fatal(err)
+	}
+	old := newProxy
+	newProxy = buildReverseProxy()
+	t.Cleanup(func() { newProxy = old })
+	// A valid JSON payload with fields the local token estimator cannot decode.
+	const body = `{"prompt":[{"type":"text","text":"OK"}],"model":"claude-sonnet-test","attachments":[{"extracted_content":{"text":"fixture"}}]}`
+	reset := time.Now().UTC().Truncate(time.Second).Add(4 * time.Hour)
+	response := fmt.Sprintf(`{"error":{"type":"rate_limit_error","details":{"message_limit":{"type":"exceeded_limit","resetsAt":%d,"windows":{"5h":{"status":"exceeded_limit","resets_at":%d}}}}}}`, reset.Unix(), reset.Unix())
+	calls := 0
+	newProxy.Transport = mirrorRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls++
+		forwarded, err := io.ReadAll(r.Body)
+		if err != nil || string(forwarded) != body || r.URL.Host != upstreamHost {
+			t.Fatalf("completion payload changed: %s %v", forwarded, err)
+		}
+		pc := r.Context().Value(ctxKey{}).(*proxyCtx)
+		if pc.usage == nil || pc.usage.Model != "claude-sonnet-test" {
+			t.Fatal("unrecognized prompt suppressed stream usage observation")
+		}
+		return &http.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response)), Request: r}, nil
+	})
+	router := gin.New()
+	router.NoRoute(ServeMainProxy)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := httptest.NewRequest(http.MethodPost, "/api/organizations/fixture-org/chat_conversations/74aa6184-246c-438c-8646-99d83f742a23/completion", strings.NewReader(body)).WithContext(ctx)
+	r.AddCookie(&http.Cookie{Name: middleware.AuthCookieName, Value: settings.AdminPassword})
+	r.AddCookie(&http.Cookie{Name: "pool_acct", Value: url.QueryEscape(account.Email)})
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, r)
+	view := service.PublicAccountView(&account)
+	if calls != 1 || w.Code != 429 || w.Body.String() != response || view.Status != "limited" || len(view.RateLimits) != 1 || !view.RateLimits[0].Until.Equal(reset) {
+		t.Fatalf("upstream quota response lost: calls=%d status=%d view=%+v", calls, w.Code, view.RateLimits)
 	}
 }
 

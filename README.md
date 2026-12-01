@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本 `v1.3.15-native.17` 增加账号限额标签与自动恢复调度，按官方时间或明确标注的退避时间暂停受限账号，并延长本地工具回执等待期限。限额查询和保存放在后台，正常请求只检查内存状态。详见 [本次修复](docs/FIXES_NATIVE_17.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本仍为 `v1.3.15-native.17`，已实测免费账号 429 返回的官方 5 小时额度恢复时间，并完善限额标签、即时暂停与到期恢复。账号列表、详情和调度共享限额状态；同版本更新增加页面刷新提示。正常请求只检查内存，已取得官方时间时不额外查询上游，用量保存与未知时间的补查在后台处理。详见 [本次修复](docs/FIXES_NATIVE_17.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

@@ -30,23 +30,24 @@ type claudeNativeBackend struct {
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
 
-func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID string) string {
+func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID string) (string, json.RawMessage) {
 	var snapshot struct {
-		Messages []struct {
+		MessageLimit json.RawMessage `json:"message_limit"`
+		Messages     []struct {
 			ID         string `json:"uuid"`
 			Sender     string `json:"sender"`
 			StopReason string `json:"stop_reason"`
 		} `json:"chat_messages"`
 	}
 	if err := b.client.fetchConversation(ctx, b.baseURL, b.conversation, &snapshot); err != nil {
-		return ""
+		return "", nil
 	}
 	for _, message := range snapshot.Messages {
 		if message.ID == assistantID && message.Sender == "assistant" {
-			return message.StopReason
+			return message.StopReason, snapshot.MessageLimit
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func (b *claudeNativeBackend) omittedNativeTools() []string { return b.omittedTools }

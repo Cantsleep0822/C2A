@@ -254,6 +254,43 @@ func TestQuotaMessageLimitWithoutResetUsesBackoff(t *testing.T) {
 	}
 }
 
+func TestFreeQuotaSSEAndClosedToolRetryKeepOfficialDeadline(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	reset := time.Now().UTC().Truncate(time.Second).Add(4 * time.Hour)
+	go f.send(t, toolEvents("free-quota-tool")...)
+	r := nativeReq()
+	first, err := m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go f.send(t, `{"type":"message_limit","message_limit":`+freeQuotaSnapshot(reset)+`}`, `{"type":"message_delta","delta":{"stop_reason":"usage_limit"}}`, `{"type":"message_stop"}`)
+	accounts, _ := m.accounts(context.Background())
+	deadline := time.Now().Add(2 * time.Second)
+	for m.quotas.publicView(&accounts[0], time.Now()).Status != "limited" {
+		if time.Now().After(deadline) {
+			t.Fatal("limit waited for the next tool result")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.Results = []NativeResult{{ID: "free-quota-tool", Content: "done"}}
+	for range 2 {
+		out, err := m.Run(context.Background(), r, nil)
+		requireNativeError(t, err, "upstream_rate_limited")
+		failure := err.(*NativeError)
+		if !failure.NoRetry || failure.RetryAfter < 14390 || out.SessionID != first.SessionID {
+			t.Fatalf("closed stream lost quota metadata: %+v", failure)
+		}
+	}
+	view := m.quotas.publicView(&accounts[0], time.Now())
+	if len(view.RateLimits) != 1 || !view.RateLimits[0].Until.Equal(reset) {
+		t.Fatalf("retries extended official recovery time: %+v", view.RateLimits)
+	}
+	if m.quotas.publicView(&accounts[0], reset).Status != "active" {
+		t.Fatal("official expiry still blocked account")
+	}
+}
+
 func TestQuotaBackgroundPersistenceAndShutdown(t *testing.T) {
 	before, _ := yaml.Marshal(config.Get())
 	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })

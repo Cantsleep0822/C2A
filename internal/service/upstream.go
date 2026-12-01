@@ -88,6 +88,9 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 			failure.Message += "; upstream_error=" + label
 		}
 		failure.quotaHints = responseQuotaHints(retryAfter, data, time.Now().UTC())
+		if status == 429 {
+			failure.quotaUsage = responseAccountUsage(data, time.Now().UTC())
+		}
 		for _, hint := range failure.quotaHints {
 			failure.RetryAfter = max(failure.RetryAfter, max(1, int(time.Until(hint.Until).Seconds()+0.999)))
 		}
