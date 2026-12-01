@@ -73,6 +73,7 @@ func NewMainEngine() *gin.Engine {
 	admin.POST("/keys/delete", handler.AdminDeleteKey)
 
 	admin.GET("/logs", handler.AdminListLogs)
+	admin.GET("/logs/live", adapter.AdminLiveNativeStreams)
 	admin.GET("/usage", handler.AdminUsage)
 	admin.GET("/logs/:id", handler.AdminGetLog)
 	admin.GET("/logs/:id/conversation", handler.AdminReadConversation)

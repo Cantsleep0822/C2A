@@ -30,6 +30,7 @@ type nativeRequestEntry struct {
 	digest                      [32]byte
 	requestID, sessionID, cause string
 	causeStatus                 int
+	quotaMessage                string
 	expires                     time.Time // Zero while the request owns the admission.
 }
 
@@ -45,7 +46,7 @@ type nativeRequestAdmission struct {
 	entry    *nativeRequestEntry
 }
 
-func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string, stream bool) (nativeRequestKey, [32]byte, error) {
+func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (nativeRequestKey, [32]byte, error) {
 	var digest [32]byte
 	var key nativeRequestKey
 	claudeClient := strings.HasPrefix(c.Request.UserAgent(), "claude-cli/") || c.GetHeader("X-Claude-Code-Session-ID") != ""
@@ -56,7 +57,7 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string, st
 			return key, digest, &service.NativeError{Status: http.StatusBadRequest, Code: "invalid_idempotency_key", Message: "Idempotency-Key must be a single value of 1 to 128 printable ASCII characters", NoRetry: true}
 		}
 		key.explicitID = id
-	} else if !stream || !claudeClient && (endpoint != "chat/completions" || !containsClaudeCodeInstructions(raw)) {
+	} else if !claudeClient && (endpoint != "chat/completions" || !containsClaudeCodeInstructions(raw)) {
 		return key, digest, nil
 	}
 
@@ -69,10 +70,17 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string, st
 		if !claudeClient && !containsClaudeCodeSystemMessage(body["messages"]) {
 			return key, digest, nil
 		}
-		// Claude Code can reduce its requested maximum on an automatic retry.
-		// Neither field is used by the native website transport.
+		// Claude Code can change delivery and maximum length during fallback.
+		// These fields do not change the native generation.
+		delete(body, "stream")
+		delete(body, "stream_options")
 		delete(body, "max_tokens")
 		delete(body, "max_completion_tokens")
+		var thinking map[string]json.RawMessage
+		if json.Unmarshal(body["thinking"], &thinking) == nil && thinking["display"] != nil {
+			delete(thinking, "display")
+			body["thinking"], _ = json.Marshal(thinking)
+		}
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -118,7 +126,7 @@ func containsClaudeCodeSystemMessage(raw json.RawMessage) bool {
 	return false
 }
 
-func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, requestID string, now time.Time) (*nativeRequestAdmission, nativeRequestEntry, error) {
+func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, requestID string, now time.Time, lookupOnly bool) (*nativeRequestAdmission, nativeRequestEntry, error) {
 	if key == (nativeRequestKey{}) {
 		return nil, nativeRequestEntry{}, nil
 	}
@@ -136,15 +144,27 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 		if !prior.expires.IsZero() && !now.Before(prior.expires) {
 			delete(r.entries, key)
 		} else {
+			status := http.StatusUnprocessableEntity
 			code, message := "native_request_already_processed", "The original native request already ended. Inspect its result before starting new work."
 			switch {
 			case digest != prior.digest:
 				code, message = "native_idempotency_conflict", "This Idempotency-Key already belongs to a different request."
 			case prior.expires.IsZero():
 				code, message = "native_request_in_progress", "The original native request is still running. Inspect that request before submitting again."
+			case prior.quotaMessage != "":
+				// Claude Code probes thinking compatibility on 400/422 and
+				// retries with a changed body. An automatic replay depends on
+				// the original generation, which already failed on quota.
+				if key.explicitID == "" {
+					status = http.StatusFailedDependency
+				}
+				message = "Replay blocked for original request " + prior.requestID + " (upstream quota 429). " + prior.quotaMessage
 			}
-			return nil, *prior, &service.NativeError{Status: http.StatusUnprocessableEntity, Code: code, Message: message, NoRetry: true, CauseCode: prior.cause, CauseStatus: prior.causeStatus}
+			return nil, *prior, &service.NativeError{Status: status, Code: code, Message: message, NoRetry: true, CauseCode: prior.cause, CauseStatus: prior.causeStatus}
 		}
+	}
+	if lookupOnly {
+		return nil, nativeRequestEntry{}, nil
 	}
 	if len(r.entries) >= nativeRequestLimit {
 		return nil, nativeRequestEntry{}, &service.NativeError{Status: http.StatusServiceUnavailable, Code: "native_request_tracking_full", Message: "Native request tracking is temporarily full", RetryAfter: 15}
@@ -178,6 +198,11 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	}
 	if failure != nil {
 		a.entry.cause, a.entry.causeStatus = failure.Code, failure.Status
+		if failure.Status == http.StatusTooManyRequests && failure.Code == "upstream_rate_limited" && failure.NoRetry {
+			// This message is constructed locally and includes the known
+			// account dispatch deadline. Relays may drop the cause fields.
+			a.entry.quotaMessage = failure.Message
+		}
 	}
 	a.entry.expires = now.Add(ttl)
 }

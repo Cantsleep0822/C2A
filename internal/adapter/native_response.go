@@ -92,12 +92,15 @@ func DeleteNativeSession(c *gin.Context) {
 
 func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool) {
 	started := time.Now()
-	key, digest, err := nativeAdmissionKey(c, raw, endpoint, stream)
+	key, digest, err := nativeAdmissionKey(c, raw, endpoint)
 	if err != nil {
 		nativeAPIError(c, err)
 		return
 	}
-	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started)
+	// Non-streaming Claude Code requests can be a fallback of an admitted
+	// stream. Only streams and explicit idempotency keys create entries.
+	lookupOnly := !stream && key.explicitID == ""
+	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started, lookupOnly)
 	if err != nil {
 		if original.requestID != "" {
 			c.Set("native_original_request_id", original.requestID)
@@ -124,6 +127,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		outputSchema, err = prepareNativeJSONOutput(raw, endpoint, &r)
 	}
 	defer func() {
+		if timing.progress != nil {
+			defer liveNativeStreams.Delete(timing.progress.requestID)
+		}
 		writeFailed := (wire != nil && wire.sseWriter.err != nil) || (heartbeat != nil && heartbeat.err != nil)
 		disconnected := stream && ran && (writeFailed || c.Request.Context().Err() != nil)
 		if disconnected && toolID != "" {
@@ -162,6 +168,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		wire.timing = &timing
 	}
 	if stream {
+		timing.progress = trackNativeStream(c.GetString("request_id"), endpoint, model, started)
 		// Start lazily so early validation/upstream failures retain HTTP status.
 		internalBlocks := map[int]bool{}
 		emit = func(e service.NativeEvent) {
@@ -180,6 +187,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				return
 			}
 			timing.mark(&timing.firstUpstream)
+			timing.progress.observe(e)
 			if outputSchema != nil {
 				return // Publish this response only after validating the whole JSON object.
 			}
@@ -220,6 +228,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				cancel()
 			}
 		})
+		timing.progress.finish()
 	} else {
 		if admission != nil {
 			emit = func(e service.NativeEvent) {
@@ -254,6 +263,12 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			terminal := *limit
 			terminal.NoRetry = true
 			err = &terminal
+			// An SSE flush can make the client retry before this handler returns.
+			// Publish the final quota outcome before sending the terminal frame.
+			if admission != nil {
+				admission.finish(out, &terminal, ran, time.Now())
+				admission = nil
+			}
 		}
 		if stream && ctx.Err() != nil {
 			return
@@ -348,6 +363,7 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 type nativeStreamTiming struct {
 	started                                             time.Time
 	firstUpstream, firstReasoning, firstText, firstTool int64
+	progress                                            *nativeStreamProgress
 }
 
 func (t *nativeStreamTiming) mark(value *int64) {
@@ -376,6 +392,11 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		FirstUpstreamMs: timing.firstUpstream, FirstReasoningMs: timing.firstReasoning, FirstTextMs: timing.firstText, FirstToolMs: timing.firstTool,
 		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens,
 	}
+	if timing.progress != nil {
+		progress := timing.progress.snapshot(false)
+		entry.ThinkingBlockMs = progress.ThinkingMs
+		entry.FirstSummaryMs, entry.LastSummaryMs, entry.SummaryUpdates = progress.FirstSummaryMs, progress.LastSummaryMs, progress.SummaryUpdates
+	}
 	entry.RequestID = requestID
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
@@ -389,6 +410,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 				details, _ := json.Marshal(ne.Details)
 				entry.Error += " (accounts=" + string(details) + ")"
 			}
+		}
+		if c.Writer.Written() && c.Writer.Status() != entry.StatusCode {
+			entry.TransportStatusCode = c.Writer.Status()
 		}
 		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
 	}
@@ -755,6 +779,7 @@ func (n *nativeOutput) fail(err error) {
 		payload["type"] = ne.APIType()
 		payload["code"] = ne.Code
 		payload["message"] = ne.Message
+		payload["status"] = nativeHTTPStatus(ne)
 		addNativeErrorCause(payload, ne)
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details

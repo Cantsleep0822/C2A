@@ -895,6 +895,7 @@ function switchPage(name) {
   if (name === "pool") pool.load();
   if (name === "system") loadConfig();
   if (name === "keys") loadKeys();
+  watchLiveLogs(name === "logs");
   if (name === "logs") loadLogs();
 }
 
@@ -960,8 +961,54 @@ async function deleteKey(id) {
 let logsPage = 1;
 let logsPageSize = 10;
 let logsTotal = 0;
+let liveLogsGeneration = 0;
+let liveLogsTimer;
 const fmtSeconds = (ms) => ms ? `${(ms / 1000).toFixed(2)} s` : "—";
 const logNumbers = new Intl.NumberFormat("zh-CN");
+
+function fmtLogDuration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : fmtSeconds(ms);
+}
+
+function watchLiveLogs(active) {
+  const generation = ++liveLogsGeneration;
+  clearTimeout(liveLogsTimer);
+  if (active) loadLiveLogs(generation);
+}
+
+async function loadLiveLogs(generation) {
+  const panel = $("#logs-live");
+  try {
+    const { streams = [], total, detailed } = await api("/api/logs/live");
+    if (generation !== liveLogsGeneration) return;
+    const wasVisible = !panel.classList.contains("hidden");
+    panel.classList.toggle("hidden", streams.length === 0);
+    if (!streams.length) {
+      panel.replaceChildren();
+      if (wasVisible && logsPage === 1 && !$("#logs-body .log-check:checked")) loadLogs();
+      return;
+    }
+    panel.innerHTML = `<div class="logs-live-head"><strong>进行中的流式调用</strong><span>${total > streams.length ? `显示最近 ${streams.length} 条，共 ${total} 条` : `${total} 条`}</span></div>` + streams.map((s) => `
+      <article class="logs-live-stream">
+        <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
+        <div class="logs-live-metrics">
+          <code>${esc(s.request_id)}</code>
+          ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
+          ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于请求开始后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
+        </div>
+        ${s.latest_summary ? `<p>${esc(s.latest_summary)}</p>` : ""}
+      </article>`).join("") + (detailed ? "" : `<small>开启详细请求日志后可查看网页公开思考摘要。</small>`);
+  } catch {
+    if (generation === liveLogsGeneration && !panel.classList.contains("hidden")) {
+      panel.textContent = "实时进度加载失败";
+    }
+  } finally {
+    if (generation === liveLogsGeneration) {
+      liveLogsTimer = setTimeout(() => loadLiveLogs(generation), 2500);
+    }
+  }
+}
 
 async function loadLogs() {
   const body = $("#logs-body");
@@ -985,17 +1032,19 @@ async function loadLogs() {
         const firstLabel = l.first_upstream_ms ? "首次输出" : "首字";
         const outcome = logOutcome(l);
         const durationTone = l.duration_ms === 0 ? "muted" : l.duration_ms <= 30000 ? "ok" : l.duration_ms <= 60000 ? "warn" : "err";
-        return `<tr data-log-id="${l.id}" class="${l.success ? "" : "log-failed"}">
+        const statusTone = l.success ? "ok" : l.original_request_id ? "warn" : "err";
+        const error = logErrorMessage(l);
+        return `<tr data-log-id="${l.id}" class="${statusTone === "err" ? "log-failed" : ""}">
         <td><input class="log-check" type="checkbox" value="${l.id}" aria-label="选择日志 ${l.id}"></td>
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
         <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
         <td class="log-tps">${l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
-        <td class="log-status-col"><span class="log-status ${l.success ? "ok" : "err"}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
+        <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
         <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
         <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(l.first_token_ms)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
-        <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(l.error)}">${l.error ? `<span class="log-error-preview">${esc(l.error)}</span>` : "查看详情"}</button></td>
+        <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(error)}">${error ? `<span class="log-error-preview">${esc(error)}</span>` : "查看详情"}</button></td>
       </tr>`;
       })
       .join("");
@@ -1048,6 +1097,7 @@ async function showLogDetail(id) {
   try {
     const data = await api(`/api/logs/${id}`);
     const l = data.log;
+    const result = l.transport_status_code ? `调用 ${l.status_code} · HTTP ${l.transport_status_code}` : `HTTP ${l.status_code || "—"}`;
     $("#log-detail-title").innerHTML = `调用详情 <span>#${l.id}</span>`;
     $("#log-detail-body").innerHTML = `
       <div class="log-detail-meta">
@@ -1059,9 +1109,11 @@ async function showLogDetail(id) {
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
-        ${logMeta("结果", `${logOutcome(l)} · HTTP ${l.status_code || "—"}`, fmtTime(l.created_at))}
+        ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
         ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} ${l.first_upstream_ms ? "首次输出" : "首字"}`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
         ${l.first_upstream_ms ? logMeta("流式进度", `上游 ${fmtSeconds(l.first_upstream_ms)} · 思考 ${fmtSeconds(l.first_reasoning_ms)}`, `正文 ${fmtSeconds(l.first_text_ms)} · 工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
+        ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
+        ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
         ${logMeta("用量来源", "可见文本估算", "缓存用量未提供")}
       </div>
@@ -1076,8 +1128,22 @@ async function showLogDetail(id) {
 }
 
 function logOutcome(log) {
+  if (log.original_request_id) {
+    return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
+  }
   if (!log.success) return "失败";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
+}
+
+function logErrorFields(log) {
+  if (log.error?.startsWith("{")) {
+    try { return JSON.parse(log.error); } catch { return null; }
+  }
+  return null;
+}
+
+function logErrorMessage(log) {
+  return logErrorFields(log)?.message || log.error || "";
 }
 
 function logMeta(label, value, sub = "") {

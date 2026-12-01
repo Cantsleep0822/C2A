@@ -165,7 +165,7 @@ func nativeError(status int, code, message string) error {
 // SDKs use the standard error type; code retains the precise gateway diagnosis.
 func (e *NativeError) APIType() string {
 	switch e.Status {
-	case 400, 409, 422:
+	case 400, 409, 422, 424:
 		return "invalid_request_error"
 	case 401:
 		return "authentication_error"
