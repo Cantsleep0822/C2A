@@ -9,13 +9,36 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/middleware"
 	"claude2api/internal/repository"
+	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 )
+
+func TestMirror429ImmediatelyUpdatesAccountLimit(t *testing.T) {
+	for _, contentType := range []string{"application/json", "text/plain"} {
+		t.Run(contentType, func(t *testing.T) {
+			email := "mirror-quota-" + contentType + "@example.test"
+			req := httptest.NewRequest("POST", "https://claude.ai/api/organizations/org/chat_conversations/conv/completion", nil)
+			req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, &proxyCtx{onMain: true, email: email}))
+			body := `{"error":{"type":"rate_limit_error","message":"upstream fixture"}}`
+			resp := &http.Response{StatusCode: 429, Request: req, Header: http.Header{"Content-Type": {contentType}, "Retry-After": {"3600"}}, Body: io.NopCloser(strings.NewReader(body))}
+			if err := proxyModifyResponse(resp); err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			account := service.PublicAccountView(&repository.Account{Email: email})
+			if err != nil || string(data) != body || resp.StatusCode != 429 || len(account.RateLimits) != 1 || time.Until(account.RateLimits[0].Until) < 3590*time.Second {
+				t.Fatalf("mirror quota lost or response changed: %s %+v %v", data, account.RateLimits, err)
+			}
+		})
+	}
+}
 
 func TestMirrorKeepsFrameRoutingAndExpectedAccount(t *testing.T) {
 	r := httptest.NewRequest("GET", "https://gateway.test/api/frame/types?org=selected-org", nil)

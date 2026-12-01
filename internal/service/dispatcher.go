@@ -1,10 +1,12 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
@@ -44,7 +46,8 @@ func pickAPIAccount(model string) *repository.Account {
 	for i := range accounts {
 		if AccountUsable(&accounts[i]) {
 			active[accounts[i].Email] = true
-			if AccountSupportsModel(&accounts[i], model) {
+			accountQuotas.hydrate(accounts[i])
+			if AccountSupportsModel(&accounts[i], model) && accountQuotas.blocked(accounts[i], model, time.Now()).IsZero() {
 				usable = append(usable, accounts[i])
 			}
 		}
@@ -92,19 +95,50 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 	}
 
 	var lastErr error
+	recordFailure := func(email string, err error) {
+		lastErr = err
+		var failure *NativeError
+		if errors.As(err, &failure) {
+			res.StatusCode = failure.Status
+			if failure.Code == "upstream_rate_limited" {
+				now := time.Now().UTC()
+				until := accountQuotas.observeLimit(email, reqModel, failure.quotaHints, now)
+				failure.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
+			}
+		}
+	}
 	for attempt := 0; attempt <= retries; attempt++ {
 		acct := pickAPIAccount(reqModel)
 		if acct == nil {
+			var earliest time.Time
+			for _, a := range repository.LoadAccounts() {
+				if AccountUsable(&a) && AccountSupportsModel(&a, reqModel) {
+					if until := accountQuotas.blocked(a, reqModel, time.Now()); !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+						earliest = until
+					}
+				}
+			}
+			if !earliest.IsZero() {
+				return res, &CompletionError{StatusCode: 429, Err: quotaError(earliest)}
+			}
+			if lastErr != nil {
+				return res, &CompletionError{StatusCode: res.StatusCode, Err: lastErr}
+			}
 			return res, fmt.Errorf("没有可使用模型 %s 的账号，请刷新账号模型记录", reqModel)
 		}
 		email := acct.Email
 		res.Account = email
 		lease := clientFor(acct, s.Proxy)
 		lease.Lock()
+		if until := accountQuotas.blocked(*acct, reqModel, time.Now()); !until.IsZero() {
+			lastErr, res.StatusCode = quotaError(until), 429
+			lease.Unlock()
+			continue
+		}
 		client := lease.ClaudeAI
 		if !lease.ready {
 			if err := client.WarmUp(); err != nil {
-				lastErr = err
+				recordFailure(email, err)
 				slog.Warn("[API] 初始化网页会话失败，换号重试", "email", email, "err", err)
 				lease.Unlock()
 				continue
@@ -118,7 +152,7 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 		if acct.OrgUUID == "" {
 			info, err := client.GetUserInfo()
 			if err != nil {
-				lastErr = err
+				recordFailure(email, err)
 				slog.Warn("[API] 查询账号信息失败，换号重试", "email", email, "err", err)
 				lease.Unlock()
 				continue
@@ -148,7 +182,7 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 
 		convID, err := client.CreateConversation(model, think)
 		if err != nil {
-			lastErr = err
+			recordFailure(email, err)
 			if s.RemoveInvalidAccount && strings.Contains(err.Error(), "account_session_invalid") {
 				repository.DeleteAccount(email)
 				slog.Warn("[API] 会话失效，已立即移除账号", "email", email)
@@ -183,7 +217,7 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			slog.Info("[API] 完成一次对话", "email", email, "model", reqModel)
 			return res, nil
 		}
-		lastErr = err
+		recordFailure(email, err)
 		if emitted {
 			slog.Warn("[API] 流式输出中途失败，已输出部分内容，不再重试", "email", email, "err", err)
 			return res, &CompletionError{StatusCode: code, Err: fmt.Errorf("流式输出中断: %w", err)}

@@ -169,3 +169,20 @@ func TestUpstreamStatus(t *testing.T) {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestLegacyQuotaKeepsRetryAfter(t *testing.T) {
+	legacyTestMode(t)
+	old := runner
+	runner = testRunner(func(string, service.Prompt, func(string)) (service.CompletionResult, error) {
+		return service.CompletionResult{StatusCode: 429}, &service.CompletionError{StatusCode: 429, Err: &service.NativeError{Status: 429, Code: "upstream_rate_limited", Message: "account temporarily limited", RetryAfter: 3600}}
+	})
+	t.Cleanup(func() { runner = old })
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	OpenAIChat(c)
+	if w.Code != 429 || w.Header().Get("Retry-After") != "3600" || !strings.Contains(w.Body.String(), "rate_limit_error") {
+		t.Fatalf("legacy API lost quota contract: %d %s", w.Code, w.Body.String())
+	}
+}

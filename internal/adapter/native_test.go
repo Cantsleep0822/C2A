@@ -387,6 +387,8 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 	}{
 		{429, "native_accounts_busy", "rate_limit_error", 2, false},
 		{429, "native_accounts_cooling_down", "rate_limit_error", 60, false},
+		{429, "native_account_rate_limited", "rate_limit_error", 21600, false},
+		{429, "native_quota_exceeded", "rate_limit_error", 604800, false},
 		{429, "upstream_rate_limited", "rate_limit_error", 60, true},
 		{404, "native_model_unavailable", "not_found_error", 0, false},
 		{503, "native_database_unavailable", "overloaded_error", 5, false},

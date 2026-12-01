@@ -23,6 +23,23 @@ type Account struct {
 	UsageUpdatedAt   *time.Time        `json:"usage_updated_at"`
 	Models           []AccountModel    `json:"models" gorm:"serializer:json;type:text"`
 	ModelsUpdatedAt  *time.Time        `json:"models_updated_at"`
+	Quota            *AccountQuota     `json:"-" gorm:"serializer:json;type:text"`
+	QuotaUpdatedAt   *time.Time        `json:"-"`
+}
+
+// Quota is independent of credential status. Expired deadlines need no write
+// to become usable again; observations survive process restarts.
+type AccountQuota struct {
+	Limits map[string]AccountRateLimit `json:"limits"`
+}
+
+type AccountRateLimit struct {
+	Scope      string    `json:"scope"`
+	Until      time.Time `json:"until"`
+	ObservedAt time.Time `json:"observed_at"`
+	Source     string    `json:"source"`
+	Attempts   int       `json:"attempts,omitempty"`
+	Window     string    `json:"window,omitempty"`
 }
 
 type AccountModel struct {
@@ -116,15 +133,35 @@ func UpdateAccountContext(parent context.Context, email string, mutate func(*Acc
 		return false
 	}
 	mutate(a)
-	return db.Omit("Usage", "UsageUpdatedAt").Save(a).Error == nil
+	return db.Omit("Usage", "UsageUpdatedAt", "Quota", "QuotaUpdatedAt").Save(a).Error == nil
+}
+
+func UpdateAccountQuota(email string, quota *AccountQuota, capturedAt time.Time) error {
+	return UpdateAccountQuotaContext(context.Background(), email, quota, capturedAt)
+}
+
+func UpdateAccountQuotaContext(parent context.Context, email string, quota *AccountQuota, capturedAt time.Time) error {
+	if db == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	return db.WithContext(ctx).Model(&Account{}).
+		Where("email = ? AND (quota_updated_at IS NULL OR quota_updated_at < ?)", email, capturedAt).
+		Select("Quota", "QuotaUpdatedAt").
+		UpdateColumns(&Account{Quota: quota, QuotaUpdatedAt: &capturedAt}).Error
 }
 
 // UpdateAccountUsage 只更新额度，避免与账号刷新互相覆盖。
 func UpdateAccountUsage(email string, usage *AccountUsage, capturedAt time.Time) error {
+	return UpdateAccountUsageContext(context.Background(), email, usage, capturedAt)
+}
+
+func UpdateAccountUsageContext(parent context.Context, email string, usage *AccountUsage, capturedAt time.Time) error {
 	if db == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	return db.WithContext(ctx).Model(&Account{}).
 		Where("email = ? AND (usage_updated_at IS NULL OR usage_updated_at < ?)", email, capturedAt).

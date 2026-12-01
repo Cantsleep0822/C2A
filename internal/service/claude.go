@@ -105,6 +105,11 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 		if err != nil {
 			return err
 		}
+		if resp.StatusCode == fhttp.StatusTooManyRequests {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+			resp.Body.Close()
+			return upstreamResponseRejection(resp.StatusCode, "session initialization", resp.Header.Get("Retry-After"), data)
+		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode < 300 {
@@ -141,14 +146,15 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != fhttp.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		return nil, upstreamResponseRejection(resp.StatusCode, "account lookup", resp.Header.Get("Retry-After"), data)
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("读取响应体失败: %w", err)
 	}
 	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode)
-	if resp.StatusCode != fhttp.StatusOK {
-		return nil, upstreamRejection(resp.StatusCode, "account lookup")
-	}
 
 	var acct ClaudeAccount
 	if err := json.Unmarshal(body, &acct); err != nil {
@@ -281,10 +287,11 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 		return fmt.Errorf("更新设置失败: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
-		return upstreamRejection(resp.StatusCode, "thinking settings")
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		return upstreamResponseRejection(resp.StatusCode, "thinking settings", resp.Header.Get("Retry-After"), data)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -327,12 +334,13 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		return "", upstreamResponseRejection(resp.StatusCode, "conversation creation", resp.Header.Get("Retry-After"), data)
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("读取响应体失败: %w", err)
-	}
-	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", upstreamRejection(resp.StatusCode, "conversation creation")
 	}
 
 	var out struct {
@@ -427,8 +435,10 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	defer func() { resp.Body.Close() }()
 
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
-		body, _ := io.ReadAll(resp.Body)
-		return 429, nil, fmt.Errorf("rate limit exceeded: %s", string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		now := time.Now().UTC()
+		until := accountQuotas.observeLimit(email, model, responseQuotaHints(resp.Header.Get("Retry-After"), body, now), now)
+		return 429, nil, quotaError(until)
 	}
 	if resp.StatusCode != fhttp.StatusOK {
 		body, readErr := io.ReadAll(resp.Body)
@@ -442,7 +452,12 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d: %s", resp.StatusCode, bodyText)
 	}
 	resp.Body = CaptureAccountUsage(resp.Body, record, inputTokens)
-	return 200, record, parseCompletionSSE(resp.Body, onText)
+	err = parseCompletionSSE(resp.Body, onText)
+	var failure *NativeError
+	if errors.As(err, &failure) {
+		return failure.Status, record, err
+	}
+	return 200, record, err
 }
 
 // parseCompletionSSE 解析 completion 流。
@@ -472,8 +487,17 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 		if err := json.Unmarshal([]byte(line[6:]), &ev); err != nil {
 			continue
 		}
-		if ev.Type == "error" && ev.Error.Message != "" {
-			return fmt.Errorf("upstream: %s", ev.Error.Message)
+		if ev.Type == "error" {
+			return nativeStreamError(ev.Error.Type)
+		}
+		if ev.Type == "message_delta" || ev.Type == "message_stop" {
+			reason := ev.StopReason
+			if ev.Delta.StopReason != "" {
+				reason = ev.Delta.StopReason
+			}
+			if failure := nativeStopError(reason); failure != nil {
+				return failure
+			}
 		}
 		switch ev.ContentBlock.Type {
 		case "tool_use":

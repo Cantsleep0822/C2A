@@ -338,7 +338,10 @@ func proxyModifyResponse(resp *http.Response) error {
 		}
 	}
 	injectBar := pc.onMain && !pc.publicAsset && strings.Contains(ct, "text/html")
-	if !needRewrite && !injectBar {
+	captureLimit := pc.onMain && !pc.publicAsset && pc.email != "" && resp.StatusCode == http.StatusTooManyRequests &&
+		resp.Request != nil && strings.Contains(resp.Request.URL.Path, "/chat_conversations/") &&
+		(strings.HasSuffix(resp.Request.URL.Path, "/completion") || strings.HasSuffix(resp.Request.URL.Path, "/tool_result"))
+	if !needRewrite && !injectBar && !captureLimit {
 		return nil
 	}
 
@@ -356,6 +359,9 @@ func proxyModifyResponse(resp *http.Response) error {
 	resp.Body.Close()
 	if trace != nil && resp.StatusCode >= 400 {
 		trace.UpstreamError = utils.UpstreamErrorLabel(data)
+	}
+	if captureLimit {
+		service.RecordAccountRateLimit(pc.email, "", resp.Header.Get("Retry-After"), data)
 	}
 	if needRewrite {
 		data = rewriteBody(data, pc.mainOrig, pc.ucOrig)

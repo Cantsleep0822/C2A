@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
 	tlsclient "github.com/bogdanfinn/tls-client"
 )
@@ -77,6 +78,21 @@ func upstreamRejection(status int, stage string) error {
 		message += "; retry shortly"
 	}
 	return nativeError(status, code, message)
+}
+
+func upstreamResponseRejection(status int, stage, retryAfter string, data []byte) error {
+	rejection := upstreamRejection(status, stage)
+	if failure, ok := rejection.(*NativeError); ok {
+		if label := utils.UpstreamErrorLabel(data); label != "" {
+			failure.upstreamLabel = label
+			failure.Message += "; upstream_error=" + label
+		}
+		failure.quotaHints = responseQuotaHints(retryAfter, data, time.Now().UTC())
+		for _, hint := range failure.quotaHints {
+			failure.RetryAfter = max(failure.RetryAfter, max(1, int(time.Until(hint.Until).Seconds()+0.999)))
+		}
+	}
+	return rejection
 }
 
 func nativeSetupError(err error, stage string) error {

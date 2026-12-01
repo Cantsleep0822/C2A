@@ -14,17 +14,18 @@ import (
 
 // PublicAccount 是前端账号视图。
 type PublicAccount struct {
-	Email            string                    `json:"email"`
-	OrgUUID          string                    `json:"org_uuid"`
-	Status           string                    `json:"status,omitempty"`
-	SubscriptionPlan string                    `json:"subscription_plan"`
-	CreatedAt        time.Time                 `json:"created_at"`
-	UpdatedAt        time.Time                 `json:"updated_at"`
-	HasSession       bool                      `json:"has_session"`
-	Usage            *repository.AccountUsage  `json:"usage"`
-	UsageUpdatedAt   *time.Time                `json:"usage_updated_at"`
-	Models           []repository.AccountModel `json:"models"`
-	ModelsUpdatedAt  *time.Time                `json:"models_updated_at"`
+	Email            string                        `json:"email"`
+	OrgUUID          string                        `json:"org_uuid"`
+	Status           string                        `json:"status,omitempty"`
+	SubscriptionPlan string                        `json:"subscription_plan"`
+	CreatedAt        time.Time                     `json:"created_at"`
+	UpdatedAt        time.Time                     `json:"updated_at"`
+	HasSession       bool                          `json:"has_session"`
+	Usage            *repository.AccountUsage      `json:"usage"`
+	UsageUpdatedAt   *time.Time                    `json:"usage_updated_at"`
+	Models           []repository.AccountModel     `json:"models"`
+	ModelsUpdatedAt  *time.Time                    `json:"models_updated_at"`
+	RateLimits       []repository.AccountRateLimit `json:"rate_limits"`
 }
 
 func SessionKey(account *repository.Account) string {
@@ -78,6 +79,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 		UsageUpdatedAt:   account.UsageUpdatedAt,
 		Models:           AccountModels(account),
 		ModelsUpdatedAt:  account.ModelsUpdatedAt,
+		RateLimits:       accountQuotas.limits(*account, "", time.Now()),
 	}
 }
 

@@ -28,11 +28,13 @@ type NativeManager struct {
 	busy          map[string]int
 	maxPerAccount int
 	cooldown      map[string]time.Time
+	quotas        *accountQuotaTracker
 	accounts      func(context.Context) ([]repository.Account, error)
 	backend       func(context.Context, string, string) (NativeBackend, error)
 	resumeBackend func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions   int
 	ttl           time.Duration
+	toolTTL       time.Duration
 	stop          chan struct{}
 	changed       chan struct{}
 	waitTimeout   time.Duration
@@ -74,6 +76,7 @@ type nativeSession struct {
 	completed                                 *repository.NativeContinuation
 	restored, parentKnown                     bool
 	last                                      time.Time
+	generationStarted                         time.Time
 	closed                                    bool
 	opening                                   bool
 	reserved                                  bool
@@ -89,6 +92,8 @@ type nativePacket struct {
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
 	m.turnTimeout = 20 * time.Minute
+	m.toolTTL = 60 * time.Minute
+	m.quotas = newAccountQuotaTracker()
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -118,6 +123,7 @@ func DefaultNativeManager() *NativeManager {
 		defaultNativeManager.accounts = repository.LoadAccountsContext
 		defaultNativeManager.refreshModels = refreshNativeModels
 		defaultNativeManager.resumeBackend = resumeNativeBackend
+		defaultNativeManager.quotas = accountQuotas
 	}
 	return defaultNativeManager
 }
@@ -179,7 +185,11 @@ func (m *NativeManager) expire(now time.Time) {
 			}
 			idle := now.Sub(s.last)
 			terminal := s.terminalToolPending && idle >= nativeTerminalToolWait
-			if idle > m.ttl || dead || terminal {
+			ttl := m.ttl
+			if len(s.pending) > 0 || s.paused {
+				ttl = m.toolTTL
+			}
+			if idle > ttl || dead || terminal {
 				code, message := "native_session_expired", "Native session exceeded its idle timeout"
 				if dead {
 					code, message = "native_stream_closed", "Upstream connection closed while waiting for tool results"
@@ -209,10 +219,12 @@ func closedStreamQuota(events <-chan nativePacket) (string, *NativeError) {
 		case "message_delta", "message_stop":
 			reason := event.stopReason()
 			if limit := nativeStopError(reason); limit != nil {
+				limit.quotaHints = event.quotaHints
 				return reason, limit
 			}
 		case "error":
 			if ne, ok := nativeStreamError(event.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
+				ne.quotaHints = event.quotaHints
 				return "", ne
 			}
 		}
@@ -316,6 +328,9 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 		accounts, err = m.refreshMissingModels(ctx, accounts, r.Model)
 		if err != nil {
 			return nil, err
+		}
+		for _, account := range accounts {
+			m.quotas.hydrate(account)
 		}
 	}
 	timer := time.NewTimer(m.waitTimeout)
@@ -600,7 +615,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if err != nil {
 			var ne *NativeError
 			errors.As(err, &ne)
-			if ne != nil && ne.Code == "native_account_capacity" {
+			if ne != nil && (ne.Code == "native_account_capacity" || ne.Code == "native_account_rate_limited") {
 				return
 			}
 			if ne != nil && (submissionAttempted || out.managedToolRan) {
@@ -623,14 +638,25 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			m.rememberFailure(s, failure, out.StopReason)
 			m.drop(s)
 		} else if r.CloseAfterTurn {
+			m.quotas.success(s.account, s.model, s.generationStarted)
 			m.drop(s)
 		} else if s.events == nil && len(s.pending) == 0 {
+			m.quotas.success(s.account, s.model, s.generationStarted)
 			m.releaseCompletion(s)
 			if !s.paused {
 				m.saveCompleted(ctx, s)
 			}
 		}
 	}()
+	// New generations stay pinned to their account; pending tool receipts keep
+	// their existing stream and must never be rerouted.
+	if s.events == nil && len(r.Results) == 0 {
+		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
+			e := quotaError(until)
+			e.Code = "native_account_rate_limited"
+			return out, e
+		}
+	}
 	if !s.reserved {
 		m.mu.Lock()
 		if m.busy[s.account] >= m.maxPerAccount {
@@ -703,6 +729,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		// readTurn owns cancellation and a successful tool yield keeps it alive.
 		stopOpenCancel := context.AfterFunc(ctx, cancel)
 		s.opening = true
+		s.generationStarted = time.Now()
 		s.stream, err = s.backend.Open(streamCtx, s.parent, r)
 		stopOpenCancel()
 		if ctx.Err() != nil {
@@ -741,7 +768,19 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.restored, s.parentKnown = false, false
 		done := make(chan struct{})
 		s.readerDone = done
-		s.events = readNativeEvents(streamCtx, s.stream, done)
+		s.events = readNativeEventsObserved(streamCtx, s.stream, done, func(e nativeWireEvent) {
+			if e.Type == "message_limit" {
+				m.quotas.observeMessageLimit(s.account, s.model, e.MessageLimit, time.Now().UTC())
+			}
+			if nativeStopError(e.stopReason()) != nil {
+				m.quotas.observeLimit(s.account, s.model, e.quotaHints, time.Now().UTC())
+			}
+			if e.Type == "error" {
+				if ne, ok := nativeStreamError(e.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
+					m.quotas.observeLimit(s.account, s.model, e.quotaHints, time.Now().UTC())
+				}
+			}
+		})
 		s.opening = false
 	}
 	if annotated, ok := s.backend.(interface{ omittedNativeTools() []string }); ok {
@@ -820,7 +859,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 			}
 			switch e.Type {
 			case "error":
-				return out, nativeStreamError(e.Error.Type)
+				failure := nativeStreamError(e.Error.Type)
+				if ne, ok := failure.(*NativeError); ok {
+					ne.quotaHints = e.quotaHints
+				}
+				return out, failure
 			case "message_start":
 				if e.Message.UUID != "" {
 					s.parent = e.Message.UUID
@@ -837,10 +880,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					emit(NativeEvent{Type: "metadata", Metadata: out.Metadata})
 				}
 			case "message_limit":
-				var usage repository.AccountUsage
-				if json.Unmarshal(e.MessageLimit, &usage) == nil && len(usage.Windows) > 0 {
-					_ = repository.UpdateAccountUsage(s.account, &usage, time.Now().UTC())
-				}
+				// Already captured by the reader, including while tools run.
 			case "content_block_start":
 				if e.Index < 0 || seen[e.Index] {
 					return out, nativeProtocolError("duplicate or negative content block index")
@@ -1151,10 +1191,18 @@ func nativeHasAnswer(blocks []NativeBlock) bool {
 // Event framing supports CRLF, multi-line data, comments and arbitrary network
 // chunk boundaries. The small channel applies backpressure while tools run.
 func readNativeEvents(ctx context.Context, body io.Reader, finished ...chan struct{}) <-chan nativePacket {
+	var done chan struct{}
+	if len(finished) > 0 {
+		done = finished[0]
+	}
+	return readNativeEventsObserved(ctx, body, done, nil)
+}
+
+func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan struct{}, observe func(nativeWireEvent)) <-chan nativePacket {
 	out := make(chan nativePacket, 2)
 	go func() {
-		if len(finished) > 0 {
-			defer close(finished[0])
+		if done != nil {
+			defer close(done)
 		}
 		defer close(out)
 		send := func(p nativePacket) bool {
@@ -1194,12 +1242,21 @@ func readNativeEvents(ctx context.Context, body io.Reader, finished ...chan stru
 			if event.Type == "" {
 				event.Type = name
 			}
+			if event.Type == "error" || nativeStopError(event.stopReason()) != nil {
+				event.quotaHints = responseQuotaHints("", []byte(data), time.Now().UTC())
+			}
 			if event.Type == "" {
 				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})
 				return false
 			}
 			if event.Type == "ping" {
 				return true // Keepalive must not fill the buffer while a client tool runs.
+			}
+			if observe != nil {
+				observe(event)
+			}
+			if event.Type == "message_limit" && observe != nil {
+				return true
 			}
 			return send(nativePacket{event: event, size: len(data)})
 		}

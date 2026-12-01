@@ -66,7 +66,7 @@ func TestNativeAbortsOnlyAbandonedCompletion(t *testing.T) {
 					t.Fatal("successful tool yield stopped upstream")
 				}
 				if scenario == "expiry" {
-					m.expire(time.Now().Add(m.ttl + time.Second))
+					m.expire(time.Now().Add(m.toolTTL + time.Second))
 				} else {
 					m.Close()
 				}

@@ -10,12 +10,10 @@ import (
 	"mime"
 	"net/http"
 	"slices"
-	"strconv"
 	"time"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
-	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/google/uuid"
 )
@@ -222,20 +220,8 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
-		rejection := upstreamRejection(resp.StatusCode, action)
-		if failure, ok := rejection.(*NativeError); ok {
-			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-			if label := utils.UpstreamErrorLabel(data); label != "" {
-				failure.upstreamLabel = label
-				failure.Message += "; upstream_error=" + label
-			}
-			if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
-				failure.RetryAfter = min(seconds, 86400)
-			} else if until, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && until.After(time.Now()) {
-				failure.RetryAfter = min(86400, max(1, int(time.Until(until).Seconds()+0.999)))
-			}
-		}
-		return nil, rejection
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		return nil, upstreamResponseRejection(resp.StatusCode, action, resp.Header.Get("Retry-After"), data)
 	}
 	if stream {
 		if header := resp.Header.Get("Content-Type"); header != "" {

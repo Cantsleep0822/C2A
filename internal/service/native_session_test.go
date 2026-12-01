@@ -83,6 +83,312 @@ func nativeFixture(t *testing.T, n int) (*NativeManager, map[string]*fakeNative)
 func nativeReq() NativeRequest {
 	return NativeRequest{Owner: "tenant-a", Model: "claude-sonnet-test", Text: "use echo", Tools: []map[string]any{{"name": "echo", "input_schema": map[string]any{"type": "object", "properties": map[string]any{"nested": map[string]any{"type": "object"}}}}}}
 }
+
+func TestAccountQuotaDeadlineBackoffAndConcurrency(t *testing.T) {
+	q := newAccountQuotaTracker()
+	now := time.Now().UTC().Truncate(time.Second)
+	a := repository.Account{Email: "quota-fixture"}
+	until := q.observeLimit(a.Email, "claude-sonnet-test", nil, now)
+	if until != now.Add(time.Minute) {
+		t.Fatal("incorrect first fallback")
+	}
+	var workers sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		workers.Add(1)
+		go func() { defer workers.Done(); q.observeLimit(a.Email, "claude-sonnet-test", nil, now.Add(time.Second)) }()
+	}
+	workers.Wait()
+	if end := q.blocked(a, "claude-haiku-test", now); end != until {
+		t.Fatal("concurrent failures extended fallback")
+	}
+	until = q.observeLimit(a.Email, "claude-sonnet-test", nil, until.Add(time.Second))
+	if until.Sub(now) != 181*time.Second {
+		t.Fatal("new failed probe did not back off")
+	}
+	// A failed old stream's later success cannot release the current block.
+	q.success(a.Email, "claude-sonnet-test", now)
+	if q.blocked(a, "claude-sonnet-test", now).IsZero() {
+		t.Fatal("inflight success cleared quota")
+	}
+	q.success(a.Email, "claude-sonnet-test", until)
+	if !q.blocked(a, "claude-sonnet-test", until).IsZero() {
+		t.Fatal("expired block survived success")
+	}
+	if got := q.observeLimit(a.Email, "claude-sonnet-test", nil, until.Add(time.Second)); got != until.Add(61*time.Second) {
+		t.Fatal("successful recovery did not reset backoff")
+	}
+}
+
+func TestAccountQuotaOfficialWindowsSurviveRestartAndRespectModels(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-time.Hour)
+	a := repository.Account{Email: "persist-fixture", UsageUpdatedAt: &old, Usage: &repository.AccountUsage{Windows: map[string]repository.UsageWindow{
+		"5h": {Status: "exceeded_limit", ResetsAt: now.Add(time.Hour).Unix()},
+		"7d": {Status: "exceeded_limit", ResetsAt: now.Add(3 * 24 * time.Hour).Unix()},
+	}}}
+	q := newAccountQuotaTracker()
+	q.hydrate(a)
+	if end := q.blocked(a, "claude-sonnet-test", now); end != now.Add(3*24*time.Hour) {
+		t.Fatalf("longest blocking official window lost: %v", end)
+	}
+	q.observeUsage(a.Email, a.Usage, now)
+	if end := q.observeLimit(a.Email, "claude-sonnet-test", []repository.AccountRateLimit{{Scope: "all", Until: now.Add(time.Minute), ObservedAt: now, Source: "retry_after"}}, now); end != now.Add(3*24*time.Hour) {
+		t.Fatal("short Retry-After hid a longer active quota window")
+	}
+	if !q.blocked(a, "claude-sonnet-test", now.Add(3*24*time.Hour)).IsZero() {
+		t.Fatal("expiry required a write or probe")
+	}
+	hints := []repository.AccountRateLimit{{Scope: "opus", Until: now.Add(2 * time.Hour), ObservedAt: now, Source: "official_reset"}}
+	b := repository.Account{Email: "model-fixture"}
+	q.observeLimit(b.Email, "claude-opus-test", hints, now)
+	if q.blocked(b, "claude-opus-test", now).IsZero() || !q.blocked(b, "claude-sonnet-test", now).IsZero() {
+		t.Fatal("model-scoped quota spilled into unrelated model")
+	}
+	q.mu.RLock()
+	b.Quota = cloneQuota(q.entries[b.Email])
+	at := q.entries[b.Email].updated
+	q.mu.RUnlock()
+	b.QuotaUpdatedAt = &at
+	restarted := newAccountQuotaTracker()
+	restarted.hydrate(b)
+	if restarted.blocked(b, "claude-opus-test", now) != now.Add(2*time.Hour) {
+		t.Fatal("persisted HTTP quota lost")
+	}
+}
+
+func TestQuotaProbePromotesFallbackWithoutBlockingDispatch(t *testing.T) {
+	q := newAccountQuotaTracker()
+	now := time.Now().UTC().Truncate(time.Second)
+	a := repository.Account{Email: "probe-fixture"}
+	q.observeLimit(a.Email, "claude-sonnet-test", nil, now)
+	q.mu.RLock()
+	a.Quota = cloneQuota(q.entries[a.Email])
+	at := q.entries[a.Email].updated
+	q.mu.RUnlock()
+	a.QuotaUpdatedAt = &at
+	usage := &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", ResetsAt: now.Add(30 * time.Second).Unix()}}}
+	q.observeUsage(a.Email, usage, now.Add(time.Second))
+	if end := q.blocked(a, "claude-sonnet-test", now.Add(31*time.Second)); !end.IsZero() {
+		t.Fatalf("stale database fallback overrode official shorter reset: %v", end)
+	}
+	q.hydrate(a)
+	if !q.blocked(a, "claude-sonnet-test", now.Add(31*time.Second)).IsZero() {
+		t.Fatal("stale SELECT reintroduced fallback")
+	}
+}
+
+func TestNativeLongRunningToolKeepsOriginalStream(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go f.send(t, toolEvents("long-local-tool")...)
+	first, err := m.Run(ctx, nativeReq(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.expire(time.Now().Add(10 * time.Minute))
+	// Another generation on the same account may hit quota while this tool
+	// is local. Its real receipt still belongs on the already-open stream.
+	m.quotas.observeLimit(first.Account, nativeReq().Model, nil, time.Now())
+	r := nativeReq()
+	r.Results = []NativeResult{{ID: "long-local-tool", Content: "finished after ten minutes"}}
+	go f.send(t, finalEvents...)
+	out, err := m.Run(ctx, r, nil)
+	if err != nil || out.SessionID != first.SessionID || f.opens != 1 || len(f.results) != 1 {
+		t.Fatalf("long tool stream not preserved: %+v %v", out, err)
+	}
+}
+
+func TestQuotaPartialUsagePreservesUnreportedWindows(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	q := newAccountQuotaTracker()
+	a := repository.Account{Email: "partial"}
+	q.observeUsage(a.Email, &repository.AccountUsage{Windows: map[string]repository.UsageWindow{
+		"5h":      {Status: "exceeded_limit", ResetsAt: now.Add(time.Hour).Unix()},
+		"7d":      {Status: "exceeded_limit", ResetsAt: now.Add(3 * 24 * time.Hour).Unix()},
+		"7d_opus": {Status: "exceeded_limit", ResetsAt: now.Add(7 * 24 * time.Hour).Unix()},
+	}}, now)
+	q.observeUsage(a.Email, &repository.AccountUsage{Windows: map[string]repository.UsageWindow{
+		"5h": {Status: "within_limit", ResetsAt: now.Add(time.Hour).Unix()},
+	}}, now.Add(time.Second))
+	if got := q.blocked(a, "claude-sonnet-test", now); got != now.Add(3*24*time.Hour) {
+		t.Fatalf("partial snapshot cleared weekly global block: %v", got)
+	}
+	if got := q.blocked(a, "claude-opus-test", now); got != now.Add(7*24*time.Hour) {
+		t.Fatalf("partial snapshot cleared model block: %v", got)
+	}
+	q.observeUsage(a.Email, &repository.AccountUsage{Windows: map[string]repository.UsageWindow{
+		"7d": {Status: "within_limit", ResetsAt: now.Add(3 * 24 * time.Hour).Unix()},
+	}}, now.Add(2*time.Second))
+	if !q.blocked(a, "claude-sonnet-test", now).IsZero() || q.blocked(a, "claude-opus-test", now).IsZero() {
+		t.Fatal("explicit recovery cleared wrong windows")
+	}
+}
+
+func TestQuotaObservationOrderNeverRegressesPersistence(t *testing.T) {
+	q := newAccountQuotaTracker()
+	now := time.Now()
+	q.observeLimit("ordered", "claude-sonnet-test", nil, now)
+	q.observeLimit("ordered", "claude-sonnet-test", nil, now.Add(-time.Second))
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if !q.entries["ordered"].updated.After(now) {
+		t.Fatal("late old observation regressed the persistence timestamp")
+	}
+}
+
+func TestQuotaMessageLimitWithoutResetUsesBackoff(t *testing.T) {
+	q := newAccountQuotaTracker()
+	now := time.Now()
+	a := repository.Account{Email: "no-reset"}
+	q.observeMessageLimit(a.Email, "claude-sonnet-test", []byte(`{"type":"exceeded_limit"}`), now)
+	if got := q.blocked(a, "claude-sonnet-test", now); got != now.Add(time.Minute) {
+		t.Fatalf("explicit exhausted quota without reset was ignored: %v", got)
+	}
+	b := repository.Account{Email: "other-model"}
+	data := fmt.Sprintf(`{"type":"exceeded_limit","windows":{"7d_opus":{"status":"exceeded_limit","resets_at":%d}}}`, now.Add(time.Hour).Unix())
+	q.observeMessageLimit(b.Email, "claude-sonnet-test", []byte(data), now)
+	if !q.blocked(b, "claude-sonnet-test", now).IsZero() || q.blocked(b, "claude-opus-test", now).IsZero() {
+		t.Fatal("unrelated model quota blocked a valid stream")
+	}
+}
+
+func TestQuotaBackgroundPersistenceAndShutdown(t *testing.T) {
+	before, _ := yaml.Marshal(config.Get())
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	config.Load()
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repository.CloseDB() })
+	a := &repository.Account{Email: "background-quota", Status: "active"}
+	if err := repository.UpsertAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	q := newAccountQuotaTracker()
+	ctx, cancel := context.WithCancel(context.Background())
+	q.done = make(chan struct{})
+	go q.run(ctx)
+	t.Cleanup(func() { cancel(); <-q.done })
+	now := time.Now().UTC().Truncate(time.Second)
+	q.observeMessageLimit(a.Email, "claude-sonnet-test", []byte(fmt.Sprintf(`{"type":"exceeded_limit","resetsAt":%d}`, now.Add(time.Hour).Unix())), now)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		saved := repository.AccountByEmail(a.Email)
+		if saved != nil && saved.Quota != nil && saved.Usage != nil {
+			if got := newAccountQuotaTracker().blocked(*saved, "claude-sonnet-test", now); got != now.Add(time.Hour) {
+				t.Fatalf("worker persisted the wrong deadline: %v", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background worker did not persist quota and usage")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-q.done:
+	case <-time.After(time.Second):
+		t.Fatal("idle monitor shutdown did not complete")
+	}
+}
+
+func TestNativeLimitedCompletedConversationRemainsResumable(t *testing.T) {
+	before, _ := yaml.Marshal(config.Get())
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	config.Load()
+	_ = config.ConfigurePersistence([]byte("delete_chat: false\n"), nil)
+	if err := repository.InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repository.CloseDB() })
+	m, backends := nativeFixture(t, 1)
+	resumes := 0
+	m.resumeBackend = func(_ context.Context, saved *repository.NativeContinuation) (NativeBackend, error) {
+		resumes++
+		if saved.ParentID != "retained-parent" {
+			t.Error("retained parent changed")
+		}
+		return backends["account-0"], nil
+	}
+	saved := &repository.NativeContinuation{SessionID: "ns_quota_saved", Owner: "tenant-a", Account: "account-0", Model: nativeReq().Model, ParentID: "retained-parent", ConversationID: "retained-conversation"}
+	if err := repository.SaveNativeContinuation(context.Background(), saved); err != nil {
+		t.Fatal(err)
+	}
+	r := nativeReq()
+	r.ResumeID = saved.SessionID
+	m.quotas.observeLimit(saved.Account, r.Model, nil, time.Now())
+	for range 2 {
+		_, err := m.Run(context.Background(), r, nil)
+		requireNativeError(t, err, "native_account_rate_limited")
+		if err.(*NativeError).RetryAfter < 55 || resumes != 0 {
+			t.Fatal("limited pinned conversation contacted upstream")
+		}
+	}
+	if retained, err := repository.LoadNativeContinuation(context.Background(), r.Owner, r.ResumeID, ""); err != nil || retained == nil {
+		t.Fatalf("local 429 consumed saved continuation: %v", err)
+	}
+	m.quotas.mu.Lock()
+	m.quotas.entries[saved.Account].limits["all"] = repository.AccountRateLimit{Scope: "all", Until: time.Now().Add(-time.Second), Source: "fallback"}
+	m.quotas.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go backends["account-0"].send(t, finalEvents...)
+	out, err := m.Run(ctx, r, nil)
+	if err != nil || out.SessionID != saved.SessionID || resumes != 1 || backends["account-0"].parents[0] != saved.ParentID {
+		t.Fatalf("recovery lost original conversation: %+v %v", out, err)
+	}
+}
+
+func TestNative429ExcludesAccountBeforeSubsequentRequests(t *testing.T) {
+	m, backends := nativeFixture(t, 2)
+	before, _ := yaml.Marshal(config.Get())
+	_ = config.ConfigurePersistence([]byte("retry_count: 2\n"), nil)
+	t.Cleanup(func() { _ = config.ConfigurePersistence(before, nil) })
+	var attempts []string
+	m.backend = func(_ context.Context, id, model string) (NativeBackend, error) {
+		attempts = append(attempts, id)
+		if id == "account-0" {
+			return nil, &NativeError{Status: 429, Code: "upstream_rate_limited", Message: "fixture quota", quotaHints: []repository.AccountRateLimit{{Scope: "all", Until: time.Now().Add(6 * time.Hour), ObservedAt: time.Now(), Source: "official_reset"}}}
+		}
+		return backends[id], nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go backends["account-1"].send(t, finalEvents...)
+	out, err := m.Run(ctx, nativeReq(), nil)
+	if err != nil || out.Account != "account-1" || len(attempts) != 2 {
+		t.Fatalf("safe failover failed: %+v %v %v", out, err, attempts)
+	}
+	accounts, _ := m.accounts(ctx)
+	chosen, err := m.chooseAccount(accounts, nativeReq().Model, time.Now().Add(2*time.Minute))
+	if err != nil || chosen != "account-1" {
+		t.Fatal("limited account reselected after old 60-second cooldown")
+	}
+	_, err = m.chooseAccount(accounts[:1], nativeReq().Model, time.Now())
+	requireNativeError(t, err, "native_quota_exceeded")
+	if err.(*NativeError).RetryAfter < 21000 {
+		t.Fatal("official reset was truncated")
+	}
+}
+
+func BenchmarkAccountQuotaLookup(b *testing.B) {
+	q := newAccountQuotaTracker()
+	now := time.Now()
+	a := repository.Account{Email: "bench"}
+	q.observeLimit(a.Email, "claude-sonnet-test", nil, now)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.blocked(a, "claude-sonnet-test", now)
+	}
+}
 func toolEvents(id string) []string {
 	return []string{`{"type":"message_start","message":{"uuid":"parent-1"}}`, `{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"` + id + `","name":"echo","input":{}}}`, `{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"nested\":"}}`, `{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"value\":\"你好\"}}"}}`, `{"type":"content_block_stop","index":4}`}
 }
@@ -340,7 +646,7 @@ func TestNativePoolIsolationAndExpiry(t *testing.T) {
 	}
 	_, err = m.Run(context.Background(), nativeReq(), nil)
 	requireNativeError(t, err, "native_accounts_busy")
-	m.expire(time.Now().Add(m.ttl + time.Second))
+	m.expire(time.Now().Add(m.toolTTL + time.Second))
 	r := nativeReq()
 	r.Results = []NativeResult{{ID: "call-a", Content: "late"}}
 	_, err = m.Run(context.Background(), r, nil)
@@ -534,7 +840,7 @@ func TestNativePoolDistinguishesSelectionFailures(t *testing.T) {
 			a.UsageUpdatedAt = &now
 			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
 		}},
-		{"old quota", "", 0, func(a *repository.Account) {
+		{"old quota", "native_quota_exceeded", 429, func(a *repository.Account) {
 			old := now.Add(-10 * time.Minute)
 			a.UsageUpdatedAt = &old
 			a.Usage = &repository.AccountUsage{Windows: map[string]repository.UsageWindow{"5h": {Status: "exceeded_limit", Utilization: 1, ResetsAt: now.Add(time.Hour).Unix()}}}
@@ -555,8 +861,8 @@ func TestNativePoolDistinguishesSelectionFailures(t *testing.T) {
 			if ne.Status != tc.status || ne.Details["total"] != 1 {
 				t.Fatalf("missing diagnosis: %+v", ne)
 			}
-			if ne.Code == "native_quota_exceeded" && (ne.RetryAfter < 290 || ne.RetryAfter > 300) {
-				t.Fatalf("incorrect revalidation delay: %d", ne.RetryAfter)
+			if ne.Code == "native_quota_exceeded" && (ne.RetryAfter < 3590 || ne.RetryAfter > 3600) {
+				t.Fatalf("incorrect official reset delay: %d", ne.RetryAfter)
 			}
 		})
 	}

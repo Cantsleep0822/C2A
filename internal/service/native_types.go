@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+
+	"claude2api/internal/repository"
 )
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
@@ -139,6 +141,7 @@ type NativeError struct {
 	Details       map[string]int
 	upstreamLabel string
 	previousTurn  *NativeTurn
+	quotaHints    []repository.AccountRateLimit
 }
 
 func (e *NativeError) Error() string { return e.Message }
@@ -190,6 +193,7 @@ type nativeWireEvent struct {
 	Usage        map[string]json.RawMessage     `json:"usage"`
 	Error        struct{ Type, Message string } `json:"error"`
 	MessageLimit json.RawMessage                `json:"message_limit"`
+	quotaHints   []repository.AccountRateLimit
 }
 
 func nativeProtocolError(message string) error {

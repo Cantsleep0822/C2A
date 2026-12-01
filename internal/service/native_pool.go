@@ -70,27 +70,16 @@ func (m *NativeManager) refreshMissingModels(ctx context.Context, accounts []rep
 	return accounts, nil
 }
 
-// Usage is an observation from an earlier web completion, not a live quota
-// check. Only recent, global, explicitly exhausted windows can block a request.
-// Model-specific limits must never disable unrelated models or overage access.
+// Official quota deadlines remain valid until reset, including after restart.
 func nativeQuotaReset(a repository.Account, now time.Time) time.Time {
-	if a.Usage == nil || a.Usage.OverageInUse || a.Usage.Type == "within_limit" || a.UsageUpdatedAt == nil || now.Sub(*a.UsageUpdatedAt) > 5*time.Minute {
-		return time.Time{}
-	}
 	var reset time.Time
-	for _, key := range []string{"5h", "7d"} {
-		w := a.Usage.Windows[key]
-		if w.Status != "exceeded_limit" || w.Utilization < 1 || w.ResetsAt <= now.Unix() {
-			continue
-		}
-		if end := time.Unix(w.ResetsAt, 0); end.After(reset) {
-			reset = end
-		}
+	if a.UsageUpdatedAt == nil {
+		return reset
 	}
-	// Revalidate old observations with upstream after five minutes, even when
-	// the estimated reset lies further away (plans/overage may have changed).
-	if freshUntil := a.UsageUpdatedAt.Add(5 * time.Minute); reset.After(freshUntil) {
-		reset = freshUntil
+	for _, limit := range usageLimits(a.Usage, *a.UsageUpdatedAt, now) {
+		if limit.Scope == "all" && limit.Until.After(reset) {
+			reset = limit.Until
+		}
 	}
 	return reset
 }
@@ -105,7 +94,7 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 	if model != "" && !AccountSupportsModel(&a, model) {
 		return "model_unavailable", time.Time{}
 	}
-	if reset := nativeQuotaReset(a, now); !reset.IsZero() {
+	if reset := m.quotas.blocked(a, model, now); !reset.IsZero() {
 		return "quota", reset
 	}
 	if until := m.cooldown[a.Email]; now.Before(until) {
@@ -118,6 +107,16 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 }
 
 func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
+	if e.Code == "upstream_rate_limited" {
+		now := time.Now().UTC()
+		hints := e.quotaHints
+		if len(hints) == 0 && e.RetryAfter > 0 {
+			hints = []repository.AccountRateLimit{{Scope: "all", Until: now.Add(time.Duration(e.RetryAfter) * time.Second), ObservedAt: now, Source: "retry_after"}}
+		}
+		until := m.quotas.observeLimit(s.account, s.model, hints, now)
+		e.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
+		return
+	}
 	if e.Code == "native_continuation_database_unavailable" ||
 		(e.Status != 429 && e.Status != 529 && e.Status != 503 && e.Code != "upstream_connection_error") {
 		return
@@ -162,7 +161,7 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 	case counts["cooldown"] > 0:
 		e.Status, e.Code, e.Message = 429, "native_accounts_cooling_down", "Eligible accounts are temporarily cooling down after an upstream error; this does not mean their session keys expired"
 	case counts["quota"] > 0:
-		e.Status, e.Code, e.Message = 429, "native_quota_exceeded", "Recent upstream usage reported an exhausted global quota; retry after the observation is revalidated or the quota resets"
+		e.Status, e.Code, e.Message = 429, "native_quota_exceeded", "Eligible accounts are temporarily rate limited; retry after the indicated reset or backoff deadline"
 	case counts["models_unknown"] > 0:
 		e.Code, e.Message = "native_models_unsynced", "Account model records are missing; refresh accounts in the dashboard to synchronize available models"
 	case counts["model_unavailable"] > 0:
@@ -203,7 +202,7 @@ func (m *NativeManager) Status(accounts []repository.Account) NativePoolStatus {
 	for _, n := range m.busy {
 		out.ActiveCompletions += n
 	}
-	labels := map[string]string{"ready": "可用", "unusable": "缺少凭据或记录为失效，请刷新", "models_unknown": "模型记录未同步，请刷新", "quota": "最近记录显示全局额度耗尽", "cooldown": "上游错误后的短暂冷却", "busy": "并发名额已占满"}
+	labels := map[string]string{"ready": "可用", "unusable": "缺少凭据或记录为失效，请刷新", "models_unknown": "模型记录未同步，请刷新", "quota": "额度或速率限制，已暂停相关模型调度", "cooldown": "上游错误后的短暂冷却", "busy": "并发名额已占满"}
 	for _, a := range accounts {
 		reason, until := m.accountReason(a, "", now)
 		row := NativeAccountStatus{Email: a.Email, Reason: reason, Message: labels[reason], ActiveCompletions: m.busy[a.Email]}

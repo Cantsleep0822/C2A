@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"claude2api/internal/repository"
+
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/google/uuid"
 )
@@ -93,6 +95,74 @@ func TestNativeTransportPreservesRetryAfter(t *testing.T) {
 				t.Fatalf("upstream wait hint lost: %+v", failure)
 			}
 		})
+	}
+}
+
+func TestQuotaResponseTimingFormats(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(7 * 24 * time.Hour)
+	for _, tc := range []struct {
+		name, header, body string
+		want               time.Time
+	}{
+		{"seconds", "120", `{}`, now.Add(120 * time.Second)},
+		{"http-date", end.Format(http.TimeFormat), `{}`, end},
+		{"json-reset", "", fmt.Sprintf(`{"error":{"type":"rate_limit_error","resetsAt":%d}}`, end.Unix()), end},
+		{"nested-string", "", fmt.Sprintf(`{"error":{"message":"{\"resetsAt\":%d}"}}`, end.Unix()), end},
+		{"iso", "", fmt.Sprintf(`{"error":{"details":{"resets_at":%q}}}`, end.Format(time.RFC3339)), end},
+		{"milliseconds", "", fmt.Sprintf(`{"error":{"reset_at":%d}}`, end.UnixMilli()), end},
+		{"missing", "", `{"error":{"type":"rate_limit_error","message":"secret ignored"}}`, time.Time{}},
+		{"expired", "", fmt.Sprintf(`{"resetsAt":%d}`, now.Add(-time.Second).Unix()), time.Time{}},
+		{"invalid", "-1", `{"resetsAt":"never"}`, time.Time{}},
+		{"unknown-scope", "", fmt.Sprintf(`{"scope":"unrelated-feature","resetsAt":%d}`, end.Unix()), time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hints := responseQuotaHints(tc.header, []byte(tc.body), now)
+			var got time.Time
+			for _, h := range hints {
+				if h.Until.After(got) {
+					got = h.Until
+				}
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		})
+	}
+	usage := parseAccountUsage([]byte(fmt.Sprintf(`{"five_hour":{"utilization":100,"resets_at":%q},"seven_day":null,"seven_day_opus":{"utilization":101,"resets_at":%q}}`, end.Format(time.RFC3339), end.Format(time.RFC3339))), now)
+	if usage == nil || usage.Windows["5h"].Utilization != 1 || len(usageLimits(usage, now, now)) != 2 {
+		t.Fatalf("usage endpoint units lost: %+v", usage)
+	}
+	if parseAccountUsage([]byte(`{"five_hour":null,"message_limit":null,"limits":[]}`), now) != nil {
+		t.Fatal("null Free-plan usage fabricated recovery")
+	}
+	single := parseMessageLimit([]byte(fmt.Sprintf(`{"type":"exceeded_limit","resetsAt":%d}`, end.Unix())), now)
+	if limits := usageLimits(single, now, now); len(limits) != 1 || limits[0].Until != end {
+		t.Fatal("single-window message_limit reset lost")
+	}
+}
+
+func TestNativeSSEObservesQuotaWhileToolWaits(t *testing.T) {
+	q := newAccountQuotaTracker()
+	now := time.Now().UTC().Truncate(time.Second)
+	data := fmt.Sprintf("data: {\"type\":\"message_limit\",\"message_limit\":{\"windows\":{\"5h\":{\"status\":\"exceeded_limit\",\"resets_at\":%d,\"utilization\":1}}}}\n\n", now.Add(time.Hour).Unix())
+	done := make(chan struct{})
+	packets := readNativeEventsObserved(context.Background(), strings.NewReader(data), done, func(e nativeWireEvent) {
+		var usage repository.AccountUsage
+		if json.Unmarshal(e.MessageLimit, &usage) == nil {
+			q.observeUsage("sse-fixture", &usage, time.Now())
+		}
+	})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("quota event waited for a tool consumer")
+	}
+	if _, ok := <-packets; ok {
+		t.Fatal("quota metadata filled bounded content queue")
+	}
+	if q.blocked(repository.Account{Email: "sse-fixture"}, "claude-sonnet-test", now).IsZero() {
+		t.Fatal("reader did not suspend account immediately")
 	}
 }
 

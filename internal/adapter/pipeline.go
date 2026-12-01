@@ -143,6 +143,11 @@ func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt)
 	text, usage, err := runAndCollect(endpoint, model, false, prompt, nil)
 	c.Set("api_logged", true)
 	if err != nil {
+		var native *service.NativeError
+		if errors.As(err, &native) {
+			nativeAPIError(c, native)
+			return text, usage, false
+		}
 		code := http.StatusBadGateway
 		var upstream *service.CompletionError
 		if errors.As(err, &upstream) && upstream.StatusCode >= 400 {

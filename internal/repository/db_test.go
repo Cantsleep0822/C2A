@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"time"
 
 	"claude2api/internal/config"
 	"github.com/glebarez/sqlite"
@@ -50,6 +51,40 @@ func TestDatabasePersistsAccountsKeysAndSettings(t *testing.T) {
 	}
 	if err := Ping(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAccountQuotaPersistsWithoutCredentialRefreshClobber(t *testing.T) {
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("DATA_DIR", t.TempDir())
+	config.Load()
+	if err := InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CloseDB() })
+	a := &Account{Email: "quota@example.test", Status: "active"}
+	if err := UpsertAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	until := now.Add(7 * 24 * time.Hour)
+	quota := &AccountQuota{Limits: map[string]AccountRateLimit{"all": {Scope: "all", Until: until, ObservedAt: now, Source: "official_reset"}}}
+	if err := UpdateAccountQuota(a.Email, quota, now); err != nil {
+		t.Fatal(err)
+	}
+	if !UpdateAccount(a.Email, func(a *Account) { a.SubscriptionPlan = "refreshed" }) {
+		t.Fatal("refresh failed")
+	}
+	if err := UpdateAccountQuota(a.Email, &AccountQuota{}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	CloseDB()
+	if err := InitDB(); err != nil {
+		t.Fatal(err)
+	}
+	saved := AccountByEmail(a.Email)
+	if saved.Quota == nil || !saved.Quota.Limits["all"].Until.Equal(until) || saved.Status != "active" || saved.SubscriptionPlan != "refreshed" {
+		t.Fatalf("quota lost on refresh or restart: %+v", saved)
 	}
 }
 

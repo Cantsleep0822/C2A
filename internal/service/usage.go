@@ -42,9 +42,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				continue
 			}
 			var event struct {
-				Type         string                   `json:"type"`
-				StopReason   string                   `json:"stop_reason"`
-				MessageLimit *repository.AccountUsage `json:"message_limit"`
+				Type         string          `json:"type"`
+				StopReason   string          `json:"stop_reason"`
+				MessageLimit json.RawMessage `json:"message_limit"`
 				Message      struct {
 					Model string `json:"model"`
 				} `json:"message"`
@@ -96,17 +96,19 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				if mapped := nativeStopError(reason); mapped != nil {
 					failed = true
 					failureStatus, failureCode = mapped.Status, mapped.Code
+					RecordAccountRateLimit(record.Account, record.Model, "", decoder.Event().Data)
 				}
 			case "error":
 				failed = true
 				if mapped, ok := nativeStreamError(event.Error.Type).(*NativeError); ok {
 					failureStatus, failureCode = mapped.Status, mapped.Code
+					if mapped.Code == "upstream_rate_limited" {
+						RecordAccountRateLimit(record.Account, record.Model, "", decoder.Event().Data)
+					}
 				}
 			}
-			if event.Type == "message_limit" && record.Account != "" && event.MessageLimit != nil && len(event.MessageLimit.Windows) > 0 {
-				if err := repository.UpdateAccountUsage(record.Account, event.MessageLimit, time.Now().UTC()); err != nil {
-					slog.Warn("[账号用量] 保存失败", "email", record.Account, "usage", event.MessageLimit, "err", err)
-				}
+			if event.Type == "message_limit" && record.Account != "" {
+				accountQuotas.observeMessageLimit(record.Account, record.Model, event.MessageLimit, time.Now().UTC())
 			}
 		}
 		if err := decoder.Err(); err != nil {
@@ -115,6 +117,9 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 		}
 		flush()
 		record.Success = completed && !failed
+		if record.Success {
+			accountQuotas.success(record.Account, record.Model, record.CreatedAt)
+		}
 		record.DurationMs = time.Since(record.CreatedAt).Milliseconds()
 		if !record.Success && len(onFailure) > 0 && onFailure[0] != nil {
 			onFailure[0](failureStatus, failureCode)

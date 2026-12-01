@@ -551,6 +551,12 @@ button.model-pill:hover {
 .badge.unknown {
   color: var(--muted);
 }
+.badge.limited {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.account-limit { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.account-limit small { color: var(--muted); font-size: 11px; white-space: nowrap; }
 
 .filterbar {
   display: flex;

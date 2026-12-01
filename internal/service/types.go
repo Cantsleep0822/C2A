@@ -51,6 +51,7 @@ func (account ClaudeAccount) UserInfo() *UserInfo {
 // SseEvent 是 completion SSE 事件。
 type SseEvent struct {
 	Type         string `json:"type"`
+	StopReason   string `json:"stop_reason"`
 	ContentBlock struct {
 		Type string `json:"type"`
 	} `json:"content_block"`
@@ -59,9 +60,11 @@ type SseEvent struct {
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
 		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
 	Error struct {
 		Message string `json:"message"`
+		Type    string `json:"type"`
 	} `json:"error"`
 }
 

@@ -208,13 +208,35 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 }
 
 function statusOf(a) {
+  if (a.status !== "expired" && activeRateLimits(a).length) return "limited";
   return a.status || "unknown";
+}
+
+function activeRateLimits(account) {
+  return (account.rate_limits || []).filter((limit) => Date.parse(limit.until) > Date.now());
+}
+
+function rateLimitText(account) {
+  return activeRateLimits(account).map((limit) => {
+    const scope = limit.scope === "all" ? "全部模型" : limit.scope;
+    const source = { usage_window: "官方额度窗口", official_reset: "官方恢复时间", retry_after: "上游 Retry-After", fallback: "未提供官方时间，退避重试" }[limit.source] || "上游限额";
+    const remaining = Math.max(1, Math.ceil((Date.parse(limit.until) - Date.now()) / 60000));
+    return `${scope} · ${source}\n${fmtTime(limit.until)} 自动恢复调度（约 ${remaining} 分钟）`;
+  }).join("\n");
+}
+
+function accountStatusBadge(account) {
+  const limits = activeRateLimits(account);
+  if (!limits.length || account.status === "expired") return statusBadge(account.status);
+  const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
+  return `<span class="account-limit" title="${esc(rateLimitText(account))}">${statusBadge("limited")}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
 }
 
 function statusCounts() {
   const c = {
     all: ACCOUNTS.length,
     active: 0,
+    limited: 0,
     expired: 0,
     error: 0,
     unknown: 0,
@@ -232,10 +254,11 @@ function renderStats() {
   $("#stats").innerHTML =
     `<span>账号 <b>${c.all}</b></span>` +
     `<span>正常 <b>${c.active}</b></span>` +
+    `<span>限额 <b>${c.limited}</b></span>` +
     `<span>失效 <b>${c.expired}</b></span>` +
     `<span>错误 <b>${c.error}</b></span>`;
 
-  for (const k of ["all", "active", "expired", "error", "unknown"]) {
+  for (const k of ["all", "active", "limited", "expired", "error", "unknown"]) {
     const el = $("#cnt-" + k);
     if (el) el.textContent = c[k];
   }
@@ -246,6 +269,7 @@ function statusBadge(status) {
   const label =
     {
       active: "正常",
+      limited: "限额",
       expired: "已失效",
       error: "错误",
       unknown: "未查询",
@@ -311,7 +335,7 @@ function renderTable() {
     .map((a, i) => `<tr data-email="${esc(a.email)}">
       <td>${start + i + 1}</td>
       <td class="mono">${esc(a.email)}</td>
-      <td>${statusBadge(a.status)}</td>
+      <td>${accountStatusBadge(a)}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "5h")}</td>
       <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "7d")}</td>
@@ -366,10 +390,15 @@ function rerender() {
   renderTable();
 }
 
+let accountsLoading = false;
+let nextQuotaExpiry = Infinity;
 async function loadAccounts() {
+  if (accountsLoading) return;
+  accountsLoading = true;
   try {
     const data = await api("/api/accounts");
     ACCOUNTS = data.accounts || [];
+    nextQuotaExpiry = Math.min(Infinity, ...ACCOUNTS.flatMap((a) => activeRateLimits(a).map((limit) => Date.parse(limit.until))));
     rerender();
     const capacity = data.native;
     if (capacity) {
@@ -382,8 +411,22 @@ async function loadAccounts() {
     $("#acc-body").innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}。点击刷新重试。</td></tr>`;
     $("#account-capacity").textContent = "账号状态未能读取，不能据此判断账号是否可用。";
     showMsg("加载账号失败: " + e.message, "err");
+  } finally {
+    accountsLoading = false;
   }
 }
+
+// Recompute expiry locally. Refresh only the visible admin page, never as part
+// of API generation; avoid overlapping a slow dashboard request.
+setInterval(async () => {
+  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
+  await loadAccounts();
+}, 30000);
+setInterval(() => {
+  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden") || Date.now() < nextQuotaExpiry) return;
+  nextQuotaExpiry = Math.min(Infinity, ...ACCOUNTS.flatMap((a) => activeRateLimits(a).map((limit) => Date.parse(limit.until))));
+  rerender();
+}, 1000);
 
 async function fetchModels() {
   const data = await api("/v1/models");
@@ -555,6 +598,7 @@ async function openDetail(email) {
     ["5 小时用量", usageWindowText(a, "5h")],
     ["7 天用量", usageWindowText(a, "7d")],
     ["用量记录时间", a.usage_updated_at ? fmtTime(a.usage_updated_at) : "暂无记录"],
+    ["调用限额", rateLimitText(a) || "未记录有效限额"],
     ["创建时间", fmtTime(a.created_at) || "—"],
     ["已存活", fmtSurvived(a.created_at)],
     ["更新时间", fmtTime(a.updated_at) || "—"],

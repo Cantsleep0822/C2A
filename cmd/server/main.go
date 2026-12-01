@@ -30,6 +30,8 @@ func run() error {
 	if err := config.Validate(); err != nil {
 		return fmt.Errorf("配置无效: %w", err)
 	}
+	service.StartAccountQuotaMonitor()
+	defer service.CloseAccountQuotaMonitor()
 	defer service.CloseNativeSessions()
 	service.StartAccountStatusMonitor()
 	return router.RunServer()
