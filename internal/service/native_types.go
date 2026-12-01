@@ -111,13 +111,15 @@ func (b NativeBlock) Field(key string) any {
 
 // NativeEvent is independent of the public API's streaming syntax.
 type NativeEvent struct {
-	SessionID    string
-	OmittedTools []string
-	Type         string
-	Index        int
-	Block        NativeBlock
-	Delta        map[string]any
-	Metadata     map[string]json.RawMessage
+	SessionID      string
+	Account        string
+	ConversationID string
+	OmittedTools   []string
+	Type           string
+	Index          int
+	Block          NativeBlock
+	Delta          map[string]any
+	Metadata       map[string]json.RawMessage
 }
 
 type NativeTurn struct {
@@ -138,6 +140,8 @@ type NativeError struct {
 	Code, Message string
 	RetryAfter    int
 	NoRetry       bool
+	CauseCode     string
+	CauseStatus   int
 	Details       map[string]int
 	upstreamLabel string
 	previousTurn  *NativeTurn
@@ -153,7 +157,7 @@ func nativeError(status int, code, message string) error {
 // SDKs use the standard error type; code retains the precise gateway diagnosis.
 func (e *NativeError) APIType() string {
 	switch e.Status {
-	case 400, 409:
+	case 400, 409, 422:
 		return "invalid_request_error"
 	case 401:
 		return "authentication_error"

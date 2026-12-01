@@ -447,13 +447,13 @@ func TestNativeTransportVerifiesEmptyToolContinuationStopReason(t *testing.T) {
 			r.Results = []NativeResult{{ID: "quota-tool", Content: "tool completed"}}
 			for range 2 {
 				out, err := m.Run(ctx, r, nil)
-				requireNativeError(t, err, tc.code)
+				requireNativeError(t, err, "native_session_failed")
 				var ne *NativeError
-				if !errors.As(err, &ne) || !ne.NoRetry || ne.Status != tc.status || out.StopReason != tc.stop ||
+				if !errors.As(err, &ne) || !ne.NoRetry || ne.Status != 422 || ne.CauseStatus != tc.status || ne.CauseCode != tc.code || out.StopReason != tc.stop ||
 					out.SessionID != first.SessionID || out.Account != first.Account || out.ConversationID != first.ConversationID {
 					t.Fatalf("wrong failure or correlation: %+v %+v", ne, out)
 				}
-				if tc.status == 429 && ne.RetryAfter < 14390 {
+				if ne.RetryAfter != 0 || (tc.status == 429 && !strings.Contains(ne.Message, reset.Format(time.RFC3339))) {
 					t.Fatal("saved conversation quota reset lost")
 				}
 			}

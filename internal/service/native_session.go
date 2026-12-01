@@ -27,6 +27,7 @@ type NativeManager struct {
 	calls         map[string]string
 	busy          map[string]int
 	maxPerAccount int
+	nextAccount   int
 	cooldown      map[string]time.Time
 	quotas        *accountQuotaTracker
 	accounts      func(context.Context) ([]repository.Account, error)
@@ -49,7 +50,8 @@ type nativeFailure struct {
 	expires       time.Time
 	resultStatus  int
 	turn          *NativeTurn
-	retryAt       time.Time
+	causeCode     string
+	causeStatus   int
 }
 
 type nativeSession struct {
@@ -504,13 +506,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		defer cancel()
 	}
 	defer func() {
-		if err != nil && ctx.Err() != nil {
-			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
-				err = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
-			} else {
-				err = nativeError(499, "request_cancelled", "Request cancelled")
-			}
-		}
+		err = nativeContextError(ctx, err)
 	}()
 	s, err := m.locate(ctx, r)
 	if err != nil {
@@ -614,10 +610,16 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	defer func() {
 		s.last = time.Now()
 		if err != nil {
+			err = nativeContextError(ctx, err)
 			var ne *NativeError
 			errors.As(err, &ne)
 			if ne != nil && (ne.Code == "native_account_capacity" || ne.Code == "native_account_rate_limited") {
 				return
+			}
+			// Update account eligibility using the actual upstream error before
+			// converting an unrecoverable receipt into a client/session error.
+			if ctx.Err() == nil && ne != nil {
+				m.cooldownAfter(s, ne)
 			}
 			if ne != nil && (submissionAttempted || out.managedToolRan) {
 				// A failed request can still have delivered the receipt or run a tool.
@@ -625,18 +627,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				ne = closedToolStreamFailure(ne)
 				err = ne
 			}
-			if ctx.Err() == nil && ne != nil {
-				m.cooldownAfter(s, ne)
-			}
 			if s.completed != nil {
 				m.releaseCompletion(s)
 				return
 			}
-			failure := err
-			if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
-				failure = nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
-			}
-			m.rememberFailure(s, failure, out.StopReason)
+			m.rememberFailure(s, err, out.StopReason)
 			m.drop(s)
 		} else if r.CloseAfterTurn {
 			m.quotas.success(s.account, s.model, s.generationStarted)
@@ -791,7 +786,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		out.OmittedTools = annotated.omittedNativeTools()
 	}
 	if emit != nil {
-		emit(NativeEvent{Type: "ready", SessionID: s.id, OmittedTools: out.OmittedTools})
+		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools})
 	}
 	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
 }
@@ -1052,7 +1047,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
 						}
 						s.pending[b.ID] = true
-						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools)
+						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools, s.system)
 						s.lastClientCall = b.ID
 					} else if !b.WebInternal {
 						s.lastServerCall = b.ID

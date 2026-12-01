@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本仍为 `v1.3.15-native.17`，已实测免费账号 429 返回的官方 5 小时额度恢复时间，并完善限额标签、即时暂停与到期恢复。账号列表、详情和调度共享限额状态；同版本更新增加页面刷新提示。正常请求只检查内存，已取得官方时间时不额外查询上游，用量保存与未知时间的补查在后台处理。详见 [本次修复](docs/FIXES_NATIVE_17.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本仍为 `v1.3.15-native.17`。2026-12-01 ultracode 补修区分真实限流与不可恢复工具会话，修复尾部系统消息遗漏回执、同负载账号选取不均及 StructuredOutput 结束后占用生成名额的问题。真实双代理测试已通过本地解析层与线上后端闭环；完整修改仍需重新部署。详见 [本次调查与修复](docs/FIXES_2026-12-01_ULTRACODE.md)、[账号限额修复](docs/FIXES_NATIVE_17.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -48,10 +48,11 @@ python scripts/verify_native.py --stream
 - 直接搜索和基础抓取共用 Claude.ai 的原生浏览工具。程序化抓取及其他服务端工具由上游按版本和账号决定。混合请求在指定的上游 400 后可以保留浏览能力重试，并在日志列出省略的可选工具。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
 - 原始调用 ID 自动定位待回传结果。普通追问可使用历史中最近的工具 ID，或带上响应头提供的 `X-Native-Session-ID`。关闭自动删会话后，从空闲回收或重启中恢复也会继续使用原网页会话。
-- system 通过网页 `personalized_styles.prompt` 与首轮显式指令上下文传递，不创建 `context.txt`；网页协议无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 409，不将其转成提示词模拟。
+- system 通过网页 `personalized_styles.prompt` 与首轮显式指令上下文传递，不创建 `context.txt`；网页协议无法提供完整的官方 API 角色语义。旧工具历史无法恢复到原会话时返回 422，不将其转成提示词模拟。
 - 工具结果的 ID、内容和显式 `is_error` 保持结构化。同轮附加文字以带标签的内容块提交，Claude Code 在成功交接后发来的独立消息会作为新用户轮次处理。结果内部的多模态块保留。
 - 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
-- 每次 API 生成最多 20 分钟，上游待回传流的空闲回收期限为 5 分钟，并受上游自身等待期限约束。已完成回合释放生成名额；开启保留网页会话时，SQLite/Turso 保存续接位置。冷恢复时重新发送已使用的工具定义和 system 指令。主动 DELETE 会话会撤销续接绑定。
+- 每次 API 生成最多 20 分钟，待回执/暂停会话空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，并受上游自身等待期限约束。识别出的 Claude Code 结束工具在 45 秒无回执后由清理器停止生成。已完成回合释放生成名额；开启保留网页会话时，SQLite/Turso 保存续接位置。冷恢复时重新发送已使用的工具定义和 system 指令。主动 DELETE 会话会撤销续接绑定。
+- 真实额度/容量限制仍返回 429 和 `Retry-After`；不可恢复的工具续接返回 422 或流内错误，携带 `retryable:false` 和原始原因。网关不会将已执行工具换号重放。
 - Token 数是本地估算；未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
 - `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 

@@ -96,7 +96,10 @@ func TestNativeFailureRetainsCauseWithoutReplayingResults(t *testing.T) {
 	r.Results = []NativeResult{{ID: "completed-client", Content: "already executed"}}
 	go f.send(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"bad","name":"unknown","input":{}}}`)
 	_, err = m.Run(context.Background(), r, nil)
-	requireNativeError(t, err, "native_protocol_error")
+	requireNativeError(t, err, "native_session_failed")
+	if failure := err.(*NativeError); failure.Status != 422 || failure.CauseCode != "native_protocol_error" || failure.RetryAfter != 0 {
+		t.Fatalf("unrecoverable result advertised as retryable: %+v", failure)
+	}
 	for _, request := range []NativeRequest{r, {Owner: r.Owner, Model: r.Model, ResumeID: first.SessionID}, {Owner: r.Owner, Model: r.Model, HistoryID: "completed-client"}} {
 		_, err = m.Run(context.Background(), request, nil)
 		requireNativeError(t, err, "native_session_failed")

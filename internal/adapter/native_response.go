@@ -24,16 +24,11 @@ var runNative = func(ctx context.Context, r service.NativeRequest, emit func(ser
 	return service.DefaultNativeManager().Run(ctx, r, emit)
 }
 
-func nativeHTTPStatus(c *gin.Context, ne *service.NativeError) int {
-	// OpenAI clients retry 409 automatically, and gateways can drop the
+func nativeHTTPStatus(ne *service.NativeError) int {
+	// Official SDKs retry 409 automatically, and gateways can drop the
 	// advisory retry header. An irrecoverable continuation is unprocessable.
-	if ne.Status == http.StatusConflict && c.Request != nil {
-		switch c.Request.URL.Path {
-		case "/v1/chat/completions", "/v1/responses":
-			if ne.Code == "native_session_failed" || ne.Code == "native_session_lost" || ne.Code == "native_result_replayed" {
-				return http.StatusUnprocessableEntity
-			}
-		}
+	if ne.Status == http.StatusConflict && (ne.Code == "native_session_failed" || ne.Code == "native_session_lost" || ne.Code == "native_result_replayed") {
+		return http.StatusUnprocessableEntity
 	}
 	return ne.Status
 }
@@ -49,7 +44,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	var details map[string]int
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
-		status, code, message = nativeHTTPStatus(c, ne), ne.Code, ne.Message
+		status, code, message = nativeHTTPStatus(ne), ne.Code, ne.Message
 		typ, retryAfter, details = ne.APIType(), ne.RetryAfter, ne.Details
 	}
 	if retryAfter == 0 && (status == 429 || status == 529) {
@@ -64,10 +59,22 @@ func nativeAPIError(c *gin.Context, err error) {
 		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
 	payload := gin.H{"type": typ, "code": code, "message": message}
+	if ne != nil {
+		if nativePermanentError(ne) {
+			payload["retryable"] = false
+		}
+		addNativeErrorCause(payload, ne)
+	}
 	if len(details) > 0 {
 		payload["details"] = details
 	}
 	c.JSON(status, gin.H{"type": "error", "error": payload, "request_id": c.GetString("request_id")})
+}
+
+func addNativeErrorCause(payload gin.H, ne *service.NativeError) {
+	if ne.CauseCode != "" {
+		payload["cause"] = gin.H{"code": ne.CauseCode, "status": ne.CauseStatus}
+	}
 }
 
 func DeleteNativeSession(c *gin.Context) {
@@ -226,9 +233,15 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 	}()
 	ticker := time.NewTicker(nativeHeartbeatInterval)
 	defer ticker.Stop()
+	correlation := service.NativeTurn{SessionID: r.ResumeID}
 	for {
 		select {
 		case e := <-events:
+			if e.event.Type == "ready" {
+				correlation.SessionID = e.event.SessionID
+				correlation.Account = e.event.Account
+				correlation.ConversationID = e.event.ConversationID
+			}
 			emit(e.event)
 			close(e.consumed)
 		case v := <-done:
@@ -236,7 +249,7 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 		case <-ticker.C:
 			heartbeat()
 		case <-ctx.Done():
-			return service.NativeTurn{}, &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client cancelled the request"}
+			return correlation, &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client cancelled the request"}
 		}
 	}
 }
@@ -253,7 +266,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.Error = "Native upstream request failed"
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
-			entry.StatusCode, entry.Error = nativeHTTPStatus(c, ne), ne.Code+": "+ne.Message
+			entry.StatusCode, entry.Error = nativeHTTPStatus(ne), ne.Code+": "+ne.Message
 			if len(ne.Details) > 0 {
 				details, _ := json.Marshal(ne.Details)
 				entry.Error += " (accounts=" + string(details) + ")"
@@ -605,6 +618,7 @@ func (n *nativeOutput) fail(err error) {
 		payload["type"] = ne.APIType()
 		payload["code"] = ne.Code
 		payload["message"] = ne.Message
+		addNativeErrorCause(payload, ne)
 		if len(ne.Details) > 0 {
 			payload["details"] = ne.Details
 		}

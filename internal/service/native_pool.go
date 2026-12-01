@@ -143,8 +143,11 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time) (string, error) {
 	counts := map[string]int{"total": len(accounts)}
 	chosen := ""
+	chosenIndex := -1
 	var earliest time.Time
-	for _, account := range accounts {
+	for offset := range accounts {
+		index := (m.nextAccount + offset) % len(accounts)
+		account := accounts[index]
 		reason, until := m.accountReason(account, model, now)
 		counts[reason]++
 		if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
@@ -152,9 +155,13 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		}
 		if reason == "ready" && (chosen == "" || m.busy[account.Email] < m.busy[chosen]) {
 			chosen = account.Email
+			chosenIndex = index
 		}
 	}
 	if chosen != "" {
+		// Rotate equal-load candidates so short sequential requests do not
+		// repeatedly drain the first account. Existing sessions stay pinned.
+		m.nextAccount = (chosenIndex + 1) % len(accounts)
 		return chosen, nil
 	}
 	e := &NativeError{Status: 503, Code: "native_accounts_missing", Message: "No accounts are stored in the database; import an account in the dashboard", Details: counts}

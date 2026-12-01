@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"claude2api/internal/config"
@@ -192,16 +193,6 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		messages, images = normalizeAnthropicNativeMessages(req.Messages)
 		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
-		// Claude Code adds a changing transport/billing header to the system
-		// blocks. It is not an instruction or part of session identity.
-		lines := strings.Split(r.System, "\n")
-		kept := lines[:0]
-		for _, line := range lines {
-			if !strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
-				kept = append(kept, line)
-			}
-		}
-		r.System = strings.TrimSpace(strings.Join(kept, "\n"))
 	case "chat/completions":
 		var req openAIChatRequest
 		_ = json.Unmarshal(raw, &req)
@@ -213,14 +204,30 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		r.System = req.Instructions
 		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
 	}
+	claudeCode := strings.Contains(r.System, "You are Claude Code, Anthropic's official CLI for Claude.") ||
+		strings.Contains(r.System, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
+			claudeCode = claudeCode || strings.Contains(m.Content, "You are Claude Code, Anthropic's official CLI for Claude.") ||
+				strings.Contains(m.Content, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+		}
+	}
+	r.System = nativeSystemInstructions(r.System, claudeCode)
+	conversation := make([]Message, 0, len(messages))
+	for _, m := range messages {
+		if m.Role == "system" || m.Role == "developer" {
+			instructions := nativeSystemInstructions(m.Content, claudeCode)
+			if instructions == "" && strings.TrimSpace(m.Content) != "" {
+				continue // Only transport metadata was present.
+			}
 			r.SystemProvided = true
 			if r.System != "" {
 				r.System += "\n\n"
 			}
-			r.System += m.Content
+			r.System += instructions
+			continue
 		}
+		conversation = append(conversation, m)
 		if len(m.ToolCalls) > 0 || m.Role == "tool" {
 			r.HasToolHistory = true
 		}
@@ -228,11 +235,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 			r.HistoryID = call.ID
 		}
 	}
+	messages = conversation
 	if id := serverHistoryID(body, endpoint); id != "" && r.HistoryID == "" {
 		r.HistoryID = id
 		r.HasToolHistory = true
 	}
-	claudeCode := strings.Contains(r.System, "You are Claude Code, Anthropic's official CLI for Claude.")
 	r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
 	if err != nil {
 		return r, err
@@ -249,13 +256,9 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		return r, nil
 	}
 	if r.ResumeID != "" || r.HasToolHistory {
-		if endpoint == "messages" {
-			var req anthropicRequest
-			_ = json.Unmarshal(raw, &req)
-			if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "assistant" {
-				r.Continue = true
-				return r, nil
-			}
+		if endpoint == "messages" && len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
+			r.Continue = true
+			return r, nil
 		}
 		if len(messages) == 0 || messages[len(messages)-1].Role != "user" {
 			return r, fmt.Errorf("continuation requires a final user message")
@@ -275,7 +278,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 			var req anthropicRequest
 			_ = json.Unmarshal(raw, &req)
 			start := len(req.Messages) - 1
-			for start > 0 && req.Messages[start-1].Role == "user" {
+			for start > 0 && nativeUserSuffixRole(req.Messages[start-1].Role) {
 				start--
 			}
 			_, images = normalizeAnthropicNativeMessages(req.Messages[start:])
@@ -283,7 +286,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 			var req openAIChatRequest
 			_ = json.Unmarshal(raw, &req)
 			start := len(req.Messages) - 1
-			for start > 0 && req.Messages[start-1].Role == "user" {
+			for start > 0 && nativeUserSuffixRole(req.Messages[start-1].Role) {
 				start--
 			}
 			_, images = normalizeOpenAIChatMessages(req.Messages[start:])
@@ -294,7 +297,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 				for start > 0 {
 					var item struct{ Type, Role string }
 					_ = json.Unmarshal(items[start-1], &item)
-					if (item.Type != "" && item.Type != "message") || (item.Role != "" && item.Role != "user") {
+					if (item.Type != "" && item.Type != "message") || (item.Role != "" && !nativeUserSuffixRole(item.Role)) {
 						break
 					}
 					start--
@@ -317,6 +320,28 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	r.Images, err = prepareImages(images)
 	return r, err
+}
+
+var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left</total_tokens>$`)
+
+// Claude Code 2.1.310 also sends system-role entries inside messages, after
+// tool results. Its changing token counter is transport metadata, not a change
+// to the caller's instructions. Strip only that exact standalone wrapper.
+func nativeSystemInstructions(text string, claudeCode bool) string {
+	lines := strings.Split(text, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "x-anthropic-billing-header:") || (claudeCode && nativeBudgetMetadata.MatchString(trimmed)) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+func nativeUserSuffixRole(role string) bool {
+	return role == "user" || role == "system" || role == "developer"
 }
 
 // Historical signed thinking is retained by the existing web conversation.

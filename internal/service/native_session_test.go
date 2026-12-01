@@ -276,9 +276,9 @@ func TestFreeQuotaSSEAndClosedToolRetryKeepOfficialDeadline(t *testing.T) {
 	r.Results = []NativeResult{{ID: "free-quota-tool", Content: "done"}}
 	for range 2 {
 		out, err := m.Run(context.Background(), r, nil)
-		requireNativeError(t, err, "upstream_rate_limited")
+		requireNativeError(t, err, "native_session_failed")
 		failure := err.(*NativeError)
-		if !failure.NoRetry || failure.RetryAfter < 14390 || out.SessionID != first.SessionID {
+		if !failure.NoRetry || failure.Status != 422 || failure.RetryAfter != 0 || failure.CauseCode != "upstream_rate_limited" || failure.CauseStatus != 429 || !strings.Contains(failure.Message, reset.Format(time.RFC3339)) || out.SessionID != first.SessionID {
 			t.Fatalf("closed stream lost quota metadata: %+v", failure)
 		}
 	}
@@ -500,7 +500,7 @@ func TestNativeQuotaWhileWaitingForToolResult(t *testing.T) {
 	}
 	r.Results = []NativeResult{{ID: "pending-result", Content: "client finished"}}
 	out, err := m.Run(ctx, r, nil)
-	requireNativeError(t, err, "upstream_rate_limited")
+	requireNativeError(t, err, "native_session_failed")
 	if !err.(*NativeError).NoRetry || out.StopReason != "usage_limit" || out.SessionID != first.SessionID || m.Status(nil).ActiveCompletions != 0 {
 		t.Fatalf("closed stream lost its quota diagnosis: %+v %v", out, err)
 	}
@@ -516,6 +516,39 @@ func requireNativeError(t *testing.T, err error, code string) {
 	var ne *NativeError
 	if !errors.As(err, &ne) || ne.Code != code {
 		t.Fatalf("want %s got %v", code, err)
+	}
+}
+
+func TestNativeNewSessionsRotateEqualLoadAccounts(t *testing.T) {
+	m, _ := nativeFixture(t, 3)
+	counts := map[string]int{}
+	// Complete/cancel each slot before the next request: least-busy alone
+	// would pick account-0 on every request and exhaust it prematurely.
+	for range 12 {
+		s, err := m.locate(context.Background(), nativeReq())
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[s.account]++
+		s.mu.Lock()
+		m.drop(s)
+		s.mu.Unlock()
+	}
+	for i := range 3 {
+		if got := counts[fmt.Sprintf("account-%d", i)]; got != 4 {
+			t.Fatalf("uneven dispatch: %v", counts)
+		}
+	}
+	accounts, _ := m.accounts(context.Background())
+	m.quotas.observeLimit("account-1", nativeReq().Model, nil, time.Now())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.busy["account-0"] = 1
+	for range 3 {
+		chosen, err := m.chooseAccount(accounts, nativeReq().Model, time.Now())
+		if err != nil || chosen != "account-2" {
+			t.Fatalf("rotation overrode quota or least-load priority: %s %v", chosen, err)
+		}
 	}
 }
 
@@ -628,6 +661,33 @@ func TestNativeStalledTurnClosesAndReleasesAccount(t *testing.T) {
 	requireNativeError(t, err, "native_turn_timeout")
 	if status := m.Status(nil); status.ActiveCompletions != 0 || status.Sessions != 0 {
 		t.Fatalf("timeout leaked slot: %+v", status)
+	}
+}
+
+func TestNativeTimeoutAfterToolReceiptCannotBeRetried(t *testing.T) {
+	m, backends := nativeFixture(t, 1)
+	f := backends["account-0"]
+	r := nativeReq()
+	go f.send(t, toolEvents("timeout-receipt")...)
+	first, err := m.Run(context.Background(), r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.turnTimeout = 20 * time.Millisecond
+	r.Results = []NativeResult{{ID: "timeout-receipt", Content: "tool already ran"}}
+	for range 2 {
+		out, err := m.Run(context.Background(), r, nil)
+		requireNativeError(t, err, "native_session_failed")
+		failure := err.(*NativeError)
+		if failure.Status != 422 || !failure.NoRetry || failure.CauseCode != "native_turn_timeout" || failure.CauseStatus != 504 ||
+			out.SessionID != first.SessionID || out.ConversationID != first.ConversationID || out.Account != first.Account {
+			t.Fatalf("timeout lost terminal disposition/correlation: %+v %+v", failure, out)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.results) != 1 || f.opens != 1 || m.Status(nil).ActiveCompletions != 0 {
+		t.Fatal("timeout repeated a receipt or leaked a completion")
 	}
 }
 

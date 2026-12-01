@@ -32,9 +32,9 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 		role, kind := value(item["role"]), value(item["type"])
 		if endpoint == "responses" {
 			return kind == "function_call_output" || kind == "custom_tool_call_output" ||
-				((kind == "" || kind == "message") && (role == "" || role == "user"))
+				((kind == "" || kind == "message") && (role == "" || nativeUserSuffixRole(role)))
 		}
-		return role == "user" || (endpoint == "chat/completions" && role == "tool")
+		return nativeUserSuffixRole(role) || (endpoint == "chat/completions" && role == "tool")
 	}
 	start := len(items)
 	for start > 0 && isSuffix(items[start-1]) {
@@ -107,6 +107,9 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 		return nil
 	}
 	for index, item := range items[start:] {
+		if role := value(item["role"]); role == "system" || role == "developer" {
+			continue // Extracted as system instructions, never as tool/user data.
+		}
 		if endpoint == "messages" {
 			var blocks []map[string]json.RawMessage
 			if json.Unmarshal(item["content"], &blocks) != nil {

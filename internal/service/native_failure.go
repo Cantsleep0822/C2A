@@ -1,21 +1,43 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"time"
 )
 
 const nativeFailureTTL = 15 * time.Minute
 
+// Classify cancellation before recording a dead stream. A receipt that already
+// failed permanently must keep its disposition when the outer deadline fires.
+func nativeContextError(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	var ne *NativeError
+	if errors.As(err, &ne) && ne.NoRetry {
+		return err
+	}
+	if errors.Is(context.Cause(ctx), errNativeTurnDeadline) {
+		return nativeError(504, "native_turn_timeout", "The generation turn exceeded its time limit; the upstream stream was closed")
+	}
+	return nativeError(499, "request_cancelled", "Request cancelled")
+}
+
 func closedToolStreamFailure(ne *NativeError) *NativeError {
 	failure := *ne
 	failure.NoRetry = true
-	switch ne.Code {
-	case "upstream_rate_limited":
-		failure.Message += ". The original tool stream is closed; repeating this tool result does not call upstream. Start a new conversation to use another available account."
-	case "native_empty_response":
-		failure.Message += " The original tool stream is closed. Start a new conversation."
+	// Retry advice may be lost when an API is forwarded through another
+	// gateway. A dead tool stream cannot recover even when account quota resets:
+	// keep the cause, but never advertise it as a fresh, retryable 429/5xx.
+	if ne.Status == 408 || ne.Status == 409 || ne.Status == 429 || ne.Status >= 500 {
+		failure.Status = 422
+		failure.Code = "native_session_failed"
+		failure.CauseCode, failure.CauseStatus = ne.Code, ne.Status
+		failure.Message = "The original native tool stream is closed after " + ne.Code + ": " + ne.Message +
+			". Repeating this tool result cannot restore it and will not call upstream. Start a new conversation; do not repeat tools that already ran."
 	}
+	failure.RetryAfter = 0
 	return &failure
 }
 
@@ -26,11 +48,8 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 	if !errors.As(err, &ne) {
 		return
 	}
-	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL)}
-	if ne.RetryAfter > 0 {
-		failure.retryAt = time.Now().Add(time.Duration(ne.RetryAfter) * time.Second)
-	}
-	if ne.NoRetry && (ne.Code == "upstream_rate_limited" || ne.Code == "native_empty_response") {
+	failure := nativeFailure{code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL), causeCode: ne.CauseCode, causeStatus: ne.CauseStatus}
+	if ne.NoRetry {
 		failure.resultStatus = ne.Status
 		failure.turn = &NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: stopReason}
 	}
@@ -65,7 +84,7 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 		return nil
 	}
 	if result && f.turn != nil {
-		return &NativeError{Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn, RetryAfter: max(0, int(time.Until(f.retryAt).Seconds()+0.999))}
+		return &NativeError{Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn, CauseCode: f.causeCode, CauseStatus: f.causeStatus}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."
 	if result {

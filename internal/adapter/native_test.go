@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/openai/openai-go/v3"
 	aio "github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/responses"
 	"gopkg.in/yaml.v3"
 )
 
@@ -139,7 +140,7 @@ func TestNativeFailureDoesNotFallBack(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"lost","content":"ok"}]}]}`))
 	AnthropicMessages(c)
-	if w.Code != 409 || w.Header().Get("x-should-retry") != "false" || !strings.Contains(w.Body.String(), "native_session_lost") {
+	if w.Code != 422 || w.Header().Get("x-should-retry") != "false" || !strings.Contains(w.Body.String(), "native_session_lost") {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }
@@ -160,8 +161,52 @@ func TestNativeSDKDoesNotRetryPermanentConflict(t *testing.T) {
 	}
 }
 
-func TestNativeOpenAIStatusSeparatesUnrecoverableAndBusySessions(t *testing.T) {
-	for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+func TestNativeSDKPermanentFailureSurvivesStrippedRetryHeaders(t *testing.T) {
+	for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
+		for _, failure := range []service.NativeError{
+			{Status: 422, Code: "native_session_failed", Message: "Original tool stream closed after usage_limit", NoRetry: true, CauseCode: "upstream_rate_limited", CauseStatus: 429},
+			{Status: 409, Code: "native_session_failed", Message: "expired"},
+			{Status: 409, Code: "native_session_lost", Message: "lost"},
+			{Status: 409, Code: "native_result_replayed", Message: "already consumed"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s/%d", endpoint, failure.Code, failure.Status), func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					recorded := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorded)
+					c.Request = r
+					nativeAPIError(c, &failure)
+					// Model a relay that does not propagate x-should-retry.
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(recorded.Code)
+					_, _ = w.Write(recorded.Body.Bytes())
+				}))
+				defer server.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var err error
+				if endpoint == "messages" {
+					client := anthropic.NewClient(anto.WithBaseURL(server.URL), anto.WithAPIKey("fixture"), anto.WithMaxRetries(2))
+					_, err = client.Messages.New(ctx, anthropic.MessageNewParams{Model: "test", MaxTokens: 8, Messages: []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("test"))}})
+				} else {
+					client := openai.NewClient(aio.WithBaseURL(server.URL+"/v1"), aio.WithAPIKey("fixture"), aio.WithMaxRetries(2))
+					if endpoint == "responses" {
+						_, err = client.Responses.New(ctx, responses.ResponseNewParams{Model: "test", Input: responses.ResponseNewParamsInputUnion{OfString: openai.String("test")}})
+					} else {
+						_, err = client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{Model: "test", Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage("test")}})
+					}
+				}
+				if err == nil || calls.Load() != 1 || !strings.Contains(err.Error(), failure.Code) {
+					t.Fatalf("terminal failure was retried or lost: calls=%d err=%v", calls.Load(), err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeStatusSeparatesUnrecoverableAndBusySessions(t *testing.T) {
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses"} {
 		for _, tc := range []struct {
 			code   string
 			status int
@@ -354,8 +399,9 @@ func TestNativeUsageLimitAfterToolAcrossAPIFormats(t *testing.T) {
 			}
 			for range 2 {
 				w := request(tc.result)
-				if w.Code != 429 || w.Header().Get("X-Native-Session-ID") != session || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" ||
-					!strings.Contains(w.Body.String(), `"type":"rate_limit_error"`) || !strings.Contains(w.Body.String(), `"code":"upstream_rate_limited"`) {
+				if w.Code != 422 || w.Header().Get("X-Native-Session-ID") != session || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" ||
+					!strings.Contains(w.Body.String(), `"type":"invalid_request_error"`) || !strings.Contains(w.Body.String(), `"code":"native_session_failed"`) ||
+					!strings.Contains(w.Body.String(), `"cause":{"code":"upstream_rate_limited","status":429}`) || !strings.Contains(w.Body.String(), `"retryable":false`) {
 					t.Fatalf("lost quota or retry disposition: %d %v %s", w.Code, w.Header(), w.Body.String())
 				}
 			}
@@ -378,6 +424,163 @@ func TestNativeOmittedAndEmptyToolsRemainDistinct(t *testing.T) {
 	}
 }
 
+func TestNativeClaudeCodeSystemSuffixToolRoundTrip(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprint(streaming), func(t *testing.T) {
+			backend := &discoveryBackend{input: json.RawMessage(`{"file_path":"alpha.txt","content":"ALPHA_OK"}`), results: make(chan service.NativeResult)}
+			manager := service.NewNativeManager(func() []repository.Account {
+				return []repository.Account{{Email: "fixture", Status: "active", SubscriptionPlan: "claude_free", Cookies: map[string]string{"sessionKey": "test-only"}, Models: []repository.AccountModel{{ID: "claude-sonnet-test"}}}}
+			}, func(context.Context, string, string) (service.NativeBackend, error) { return backend, nil })
+			t.Cleanup(manager.Close)
+			old := runNative
+			runNative = manager.Run
+			t.Cleanup(func() { runNative = old })
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			// Shape captured from Claude Code 2.1.310 ultracode. The environment
+			// remains in history; a changing budget system message is appended.
+			body := map[string]any{
+				"model": "claude-sonnet-test", "stream": streaming,
+				"system":   "x-anthropic-billing-header: cc_version=fixture;\nYou are a Claude agent, built on Anthropic's Claude Agent SDK.",
+				"tools":    []any{map[string]any{"name": "Write", "input_schema": map[string]any{"type": "object"}}},
+				"messages": []any{map[string]any{"role": "user", "content": "write a test file"}, map[string]any{"role": "system", "content": "Environment: test directory only"}},
+			}
+			request := func() *httptest.ResponseRecorder {
+				raw, _ := json.Marshal(body)
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(raw))).WithContext(ctx)
+				AnthropicMessages(c)
+				return w
+			}
+			first := request()
+			if first.Code != 200 || !strings.Contains(first.Body.String(), "large-write") {
+				t.Fatalf("first tool failed: %d %s", first.Code, first.Body.String())
+			}
+			body["messages"] = append(body["messages"].([]any),
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "large-write", "name": "Write", "input": map[string]any{}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "large-write", "content": "File created successfully", "is_error": false}}},
+				map[string]any{"role": "system", "content": []any{map[string]any{"type": "text", "text": "<total_tokens>14990295 tokens left</total_tokens>", "cache_control": map[string]any{"type": "ephemeral"}}}},
+			)
+			originalSystem := body["system"]
+			body["system"] = originalSystem.(string) + "\nChanged instruction."
+			conflict := request()
+			if conflict.Code != 409 || !strings.Contains(conflict.Body.String(), "native_session_mismatch") || backend.submits.Load() != 0 {
+				t.Fatalf("changed instructions were ignored or receipt submitted: %d %s", conflict.Code, conflict.Body.String())
+			}
+			body["system"] = originalSystem
+			final := request()
+			if final.Code != 200 || !strings.Contains(final.Body.String(), "file received") || backend.opens.Load() != 1 || backend.submits.Load() != 1 || backend.lastResult.Load().Content != "File created successfully" {
+				t.Fatalf("system suffix lost receipt or changed session: %d %s", final.Code, final.Body.String())
+			}
+			// Real changes to instructions still cannot be applied to an open
+			// completion; metadata handling must not discard arbitrary text.
+			if got := nativeSystemInstructions("<total_tokens>3 tokens left</total_tokens>\nNever edit outside the test directory.", true); got != "Never edit outside the test directory." {
+				t.Fatalf("actual instruction lost: %q", got)
+			}
+			if got := nativeSystemInstructions("<total_tokens>3 tokens left</total_tokens>", false); got == "" {
+				t.Fatal("non-Claude caller text was discarded")
+			}
+		})
+	}
+}
+
+func TestNativeInstructionMessagesDoNotHideCurrentTurn(t *testing.T) {
+	for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
+		key := "messages"
+		if endpoint == "responses" {
+			key = "input"
+		}
+		body := map[string]any{key: []any{
+			map[string]any{"role": "user", "content": "earlier"},
+			map[string]any{"role": "assistant", "content": "earlier answer"},
+			map[string]any{"role": "user", "content": "current turn"},
+			map[string]any{"role": "system", "content": "Keep the real instruction."},
+		}}
+		raw, _ := json.Marshal(body)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/v1/"+endpoint, nil)
+		c.Request.Header.Set("X-Native-Session-ID", "fixture")
+		r, err := prepareNative(c, raw, endpoint, "test")
+		if err != nil || r.Text != "current turn" || r.System != "Keep the real instruction." || len(r.Results) != 0 {
+			t.Fatalf("%s misplaced instructions/current turn: %+v %v", endpoint, r, err)
+		}
+	}
+}
+
+func TestNativeSystemSuffixDoesNotReplayHistoricalResults(t *testing.T) {
+	for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
+		key := "messages"
+		call := func(id string) any {
+			switch endpoint {
+			case "messages":
+				return map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": id, "name": "echo", "input": map[string]any{}}}}
+			case "chat/completions":
+				return map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]any{"name": "echo", "arguments": "{}"}}}}
+			default:
+				return map[string]any{"type": "function_call", "call_id": id, "name": "echo", "arguments": "{}"}
+			}
+		}
+		result := func(id string) any {
+			switch endpoint {
+			case "messages":
+				return map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": id, "content": "done"}}}
+			case "chat/completions":
+				return map[string]any{"role": "tool", "tool_call_id": id, "content": "done"}
+			default:
+				return map[string]any{"type": "function_call_output", "call_id": id, "output": "done"}
+			}
+		}
+		if endpoint == "responses" {
+			key = "input"
+		}
+		items := []any{call("old"), result("old"), call("current"),
+			map[string]any{"role": "system", "content": "Keep this real instruction."}, result("current"),
+			map[string]any{"role": "developer", "content": "Keep this instruction too."}}
+		prepare := func() (service.NativeRequest, error) {
+			raw, _ := json.Marshal(map[string]any{key: items})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, nil)
+			return prepareNative(c, raw, endpoint, "test")
+		}
+		r, err := prepare()
+		if err != nil || len(r.Results) != 1 || r.Results[0].ID != "current" || r.ResultContext != "" || r.ResultFollowup != "" ||
+			r.System != "Keep this real instruction.\n\nKeep this instruction too." {
+			t.Fatalf("%s replayed a result or misplaced instructions: %+v %v", endpoint, r, err)
+		}
+		items = append(items, map[string]any{"role": "assistant", "content": "finished"},
+			map[string]any{"role": "user", "content": "next turn"}, map[string]any{"role": "system", "content": "Last instruction."})
+		r, err = prepare()
+		if err != nil || len(r.Results) != 0 || r.Text != "next turn" {
+			t.Fatalf("%s resubmitted old receipts on a new turn: %+v %v", endpoint, r, err)
+		}
+	}
+}
+
+func TestNativeHeartbeatCancellationRetainsCorrelation(t *testing.T) {
+	old := runNative
+	t.Cleanup(func() { runNative = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release, finished := make(chan struct{}), make(chan struct{})
+	runNative = func(ctx context.Context, _ service.NativeRequest, emit func(service.NativeEvent)) (service.NativeTurn, error) {
+		defer close(finished)
+		emit(service.NativeEvent{Type: "ready", SessionID: "test-session", Account: "test-account", ConversationID: "test-conversation"})
+		cancel()
+		<-release // Make the handler take the cancellation path before cleanup finishes.
+		return service.NativeTurn{}, ctx.Err()
+	}
+	out, err := runNativeWithHeartbeat(ctx, service.NativeRequest{}, func(service.NativeEvent) {}, func() {})
+	close(release)
+	<-finished
+	if err == nil || out.SessionID != "test-session" || out.Account != "test-account" || out.ConversationID != "test-conversation" {
+		t.Fatalf("cancelled stream lost its correlation: %+v %v", out, err)
+	}
+	if failure, ok := err.(*service.NativeError); !ok || failure.Status != 499 {
+		t.Fatalf("cancellation was misclassified: %v", err)
+	}
+}
+
 func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 	for _, tc := range []struct {
 		status    int
@@ -390,6 +593,7 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 		{429, "native_account_rate_limited", "rate_limit_error", 21600, false},
 		{429, "native_quota_exceeded", "rate_limit_error", 604800, false},
 		{429, "upstream_rate_limited", "rate_limit_error", 60, true},
+		{422, "native_session_failed", "invalid_request_error", 0, true},
 		{404, "native_model_unavailable", "not_found_error", 0, false},
 		{503, "native_database_unavailable", "overloaded_error", 5, false},
 		{503, "native_accounts_missing", "overloaded_error", 0, false},
@@ -399,6 +603,9 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			c.Set("request_id", "req-test")
 			err := &service.NativeError{Status: tc.status, Code: tc.code, Message: "diagnosis", RetryAfter: tc.retry, NoRetry: tc.noRetry, Details: map[string]int{"total": 1}}
+			if tc.code == "native_session_failed" {
+				err.CauseCode, err.CauseStatus = "upstream_rate_limited", 429
+			}
 			nativeAPIError(c, err)
 			var response struct {
 				RequestID string `json:"request_id"`
@@ -413,11 +620,17 @@ func TestNativeErrorsKeepSDKTypesAndActionableCodes(t *testing.T) {
 			if (tc.retry > 0 && !tc.noRetry) != (w.Header().Get("Retry-After") != "") || tc.noRetry != (w.Header().Get("X-Should-Retry") == "false") || w.Header().Get("X-Native-Error") != tc.code {
 				t.Fatalf("bad error headers: %v", w.Header())
 			}
+			if err.CauseCode != "" && !strings.Contains(w.Body.String(), `"cause":{"code":"upstream_rate_limited","status":429}`) {
+				t.Fatal("HTTP error lost the upstream cause")
+			}
 			for _, endpoint := range []string{"messages", "chat/completions", "responses"} {
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
 				out := newNativeOutput(c, endpoint, "claude-sonnet-test")
 				out.fail(err)
+				if err.CauseCode != "" && !strings.Contains(w.Body.String(), `"cause":{"code":"upstream_rate_limited","status":429}`) {
+					t.Fatalf("%s stream error lost the upstream cause", endpoint)
+				}
 				if !strings.Contains(w.Body.String(), tc.typ) || !strings.Contains(w.Body.String(), tc.code) ||
 					strings.Contains(w.Body.String(), `"retryable":false`) != tc.noRetry || strings.Contains(w.Body.String(), `"retry_after":`) != (tc.retry > 0 && !tc.noRetry) {
 					t.Fatalf("stream diagnosis lost: %s", w.Body.String())
