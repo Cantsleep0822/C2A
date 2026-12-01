@@ -9,19 +9,20 @@ import (
 // NativeContinuation locates a finished turn in an upstream conversation.
 // Tool arguments, results, instructions and account credentials stay out of it.
 type NativeContinuation struct {
-	SessionID       string `gorm:"primaryKey"`
-	Owner           string `gorm:"index:native_client_history,priority:1;index:native_server_history,priority:1"`
-	ClientCallID    string `gorm:"index:native_client_history,priority:2"`
-	ServerCallID    string `gorm:"index:native_server_history,priority:2"`
-	Account         string
-	OrganizationID  string
-	ConversationID  string
-	ParentID        string
-	Model           string
-	ContainerID     string
-	EnabledSettings []string `gorm:"type:text;serializer:json"`
-	HasTools        bool
-	HasSystem       bool
+	SessionID           string `gorm:"primaryKey"`
+	Owner               string `gorm:"index:native_client_history,priority:1;index:native_server_history,priority:1"`
+	ClientCallID        string `gorm:"index:native_client_history,priority:2"`
+	ServerCallID        string `gorm:"index:native_server_history,priority:2"`
+	Account             string
+	OrganizationID      string
+	ConversationID      string
+	ParentID            string
+	Model               string
+	ContainerID         string
+	EnabledSettings     []string `gorm:"type:text;serializer:json"`
+	HasTools            bool
+	HasSystem           bool
+	ProtectedAfterQuota bool
 }
 
 func LoadNativeContinuation(parent context.Context, owner, sessionID, callID string) (*NativeContinuation, error) {

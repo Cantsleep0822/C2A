@@ -12,6 +12,9 @@ import (
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
+	// Immutable ingress JSON is retained by reference only for failure evidence;
+	// never forwarded as prompt/history text or used as executable replay.
+	OriginalRequest                                 json.RawMessage `json:"-"`
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
@@ -92,6 +95,9 @@ func (b NativeBlock) MarshalJSON() ([]byte, error) {
 	}
 	if b.Type == "text" {
 		fields["text"], _ = json.Marshal(b.Text)
+	}
+	if b.Type == "thinking" {
+		fields["thinking"], _ = json.Marshal(b.Thinking)
 	}
 	return json.Marshal(fields)
 }

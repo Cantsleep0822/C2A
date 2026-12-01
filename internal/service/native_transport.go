@@ -280,7 +280,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
 	cfg := config.Get()
-	if saved != nil && (cfg.ChatDelete || (account.OrgUUID != "" && account.OrgUUID != saved.OrganizationID)) {
+	if saved != nil && ((cfg.ChatDelete && !saved.ProtectedAfterQuota) || (account.OrgUUID != "" && account.OrgUUID != saved.OrganizationID)) {
 		return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
 	}
 	// NativeManager owns per-turn deadlines and cancellation. A client-wide
@@ -306,6 +306,9 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 	}
 	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
 	if saved != nil {
+		if saved.ProtectedAfterQuota {
+			backend.deleteChat = false
+		}
 		if _, err := uuid.Parse(saved.ConversationID); err != nil || client.orgUUID != saved.OrganizationID {
 			return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
 		}

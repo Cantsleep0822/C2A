@@ -11,7 +11,7 @@ import (
 )
 
 func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (*nativeSession, error) {
-	if m.resumeBackend == nil || config.Get().ChatDelete || r.Continue || r.CloseAfterTurn ||
+	if m.resumeBackend == nil || (config.Get().ChatDelete && !m.forkPolicy.enabled) || r.Continue || r.CloseAfterTurn ||
 		len(r.Results) != 0 || (r.ResumeID == "" && r.HistoryID == "") {
 		return nil, nil
 	}
@@ -20,6 +20,9 @@ func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (
 		return nil, nativeContinuationDatabaseError()
 	}
 	if saved == nil {
+		return nil, nil
+	}
+	if config.Get().ChatDelete && !saved.ProtectedAfterQuota {
 		return nil, nil
 	}
 	if r.Model != saved.Model {
@@ -42,7 +45,11 @@ func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (
 	s := &nativeSession{
 		id: saved.SessionID, owner: saved.Owner, account: saved.Account, model: saved.Model, parent: saved.ParentID,
 		lastClientCall: saved.ClientCallID, lastServerCall: saved.ServerCallID,
-		pending: map[string]bool{}, serverCalls: map[string]string{}, completed: saved, restored: true, last: time.Now(),
+		pending: map[string]bool{}, serverCalls: map[string]string{}, completed: saved, restored: true, parentKnown: true, last: time.Now(),
+	}
+	if saved.ContainerID != "" {
+		container, _ := json.Marshal(map[string]string{"id": saved.ContainerID})
+		s.metadata = map[string]json.RawMessage{"container": container}
 	}
 	for _, id := range []string{saved.ClientCallID, saved.ServerCallID} {
 		if id == "" {
@@ -64,7 +71,7 @@ func (m *NativeManager) saveCompleted(ctx context.Context, s *nativeSession) {
 	backend, ok := s.backend.(interface {
 		retainedConversation() (string, string, []string)
 	})
-	if m.resumeBackend == nil || !ok || config.Get().ChatDelete || !s.parentKnown {
+	if m.resumeBackend == nil || !ok || (config.Get().ChatDelete && !s.forkHeld) || !s.parentKnown {
 		return
 	}
 	conversation, org, settings := backend.retainedConversation()
@@ -82,6 +89,7 @@ func (m *NativeManager) saveCompleted(ctx context.Context, s *nativeSession) {
 		ConversationID: conversation, OrganizationID: org, ParentID: s.parent,
 		ClientCallID: s.lastClientCall, ServerCallID: s.lastServerCall,
 		HasTools: len(tools) > 0, HasSystem: s.system != "", EnabledSettings: settings, ContainerID: container.ID,
+		ProtectedAfterQuota: s.forkHeld,
 	}
 	if err := repository.SaveNativeContinuation(context.WithoutCancel(ctx), s.completed); err != nil {
 		slog.Warn("[native] completed continuation could not be saved", "session", s.id)

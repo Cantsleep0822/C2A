@@ -63,6 +63,7 @@ func NewMainEngine() *gin.Engine {
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.GET("/config", handler.AdminGetConfig)
 	admin.GET("/diagnostics", handler.AdminDiagnostics)
+	admin.GET("/native/recoveries/:session", handler.AdminNativeRecovery)
 	admin.POST("/config", handler.AdminUpdateConfig)
 	admin.POST("/delete", handler.AdminDeleteAccount)
 	admin.POST("/delete-expired", handler.AdminDeleteExpired)

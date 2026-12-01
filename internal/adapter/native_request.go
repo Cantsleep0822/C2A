@@ -160,7 +160,7 @@ func checkNativeOptions(raw json.RawMessage) error {
 }
 
 func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) (service.NativeRequest, error) {
-	r := service.NativeRequest{Owner: nativeOwner(c), Model: model, ResumeID: c.GetHeader("X-Native-Session-ID")}
+	r := service.NativeRequest{Owner: nativeOwner(c), Model: model, ResumeID: c.GetHeader("X-Native-Session-ID"), OriginalRequest: raw}
 	if err := checkNativeOptions(raw); err != nil {
 		return r, err
 	}

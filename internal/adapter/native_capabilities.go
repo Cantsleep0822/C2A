@@ -4,8 +4,16 @@ import "github.com/gin-gonic/gin"
 
 func NativeCapabilities(c *gin.Context) {
 	c.JSON(200, gin.H{
-		"protocol":           "native-web",
-		"upstream_verified":  false,
+		"protocol":          "native-web",
+		"upstream_verified": false,
+		"quota_continuation": gin.H{
+			"mode":         "experimental_server_native_fork",
+			"trigger":      "Explicit quota rejection before a new generation on a completed assistant branch; explicitly rejected or unsubmitted client receipts may use a verified pending-tool fork",
+			"verification": "Target account credentials, matching applied mutation acknowledgement, full source branch equality including exported thinking/signatures/tool results and unknown fields; commit at a verified message_start, or after acknowledgement of the exact pending result",
+			"limits":       "Cross-account authorization and pending-state copying are not verified on live accounts. A pending fork requires matching full history plus a real unconsumed elicitation, exact tool ID/arguments and model, on both accounts. Accepted receipts, terminated turns, upgraded conversations, containers and unverifiable attachment remaps are not migrated. Hidden reasoning and server cache preservation cannot be proved from exported data.",
+			"fallback":     "No textual transcript, summary, context attachment, hidden_context or synthetic continuation message. Source retained on failure; original quota remains authoritative.",
+			"cost":         "No extra upstream reads or database writes on successful ordinary turns. Default fork budget 8000 ms, at most 2 targets, 5 minute negative cache per source conversation/model. Recovery evidence writes only on quota-failed tool turns, bounded by 2 seconds.",
+		},
 		"system_transport":   "personalized_styles plus explicit first-turn request instructions; no synthetic context.txt; web instructions are not the official API system role",
 		"web_internal_tools": "First-party Claude.ai activity, including Artifact and tool_search, stays upstream. Registered client tools retain their exact names and call IDs. An explicit first_party marker takes precedence over a client name collision.",
 		"tool_updates": gin.H{

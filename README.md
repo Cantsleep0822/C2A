@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 `v1.3.16-native.18`。2026-12-01 复查确认：所查 6 条 429 来自镜像网页，镜像生成入口和随机选号此前未检查已知限额；现已与 API 调度共用配额状态，并补齐号池展示、生成前二次检查与安全校验诊断。线上 native.17 的 ultracode 双代理实测 11 次 Messages 调用全部 200；本次新增修复已在本地回归，仍需重新部署。详见 [本次调查与修复](docs/FIXES_2026-12-01_MIRROR_QUOTA.md)、[此前 ultracode 修复](docs/FIXES_2026-12-01_ULTRACODE.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道的配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本为 `v1.3.17-native.19`。新增默认启用的实验性额度续接：使用目标账号的真实身份请求服务端原生分叉，核对历史与异步确认后才切换；未被上游接收的工具结果仅在真实待决状态完整保留时续接。成功普通请求不增加历史查询或数据库写入；迁移有统一超时、候选数量及并发上限，不提供提示词历史回放。跨账号权限及待决状态复制仍需部署实测，不能保证无损恢复隐藏思考或服务器缓存。实现、性能边界和测试方法见 [native.19 说明](docs/FIXES_NATIVE_19.md)。此前修复见 [镜像配额调查](docs/FIXES_2026-12-01_MIRROR_QUOTA.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -12,7 +12,7 @@
 - 默认 `TOOL_MODE=native`，工具 schema 通过上游 `tools` 字段发送，接收上游 `tool_use` 和 JSON 参数增量。
 - 客户端执行工具后，结果通过同一 Claude.ai 会话的 `/tool_result` 回传，继续读取原 completion 连接。
 - 账号与会话绑定，按 API 密钥隔离，校验调用 ID、重复结果、模型与工具集合；过期、取消和协议失败明确返回错误。
-- 只有首次连接失败且尚未输出时才可尝试其他账号。工具执行后不换号重放，不自动退回文本工具协议。
+- 首次连接失败且尚未输出时可换号；额度耗尽时另可尝试经过完整校验的服务端分叉。已经被上游接收的回执不重复提交，不重新执行本地工具，不自动退回文本历史协议。
 - Turso 持久化账号、密钥、UI 配置和日志；环境变量覆盖部署配置。`/healthz` 与 `/readyz` 分别检查进程和数据库。
 - 扩展网页搜索、抓取和代码执行的配置与事件通路，保留云端结果和引用；支持远程 MCP 与自由文本工具兼容。具体成熟度与配置见 [工具能力说明](docs/NATIVE_TOOLS.md)。
 
