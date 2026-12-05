@@ -140,6 +140,24 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 	m.mu.Unlock()
 }
 
+func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEvent) {
+	now := time.Now().UTC()
+	if e.Type == "message_limit" {
+		m.quotas.observeMessageLimit(account, model, e.MessageLimit, now)
+	}
+	if nativeStopError(e.stopReason()) != nil {
+		m.quotas.observeLimit(account, model, e.quotaHints, now)
+	}
+	if e.Type == "error" {
+		if failure, ok := nativeStreamError(e.Error.Type).(*NativeError); ok && failure.IsUpstreamQuota() {
+			if e.quotaUsage != nil {
+				m.quotas.observeUsage(account, e.quotaUsage, now)
+			}
+			m.quotas.observeLimit(account, model, e.quotaHints, now)
+		}
+	}
+}
+
 // chooseAccount is called with m.mu held; no database or network I/O here.
 func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time) (string, error) {
 	counts := map[string]int{"total": len(accounts)}

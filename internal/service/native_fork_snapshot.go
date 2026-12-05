@@ -213,6 +213,7 @@ func (b *claudeNativeBackend) copyNativeBranchMode(ctx context.Context, source *
 		if readErr == nil {
 			leaf, verifyErr := validateNativeFork(snapshot, branch, copy)
 			if verifyErr == nil {
+				b.copiedToolIDs = nativeForkToolIDs(branch)
 				return leaf, nil
 			}
 			last = verifyErr

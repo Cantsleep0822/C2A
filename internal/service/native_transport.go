@@ -19,13 +19,14 @@ import (
 )
 
 type claudeNativeBackend struct {
-	baseURL      string
-	client       *ClaudeAI
-	conversation string
-	deleteChat   bool
-	toolSettings map[string]any
-	completionID string
-	omittedTools []string
+	baseURL       string
+	client        *ClaudeAI
+	conversation  string
+	deleteChat    bool
+	toolSettings  map[string]any
+	completionID  string
+	omittedTools  []string
+	copiedToolIDs map[string]struct{}
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }

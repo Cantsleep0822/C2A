@@ -17,6 +17,23 @@ func sameNativeTextTool(active, requested NativeTextFormats, name string) bool {
 	return wasText == isText && (old == next || old != nil && next != nil && old.String() == next.String())
 }
 
+func validateNativeToolArguments(block *NativeBlock, freeform NativeTextFormats) error {
+	var object map[string]any
+	if json.Unmarshal(block.Input, &object) != nil || object == nil {
+		return nativeProtocolError("invalid tool arguments")
+	}
+	if block.Freeform {
+		input, ok := object["input"].(string)
+		if !ok || len(object) != 1 {
+			return nativeProtocolError("free-text tool requires a single string input")
+		}
+		if pattern := freeform[block.Name]; pattern != nil && !pattern.MatchString(input) {
+			return nativeProtocolError("input does not match the grammar for custom tool " + protocolLabel(block.Name))
+		}
+	}
+	return nil
+}
+
 // A live web completion cannot replace its tool schema. Claude Code can finish
 // discovering MCP tools while a local tool runs, however. Accept additions and
 // presentation/transport changes and apply them at the next completion boundary.

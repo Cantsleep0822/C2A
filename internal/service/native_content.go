@@ -11,6 +11,11 @@ func nativeToolBlock(kind string) bool {
 	return kind == "tool_use" || kind == "server_tool_use" || kind == "mcp_tool_use"
 }
 
+func nativeHasContainer(raw json.RawMessage) bool {
+	value := strings.TrimSpace(string(raw))
+	return value != "" && value != "null"
+}
+
 // Web thinking summaries are display metadata, not signed API thinking text.
 // Keep them separate so a signature is never paired with rewritten content.
 func summaryText(value any) string {

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -86,7 +87,9 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 	addResult := func(index int, item map[string]json.RawMessage, idKey, contentKey string) error {
 		result := service.NativeResult{ID: value(item[idKey]), Content: ""}
 		if raw, ok := item[contentKey]; ok || endpoint != "messages" {
-			if json.Unmarshal(raw, &result.Content) != nil {
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.UseNumber()
+			if decoder.Decode(&result.Content) != nil {
 				return fmt.Errorf("invalid tool result content")
 			}
 		}

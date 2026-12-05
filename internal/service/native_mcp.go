@@ -55,15 +55,14 @@ func (t *nativeMCPTool) Call(ctx context.Context, arguments json.RawMessage) (an
 	var result struct {
 		Content    []map[string]any `json:"content"`
 		IsError    bool             `json:"isError"`
-		Structured any              `json:"structuredContent"`
+		Structured json.RawMessage  `json:"structuredContent"`
 	}
 	err := t.connection.rpc(ctx, "tools/call", map[string]any{"name": t.name, "arguments": arguments}, &result)
 	if err != nil {
 		return nil, true, err
 	}
-	if result.Structured != nil {
-		b, _ := json.Marshal(result.Structured)
-		result.Content = append(result.Content, map[string]any{"type": "text", "text": string(b)})
+	if len(result.Structured) > 0 && string(result.Structured) != "null" {
+		result.Content = append(result.Content, map[string]any{"type": "text", "text": string(result.Structured)})
 	}
 	// MCP resource links/embedded resources are not Anthropic content blocks.
 	// Preserve their data in a text result rather than send an invalid block.

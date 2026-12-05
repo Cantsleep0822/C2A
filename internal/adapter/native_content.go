@@ -116,8 +116,14 @@ func (n *nativeOutput) messageEvent(e service.NativeEvent, b service.NativeBlock
 			// backend supplies the entire object in content_block_start.
 			block["input"] = gin.H{}
 		}
+		if b.Type == "text" {
+			block["text"] = ""
+		}
 		n.message.open(block)
 		n.messageIndexes[e.Index] = n.message.index
+		if b.Type == "text" && b.Text != "" {
+			n.message.delta(gin.H{"type": "text_delta", "text": b.Text})
+		}
 	case "delta":
 		index, ok := n.messageIndexes[e.Index]
 		if !ok {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 
 func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSession, r NativeRequest, out NativeTurn, cause *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
 	if m.forkPending == nil || !m.forkPolicy.enabled || len(r.Results) != 1 || len(s.pendingCalls) != 1 ||
-		r.ResultFollowup != "" || r.ResultContext != "" || len(out.Blocks) > 0 || len(s.metadata["container"]) > 0 || !s.parentKnown || len(s.serverPending) > 0 || ctx.Err() != nil {
+		r.ResultFollowup != "" || r.ResultContext != "" || len(out.Blocks) > 0 || nativeHasContainer(s.metadata["container"]) || !s.parentKnown || len(s.serverPending) > 0 || ctx.Err() != nil {
 		return out, cause
 	}
 	if _, ok := s.pendingCalls[r.Results[0].ID]; !ok {
@@ -20,6 +21,9 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	m.cooldownAfter(s, cause)
 	started := time.Now()
 	preserveNativeSource(s.backend)
+	if s.pendingForkTools.unavailable || len(s.pendingForkTools.actions) == 0 {
+		return out, nativeForkUnavailable(cause, "tool_history_unavailable", 0, time.Since(started))
+	}
 	key := s.account + "\x00" + s.conversationID() + "\x00pending"
 	m.mu.Lock()
 	cached := time.Now().Before(m.forkCooldown[key])
@@ -43,6 +47,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	}
 	reason := "no_eligible_target"
 	attempts := 0
+	var receipt *nativeReceiptDelivery
 	excluded := map[string]bool{s.account: true}
 	for attempts < m.forkPolicy.attempts && probeCtx.Err() == nil {
 		var eligible []repository.Account
@@ -70,21 +75,44 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			}
 		}
 		candidate, parent, probeErr := m.forkPending(probeCtx, s.backend, target, s.parent, s.model, s.pendingCalls)
-		submitted := false
 		if probeErr == nil {
 			if candidate == nil || parent == "" {
 				probeErr = forkError("protocol", "Missing verified pending continuation")
 			} else if reset := m.quotas.blocked(target, s.model, time.Now()); !reset.IsZero() {
 				probeErr = quotaError(reset)
 			} else {
-				submitted = true
+				receipt = &nativeReceiptDelivery{Account: accountID, ConversationID: candidate.ConversationID(), Delivery: nativeReceiptUnconfirmed}
 				probeErr = candidate.Submit(probeCtx, r.Results[0])
+				if probeErr == nil {
+					receipt.Delivery = nativeReceiptAccepted
+				}
+				s.keepCandidateReceipt(r.Results[0].ID, receipt)
 			}
 		}
-		if probeErr == nil && probeCtx.Err() != nil {
+		var streamCtx context.Context
+		var stopStream context.CancelFunc
+		var stream io.ReadCloser
+		var events <-chan nativePacket
+		var prefix []nativePacket
+		if probeErr == nil {
 			probeErr = probeCtx.Err()
 		}
 		if probeErr == nil {
+			streamCtx, stopStream = context.WithCancel(context.Background())
+			stream = candidate.Listen(streamCtx)
+			openedAccount, openedModel := accountID, s.model
+			events = readNativeEventsObserved(streamCtx, stream, nil, func(event nativeWireEvent) {
+				if event.Type == "message_limit" {
+					m.quotas.observeMessageLimit(openedAccount, openedModel, event.MessageLimit, time.Now().UTC())
+				}
+			})
+			prefix, probeErr = m.awaitNativePendingOutput(probeCtx, s, candidate, parent, events)
+			if probeErr == nil {
+				probeErr = probeCtx.Err()
+			}
+		}
+		if probeErr == nil {
+			cancel() // The admitted stream has its own lifetime after the probe.
 			old := s.backend
 			s.closeStream()
 			m.mu.Lock()
@@ -102,19 +130,15 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			s.parentKnown = true
 			s.forkHeld = false
 			s.terminalToolPending = false
+			s.pendingForkTools.enforced = true
 			delete(s.pending, r.Results[0].ID)
-			streamCtx, stop := context.WithCancel(context.Background())
-			s.cancel = stop
+			delete(s.pendingCalls, r.Results[0].ID)
+			s.cancel = stopStream
 			s.streamContext = streamCtx
-			s.stream = candidate.Listen(streamCtx)
+			s.stream = stream
 			done := make(chan struct{})
 			s.readerDone = done
-			openedAccount, openedModel := s.account, s.model
-			s.events = readNativeEventsObserved(streamCtx, s.stream, done, func(e nativeWireEvent) {
-				if e.Type == "message_limit" {
-					m.quotas.observeMessageLimit(openedAccount, openedModel, e.MessageLimit, time.Now().UTC())
-				}
-			})
+			s.events = replayNativePendingOutput(streamCtx, prefix, events, done)
 			s.closedBlocks = map[int]string{}
 			m.cleanup.Add(1)
 			go func() {
@@ -130,13 +154,24 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			out.StopReason = ""
 			out.ConversationID = s.conversationID()
 			out.toolResultAccepted = true
+			out.generationStarted = true
 			if emit != nil {
 				emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID()})
 			}
-			slog.Info("[native] verified pending tool fork", "session", s.id, "attempts", attempts, "elapsed_ms", time.Since(started).Milliseconds())
-			return m.readTurn(ctx, s, out, emit, true)
+			out, readErr := m.readTurn(ctx, s, out, emit, true)
+			if readErr == nil && ctx.Err() == nil {
+				slog.Info("[native] verified pending tool fork", "session", s.id, "attempts", attempts, "stop_reason", out.StopReason, "elapsed_ms", time.Since(started).Milliseconds())
+			}
+			return out, readErr
+		}
+		if stopStream != nil {
+			stopStream()
+			_ = stream.Close()
 		}
 		if candidate != nil {
+			if receipt != nil {
+				preserveNativeSource(candidate)
+			}
 			m.cleanup.Add(1)
 			go func() {
 				defer m.cleanup.Done()
@@ -162,9 +197,9 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 		} else {
 			reason = "timeout_or_interrupted"
 		}
-		// Any attempted submission may already have consumed the genuine result.
-		// Never fan out another copy after an uncertain acknowledgement.
-		if submitted {
+		// A failed confirmation can follow an accepted or ambiguous submission.
+		// The receipt belongs to that attempt and must never be sent again.
+		if receipt != nil {
 			break
 		}
 	}
@@ -181,5 +216,10 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	m.forkCooldown[key] = time.Now().Add(5 * time.Minute)
 	m.mu.Unlock()
 	slog.Info("[native] pending tool fork unavailable", "session", s.id, "reason", reason, "attempts", attempts, "elapsed_ms", time.Since(started).Milliseconds())
-	return out, nativeForkUnavailable(cause, reason, attempts, time.Since(started))
+	failure := nativeForkUnavailable(cause, reason, attempts, time.Since(started))
+	failure.candidateReceipt = receipt
+	if receipt != nil && receipt.Delivery == nativeReceiptAccepted {
+		failure.Message += "; a candidate accepted the tool result before new output could be confirmed"
+	}
+	return out, failure
 }

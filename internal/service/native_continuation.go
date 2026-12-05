@@ -71,7 +71,7 @@ func (m *NativeManager) saveCompleted(ctx context.Context, s *nativeSession) {
 	backend, ok := s.backend.(interface {
 		retainedConversation() (string, string, []string)
 	})
-	if m.resumeBackend == nil || !ok || (config.Get().ChatDelete && !s.forkHeld) || !s.parentKnown {
+	if s.recoveryReadOnly || m.resumeBackend == nil || !ok || (config.Get().ChatDelete && !s.forkHeld) || !s.parentKnown {
 		return
 	}
 	conversation, org, settings := backend.retainedConversation()

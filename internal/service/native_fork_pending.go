@@ -173,9 +173,16 @@ func verifyNativePending(snapshot *nativeTimelineSnapshot, model string, calls m
 	return pending, nil
 }
 
-type nativePendingForkFactory func(context.Context, NativeBackend, repository.Account, string, string, map[string]NativeBlock) (*nativePendingBackend, string, error)
+type nativePendingCandidate interface {
+	NativeBackend
+	nativeCompletionAborter
+	ConversationID() string
+	Listen(context.Context) io.ReadCloser
+}
 
-func newNativePendingFork(ctx context.Context, original NativeBackend, target repository.Account, parent, model string, calls map[string]NativeBlock) (*nativePendingBackend, string, error) {
+type nativePendingForkFactory func(context.Context, NativeBackend, repository.Account, string, string, map[string]NativeBlock) (nativePendingCandidate, string, error)
+
+func newNativePendingFork(ctx context.Context, original NativeBackend, target repository.Account, parent, model string, calls map[string]NativeBlock) (nativePendingCandidate, string, error) {
 	source, ok := original.(*claudeNativeBackend)
 	if wrapped, yes := original.(*nativePendingBackend); yes {
 		source, ok = wrapped.claudeNativeBackend, true

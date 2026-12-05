@@ -3,7 +3,7 @@ web_host: 0.0.0.0          # 服务监听地址
 web_uc_host: localhost       # 仅本地沙箱；公网默认保留官方域名，私有沙箱反代需 WEB_UC_HOST
 admin_password: ""           # 必须通过 ADMIN_PASSWORD 环境变量或本地配置设置
 status_check_seconds: 21600  # 监测间隔
-retry_count: 2               # 仅在首次上游连接失败且尚未输出时尝试其他账号
+retry_count: 2               # 通用首轮重试次数。原生模式下明确的生成前限额还使用同池候选上限。
 delete_chat: true            # 删除会话
 max_history_length: 12000    # 附件阈值
 remove_invalid_account: false # 自动移除会话失效的账号

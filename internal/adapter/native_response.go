@@ -180,6 +180,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		emit = func(e service.NativeEvent) {
 			if e.Type == "ready" {
 				ready = e.SessionID
+				if e.ContinuationMode != "" && !c.Writer.Written() {
+					c.Header("X-Native-Continuation-Mode", e.ContinuationMode)
+				}
 				if admission != nil {
 					admission.ready(ready)
 				}
@@ -250,6 +253,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		if len(out.OmittedTools) > 0 {
 			c.Header("X-Native-Tools-Omitted", strings.Join(out.OmittedTools, ", "))
 		}
+	}
+	if out.ContinuationMode != "" && !c.Writer.Written() {
+		c.Header("X-Native-Continuation-Mode", out.ContinuationMode)
 	}
 	var usage repository.TextUsage
 	if err == nil {
@@ -424,8 +430,11 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		}
 		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
 	}
-	if len(out.OmittedTools) > 0 {
+	if len(out.OmittedTools) > 0 && out.ContinuationMode == "" {
 		slog.Info("[API] retried without optional Claude API tools", "request_id", requestID, "tools", out.OmittedTools)
+	}
+	if out.ContinuationMode != "" {
+		slog.Info("[API] tool evidence continuation", "request_id", requestID, "mode", out.ContinuationMode, "account", out.Account, "success", err == nil)
 	}
 	if config.Get().DetailedAPILog {
 		entry.Request, _ = utils.RequestLog(raw)

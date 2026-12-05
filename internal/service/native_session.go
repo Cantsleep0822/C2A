@@ -2,11 +2,13 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -93,13 +95,17 @@ type nativeSession struct {
 	streamContext                             context.Context
 	readerDone                                <-chan struct{}
 	forkHeld                                  bool
-	receipts                                  []NativeResult
+	receipts                                  []nativeRecoveryReceipt
 	receiptBytes                              int
+	receiptToolBytes                          int
 	receiptsTruncated                         bool
 	recoveryRequest                           json.RawMessage
 	recoveryRequestOmitted                    bool
+	recoveryTask                              string
+	recoveryReadOnly                          bool
 	recoveryConversation                      string
 	pendingCalls                              map[string]NativeBlock
+	pendingForkTools                          nativePendingToolHistory
 	quotaFailure                              *NativeError
 }
 type nativePacket struct {
@@ -301,22 +307,25 @@ func (m *NativeManager) drop(s *nativeSession) {
 		backend := s.backend
 		go func() {
 			defer m.cleanup.Done()
-			// Closing SSE alone does not stop the web generation: otherwise it
-			// keeps waiting four minutes per tool and mirror completions conflict.
-			if aborter, ok := backend.(nativeCompletionAborter); ok && active {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := aborter.Abort(ctx); err != nil {
-					slog.Warn("[native] upstream stop could not be confirmed", "session", s.id)
-				}
-				cancel()
-			}
-			backend.Close()
+			closeNativeBackend(backend, s.id, active)
 		}()
 	}
 }
 
 type nativeCompletionAborter interface {
 	Abort(context.Context) error
+}
+
+func closeNativeBackend(backend NativeBackend, sessionID string, active bool) {
+	// Closing SSE alone may leave the web generation running.
+	if aborter, ok := backend.(nativeCompletionAborter); ok && active {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := aborter.Abort(ctx); err != nil {
+			slog.Warn("[native] upstream stop could not be confirmed", "session", sessionID)
+		}
+		cancel()
+	}
+	backend.Close()
 }
 
 func (s *nativeSession) conversationID() string {
@@ -524,11 +533,20 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded") {
 			return previousOut, previousErr
 		}
-		if err == nil || attempt >= retries || out.generationStarted || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
+		if err == nil || out.generationStarted || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
 			return out, err
 		}
 		var ne *NativeError
 		if !errors.As(err, &ne) || ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+			return out, err
+		}
+		retryLimit := retries
+		if ne.QuotaPhase == nativeQuotaBeforeGeneration || ne.Code == "native_account_rate_limited" {
+			// A confirmed first-turn quota rejection can try the next account
+			// even when general retries are disabled.
+			retryLimit = max(retries, m.forkPolicy.attempts, 1)
+		}
+		if attempt >= retryLimit {
 			return out, err
 		}
 		previousOut, previousErr = out, err
@@ -573,6 +591,15 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if r.Model != s.model {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
+	}
+	if s.recoveryReadOnly {
+		out.ContinuationMode = NativeQuotaContextMode
+		for _, tool := range r.Tools {
+			if name, _ := tool["name"].(string); name != "" {
+				out.OmittedTools = append(out.OmittedTools, name)
+			}
+		}
+		r.Tools, r.Managed, r.Freeform = nil, nil, nil
 	}
 	if (s.events != nil || s.quotaFailure != nil) && r.Thinking.Explicit && r.Thinking.Effort != s.thinking.Effort {
 		return out, nativeError(409, "native_thinking_in_progress", "Cannot change effort while the existing upstream completion is waiting for tool results; change it on the next user turn")
@@ -645,6 +672,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		r.ResultContext += r.ResultFollowup
 	}
 	submissionAttempted := false
+	readingTurn := false
 	if m.forkBackend != nil && m.forkPolicy.enabled {
 		s.recoveryRequestOmitted = len(r.OriginalRequest) > 4<<20
 		if !s.recoveryRequestOmitted {
@@ -668,7 +696,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 						ne.QuotaPhase = nativeQuotaToolResultUnconfirmed
 					case len(s.pending) > 0:
 						ne.QuotaPhase = nativeQuotaAwaitingToolResult
-					case out.generationStarted || len(out.Blocks) > 0 || (s.events != nil && s.parentKnown):
+					case readingTurn || out.generationStarted || len(out.Blocks) > 0 || (s.events != nil && s.parentKnown):
 						ne.QuotaPhase = nativeQuotaDuringGeneration
 					default:
 						ne.QuotaPhase = nativeQuotaBeforeGeneration
@@ -699,6 +727,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			if quotaAfterStart {
 				m.retainQuotaRecovery(s, ne, out.Blocks...)
+				if !r.CloseAfterTurn {
+					if recovered, ok := m.recoverQuotaContext(ctx, s, out, ne, emit); ok {
+						out, err = recovered, nil
+						return
+					}
+				}
 			}
 			if ne != nil && (submissionAttempted || out.managedToolRan) {
 				// A failed request can still have delivered the receipt or run a tool.
@@ -724,10 +758,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			m.drop(s)
 		} else if s.events == nil && len(s.pending) == 0 {
 			s.receipts, s.recoveryRequest, s.pendingCalls = nil, nil, nil
-			s.receiptBytes = 0
+			s.receiptBytes, s.receiptToolBytes = 0, 0
+			s.recoveryTask = ""
 			m.quotas.success(s.account, s.model, s.generationStarted)
 			m.releaseCompletion(s)
 			if !s.paused {
+				s.pendingForkTools = nativePendingToolHistory{}
 				m.saveCompleted(ctx, s)
 			}
 		}
@@ -739,7 +775,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
 			e := quotaError(until)
 			e.Code = "native_account_rate_limited"
-			if m.canFork(s) && len(s.metadata["container"]) == 0 && !r.Continue {
+			if m.canFork(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
 				quotaBeforeOpen = e
 			} else {
 				return out, e
@@ -774,7 +810,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
 			e := quotaError(until)
 			e.Code = "native_account_rate_limited"
-			if m.canFork(s) && len(s.metadata["container"]) == 0 && !r.Continue {
+			if m.canFork(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
 				quotaBeforeOpen = e
 			} else if newBackend {
 				m.drop(s)
@@ -796,7 +832,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if s.quotaFailure != nil && len(r.Results) > 0 {
 		failure := s.quotaFailure
 		for _, result := range r.Results {
-			s.keepReceipt(result)
+			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
 		submissionAttempted = true // Never let a dead result become a fresh SDK retry.
 		return m.recoverNativePending(ctx, s, r, out, failure, emit)
@@ -806,16 +842,14 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			result = withNativeResultContext(result, r.ResultContext)
 		}
 		submissionAttempted = true
-		if m.forkBackend != nil && m.forkPolicy.enabled {
-			s.keepReceipt(result)
-		}
-		if err = s.backend.Submit(ctx, result); err != nil {
+		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
 			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_rate_limited" {
 				return m.recoverNativePending(ctx, s, r, out, failure, emit)
 			}
 			return out, err
 		}
 		delete(s.pending, result.ID)
+		delete(s.pendingCalls, result.ID)
 	}
 	out.toolResultAccepted = len(r.Results) > 0
 	s.terminalToolPending = false
@@ -836,6 +870,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			r.Thinking = s.thinking
 		}
 	}
+	var openedFork *nativeForkBody
 	if s.events == nil {
 		r.Tools = s.tools
 		if s.nextTools != nil {
@@ -856,8 +891,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.stream, err = m.forkCompletion(streamCtx, s, completed, r, quotaBeforeOpen)
 		} else {
 			s.stream, err = s.backend.Open(streamCtx, s.parent, r)
+			forkable := m.canFork(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue
+			if err == nil && s.stream != nil && !r.Continue && !submissionAttempted {
+				s.stream, err = checkNativeSourceOpeningQuota(s.stream)
+			}
 			var rejection *NativeError
-			if errors.As(err, &rejection) && rejection.Code == "upstream_rate_limited" && m.canFork(s) && len(s.metadata["container"]) == 0 && !r.Continue && ctx.Err() == nil {
+			if errors.As(err, &rejection) && rejection.Code == "upstream_rate_limited" && forkable && ctx.Err() == nil {
 				m.cooldownAfter(s, rejection)
 				s.stream, err = m.forkCompletion(streamCtx, s, completed, r, rejection)
 			} else if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.completionID != "" &&
@@ -912,12 +951,18 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			return out, err
 		}
+		openedFork, _ = s.stream.(*nativeForkBody)
 		s.closedBlocks = map[int]string{}
 		s.forkHeld = false
-		s.receipts, s.receiptBytes, s.receiptsTruncated = nil, 0, false
+		s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated = nil, 0, 0, false
 		s.pendingCalls = nil
 		if !r.Continue {
+			s.pendingForkTools = nativePendingToolHistory{}
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
+			s.recoveryTask = ""
+			if m.forkPolicy.enabled && m.forkPolicy.contextRecovery && len(r.Images) == 0 && len(r.Text) <= nativeQuotaContextLimit {
+				s.recoveryTask = r.Text
+			}
 		}
 		if s.nextTools != nil {
 			s.tools, s.managed, s.freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
@@ -931,30 +976,23 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		// migration must never charge a late event to another account.
 		openedAccount, openedModel := s.account, s.model
 		s.events = readNativeEventsObserved(streamCtx, s.stream, done, func(e nativeWireEvent) {
-			if e.Type == "message_limit" {
-				m.quotas.observeMessageLimit(openedAccount, openedModel, e.MessageLimit, time.Now().UTC())
-			}
-			if nativeStopError(e.stopReason()) != nil {
-				m.quotas.observeLimit(openedAccount, openedModel, e.quotaHints, time.Now().UTC())
-			}
-			if e.Type == "error" {
-				if ne, ok := nativeStreamError(e.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
-					if e.quotaUsage != nil {
-						m.quotas.observeUsage(openedAccount, e.quotaUsage, time.Now().UTC())
-					}
-					m.quotas.observeLimit(openedAccount, openedModel, e.quotaHints, time.Now().UTC())
-				}
-			}
+			m.observeNativeQuota(openedAccount, openedModel, e)
 		})
 		s.opening = false
 	}
 	if annotated, ok := s.backend.(interface{ omittedNativeTools() []string }); ok {
-		out.OmittedTools = annotated.omittedNativeTools()
+		out.OmittedTools = append(out.OmittedTools, annotated.omittedNativeTools()...)
 	}
 	if emit != nil {
-		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools})
+		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools, ContinuationMode: out.ContinuationMode})
 	}
-	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
+	readingTurn = true
+	out, err = m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
+	if openedFork != nil && err == nil && ctx.Err() == nil && nativeHasAnswer(out.Blocks) {
+		slog.Info("[native] verified server-side branch fork", "session", s.id, "attempts", openedFork.attempts,
+			"elapsed_ms", openedFork.elapsed.Milliseconds(), "stop_reason", out.StopReason, "thinking_validation", "exported_fields_only")
+	}
+	return out, err
 }
 
 // Claude.ai only accepts tool_result on an open completion. Preserve the
@@ -967,7 +1005,9 @@ func withNativeResultContext(result NativeResult, text string) NativeResult {
 		blocks = append(blocks, map[string]any{"type": "text", "text": content})
 	default:
 		data, _ := json.Marshal(content)
-		if json.Unmarshal(data, &blocks) != nil {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if decoder.Decode(&blocks) != nil {
 			blocks = []any{map[string]any{"type": "text", "text": string(data)}}
 		}
 	}
@@ -982,8 +1022,19 @@ func sameJSON(a, b any) bool {
 	return string(x) == string(y)
 }
 
-func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out NativeTurn, emit func(NativeEvent), afterToolResult bool) (NativeTurn, error) {
+func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool) (out NativeTurn, err error) {
+	out = initial
 	indexes := map[int]int{}
+	defer func() {
+		var failure *NativeError
+		if len(indexes) == 0 || !errors.As(err, &failure) || !failure.IsUpstreamQuota() {
+			return
+		}
+		for _, index := range indexes {
+			out.unfinishedOutput = append(out.unfinishedOutput, index)
+		}
+		slices.Sort(out.unfinishedOutput)
+	}()
 	completed := map[int]int{}
 	partial := map[int]*strings.Builder{}
 	skipped := map[int]bool{}
@@ -1035,7 +1086,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					s.parent = e.Message.UUID
 					s.parentKnown = true
 				}
-				if len(e.Message.Container) > 0 {
+				if nativeHasContainer(e.Message.Container) {
 					out.Metadata["container"] = e.Message.Container
 					s.metadata = out.Metadata
 				}
@@ -1073,8 +1124,16 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
+					if s.recoveryReadOnly && (b.Type != "tool_use" || b.Name != nativeQuotaContextTool ||
+						s.managed[b.Name] == nil || b.Field("tool_origin") == "first_party") {
+						return out, nativeProtocolError("only the original recovery record can be read during tool-evidence continuation")
+					}
 					if b.ID == "" {
 						return out, nativeProtocolError("missing call ID for tool " + protocolLabel(b.Name))
+					}
+					if nativeCopiedToolID(s.backend, b.ID) {
+						preserveNativeSource(s.backend)
+						return out, nativeProtocolError("upstream repeated a tool ID from the copied native branch")
 					}
 					if b.Name == "" {
 						return out, nativeProtocolError("tool call is missing its name")
@@ -1138,7 +1197,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 				indexes[e.Index] = len(out.Blocks)
 				partial[len(out.Blocks)] = &strings.Builder{}
 				out.Blocks = append(out.Blocks, b)
-				if emit != nil && b.Type != "tool_use" && !b.WebInternal {
+				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
 				}
 			case "content_block_delta":
@@ -1177,7 +1236,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 					continue
 				}
-				if emit != nil && b.Type != "tool_use" && !b.WebInternal {
+				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
 					emit(NativeEvent{Type: "delta", Index: i, Delta: delta})
 				}
 			case "content_block_stop":
@@ -1201,17 +1260,17 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					if len(b.Input) == 0 {
 						b.Input = json.RawMessage(`{}`)
 					}
-					var object map[string]any
-					if json.Unmarshal(b.Input, &object) != nil || object == nil {
-						return out, nativeProtocolError("invalid tool arguments")
+					if err := validateNativeToolArguments(b, s.freeform); err != nil {
+						return out, err
 					}
-					if b.Freeform {
-						input, ok := object["input"].(string)
-						if !ok || len(object) != 1 {
-							return out, nativeProtocolError("free-text tool requires a single string input")
+					if m.forkPending != nil && m.forkPolicy.enabled && b.Type != "server_tool_use" {
+						name := b.Name
+						if b.Type == "mcp_tool_use" {
+							name = b.InternalName
 						}
-						if pattern := s.freeform[b.Name]; pattern != nil && !pattern.MatchString(input) {
-							return out, nativeProtocolError("input does not match the grammar for custom tool " + protocolLabel(b.Name))
+						if err := s.pendingForkTools.admit(name, b.Input, false); err != nil {
+							preserveNativeSource(s.backend)
+							return out, err
 						}
 					}
 					if b.Type == "tool_use" {
@@ -1219,7 +1278,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
 						}
 						s.pending[b.ID] = true
-						if m.forkPending != nil && m.forkPolicy.enabled && len(b.Input) <= 1<<20 {
+						if m.forkPolicy.enabled && (m.forkPending != nil || m.forkBackend != nil) && len(b.Input) <= 1<<20 {
 							s.pendingCalls = map[string]NativeBlock{b.ID: *b}
 						}
 						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools, s.system)
@@ -1229,7 +1288,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					}
 				}
 				if emit != nil && !b.WebInternal {
-					if b.Type == "tool_use" {
+					if s.bufferToolDelivery(b.Type) {
 						// Emit only validated complete calls. Some proxy clients act
 						// on an early tool ID even when the remaining stream fails.
 						start := *b
@@ -1266,10 +1325,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 						isError = true
 					}
 					receipt := NativeResult{ID: b.ID, Content: content, IsError: isError}
-					if m.forkBackend != nil && m.forkPolicy.enabled {
-						s.keepReceipt(receipt)
-					}
-					if err := s.backend.Submit(ctx, receipt); err != nil {
+					if err := m.submitNativeReceipt(ctx, s, receipt, *b); err != nil {
 						return out, err
 					}
 					out.toolResultAccepted = true
@@ -1292,7 +1348,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, out Nati
 					return out, nil
 				}
 			case "message_delta", "message_stop":
-				if container, ok := e.Delta["container"]; ok {
+				if container := e.Delta["container"]; container != nil {
 					out.Metadata["container"], _ = json.Marshal(container)
 					s.metadata = out.Metadata
 				}

@@ -17,13 +17,17 @@ import (
 type nativeForkFactory func(context.Context, NativeBackend, *repository.NativeContinuation, repository.Account, string, string) (NativeBackend, string, error)
 
 type nativeForkPolicy struct {
-	enabled  bool
-	budget   time.Duration
-	attempts int
+	enabled         bool
+	contextRecovery bool
+	budget          time.Duration
+	attempts        int
 }
 
 func loadNativeForkPolicy() nativeForkPolicy {
-	p := nativeForkPolicy{enabled: true, budget: 8 * time.Second, attempts: 2}
+	p := nativeForkPolicy{
+		enabled: true, contextRecovery: os.Getenv("NATIVE_QUOTA_CONTEXT_RECOVERY") != "false",
+		budget: 8 * time.Second, attempts: 2,
+	}
 	if os.Getenv("NATIVE_QUOTA_FORK") == "false" {
 		p.enabled = false
 	}
@@ -168,7 +172,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 					copyErr = openCtx.Err()
 				}
 				if copyErr == nil {
-					body = &nativeForkBody{ReadCloser: body, cancel: openCancel}
+					body = &nativeForkBody{ReadCloser: body, cancel: openCancel, attempts: attempts, elapsed: time.Since(started)}
 				} else {
 					openCancel()
 				}
@@ -192,7 +196,6 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 				go func() { defer m.cleanup.Done(); old.Close() }()
 			}
 			s.forkHeld = false
-			slog.Info("[native] verified server-side branch fork", "session", s.id, "attempts", attempts, "elapsed_ms", time.Since(started).Milliseconds(), "thinking_validation", "exported_fields_only")
 			return body, nil
 		}
 		if body != nil {
@@ -262,7 +265,9 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 
 type nativeForkBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancel   context.CancelFunc
+	attempts int
+	elapsed  time.Duration
 }
 
 func (b *nativeForkBody) Close() error { b.cancel(); return b.ReadCloser.Close() }

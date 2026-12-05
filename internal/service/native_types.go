@@ -14,8 +14,8 @@ import (
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
-	// Immutable ingress JSON is retained by reference only for failure evidence;
-	// never forwarded as prompt/history text or used as executable replay.
+	// Immutable ingress JSON is retained by reference for failure evidence.
+	// Recovery may read the conversation fields through a scoped tool result.
 	OriginalRequest                                 json.RawMessage `json:"-"`
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
@@ -34,8 +34,8 @@ type NativeRequest struct {
 // A nil pattern marks an unconstrained custom tool with one string argument.
 type NativeTextFormats map[string]*regexp.Regexp
 
-// Managed tools execute against an explicitly configured remote service. They
-// still use upstream structured calls; no tools are run inside the Go process.
+// Managed tools use upstream structured calls. The gateway dispatches remote
+// tools and serves the read-only record for quota recovery.
 type ManagedNativeTool interface {
 	Call(context.Context, json.RawMessage) (any, bool, error)
 	Identity() string
@@ -119,22 +119,24 @@ func (b NativeBlock) Field(key string) any {
 
 // NativeEvent is independent of the public API's streaming syntax.
 type NativeEvent struct {
-	SessionID      string
-	Account        string
-	ConversationID string
-	OmittedTools   []string
-	Type           string
-	Index          int
-	Block          NativeBlock
-	Delta          map[string]any
-	Progress       string // Public website summary, separate from signed thinking.
-	Metadata       map[string]json.RawMessage
+	SessionID        string
+	Account          string
+	ConversationID   string
+	ContinuationMode string
+	OmittedTools     []string
+	Type             string
+	Index            int
+	Block            NativeBlock
+	Delta            map[string]any
+	Progress         string // Public website summary, separate from signed thinking.
+	Metadata         map[string]json.RawMessage
 }
 
 type NativeTurn struct {
 	SessionID          string
 	ConversationID     string
 	Account            string
+	ContinuationMode   string
 	Blocks             []NativeBlock
 	StopReason         string
 	StopSequence       *string
@@ -144,22 +146,24 @@ type NativeTurn struct {
 	managedToolRan     bool
 	toolResultAccepted bool
 	generationStarted  bool
+	unfinishedOutput   []int
 }
 
 type NativeError struct {
-	Status        int
-	Code, Message string
-	RetryAfter    int
-	NoRetry       bool
-	CauseCode     string
-	CauseStatus   int
-	QuotaPhase    string
-	QuotaRetryAt  time.Time
-	Details       map[string]int
-	upstreamLabel string
-	previousTurn  *NativeTurn
-	quotaHints    []repository.AccountRateLimit
-	quotaUsage    *repository.AccountUsage
+	Status           int
+	Code, Message    string
+	RetryAfter       int
+	NoRetry          bool
+	CauseCode        string
+	CauseStatus      int
+	QuotaPhase       string
+	QuotaRetryAt     time.Time
+	Details          map[string]int
+	upstreamLabel    string
+	previousTurn     *NativeTurn
+	quotaHints       []repository.AccountRateLimit
+	quotaUsage       *repository.AccountUsage
+	candidateReceipt *nativeReceiptDelivery
 }
 
 func (e *NativeError) Error() string { return e.Message }
@@ -211,6 +215,7 @@ type nativeWireEvent struct {
 	StopReason   string         `json:"stop_reason"`
 	Message      struct {
 		UUID      string                     `json:"uuid"`
+		Model     string                     `json:"model"`
 		Container json.RawMessage            `json:"container"`
 		Usage     map[string]json.RawMessage `json:"usage"`
 	} `json:"message"`

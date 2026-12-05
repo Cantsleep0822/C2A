@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"time"
 
 	"claude2api/internal/repository"
@@ -17,21 +18,75 @@ const (
 	nativeQuotaAfterToolResult       = "after_tool_result_accepted"
 )
 
+const (
+	nativeReceiptNotSubmitted = "not_submitted"
+	nativeReceiptUnconfirmed  = "unconfirmed"
+	nativeReceiptAccepted     = "accepted"
+)
+
+type nativeReceiptDelivery struct {
+	Account        string `json:"account"`
+	ConversationID string `json:"conversation_id"`
+	Delivery       string `json:"delivery"`
+}
+
+type nativeRecoveryReceipt struct {
+	NativeResult
+	Source    nativeReceiptDelivery  `json:"source_delivery"`
+	Candidate *nativeReceiptDelivery `json:"candidate_delivery,omitempty"`
+	ToolCall  *NativeBlock           `json:"tool_call,omitempty"`
+}
+
 // Keep only the current completion's real receipts. Never regenerate a tool
 // result or coerce it into a user message. The bounded copy is not a replay.
-func (s *nativeSession) keepReceipt(result NativeResult) {
+func (s *nativeSession) keepReceipt(result NativeResult, delivery string, call NativeBlock) {
 	if s.receiptsTruncated {
 		return
 	}
-	size := nativeReceiptSize(result.Content, 0) + len(result.ID) + 64
+	conversation := s.conversationID()
+	size := nativeReceiptSize(result.Content, 0) + len(result.ID) + 2*(len(s.account)+len(conversation)) + 256
 	if s.receiptBytes+size > 4<<20 || len(s.receipts) >= 128 {
 		s.receiptsTruncated = true
 		return
 	}
 	// Request content is immutable once validated. Retain its existing value;
 	// no duplicate serialization, database write or upstream read on success.
-	s.receipts = append(s.receipts, result)
+	entry := nativeRecoveryReceipt{
+		NativeResult: result,
+		Source:       nativeReceiptDelivery{Account: s.account, ConversationID: conversation, Delivery: delivery},
+	}
+	if call.ID == result.ID && call.Name != "" && len(call.Input) > 0 {
+		callBytes := len(call.Input) + len(call.ID) + len(call.Name) + len(call.Type) + len(call.Text) + len(call.Thinking) + len(call.Signature) + 128
+		for key, value := range call.Extra {
+			callBytes += len(key) + len(value) + 16
+		}
+		if s.receiptToolBytes+callBytes <= 2<<20 {
+			// Late display updates can still modify Extra on a completed block.
+			call.Extra = maps.Clone(call.Extra)
+			entry.ToolCall = &call
+			s.receiptToolBytes += callBytes
+		}
+	}
+	s.receipts = append(s.receipts, entry)
 	s.receiptBytes += size
+}
+
+func (s *nativeSession) keepCandidateReceipt(id string, delivery *nativeReceiptDelivery) {
+	if last := len(s.receipts) - 1; last >= 0 && s.receipts[last].ID == id {
+		s.receipts[last].Candidate = delivery
+	}
+}
+
+func (m *NativeManager) submitNativeReceipt(ctx context.Context, s *nativeSession, result NativeResult, call NativeBlock) error {
+	err := s.backend.Submit(ctx, result)
+	if m.forkBackend != nil && m.forkPolicy.enabled {
+		delivery := nativeReceiptUnconfirmed
+		if err == nil {
+			delivery = nativeReceiptAccepted
+		}
+		s.keepReceipt(result, delivery, call)
+	}
+	return err
 }
 
 func nativeReceiptSize(v any, depth int) int {
@@ -83,7 +138,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, cause *NativeError
 	preserveNativeSource(s.backend)
 	delivery := "unknown_verify_upstream_before_resubmit"
 	if cause.QuotaPhase == nativeQuotaAfterToolResult {
-		delivery = "accepted"
+		delivery = nativeReceiptAccepted
 	} else if cause.QuotaPhase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
 		delivery = "not_applicable"
 	}
@@ -98,7 +153,20 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, cause *NativeError
 	if !cause.QuotaRetryAt.IsZero() {
 		evidence["quota_retry_at"] = cause.QuotaRetryAt.UTC().Format(time.RFC3339)
 	}
+	if cause.candidateReceipt != nil {
+		evidence["candidate_tool_result"] = cause.candidateReceipt
+	}
 	data, err := json.Marshal(evidence)
+	if err == nil && len(data) > 16<<20 && s.receiptToolBytes > 0 {
+		// Preserve original receipts first when optional call metadata does not fit.
+		receipts := append([]nativeRecoveryReceipt(nil), s.receipts...)
+		for i := range receipts {
+			receipts[i].ToolCall = nil
+		}
+		evidence["receipts"] = receipts
+		evidence["receipt_tool_calls_omitted"] = true
+		data, err = json.Marshal(evidence)
+	}
 	if err != nil || len(data) > 16<<20 {
 		slog.Warn("[native] quota recovery evidence exceeded its bound", "session", s.id)
 		cause.Message += "; recovery evidence exceeded its storage limit"
@@ -126,7 +194,7 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 		return
 	}
 	preserveNativeSource(s.backend)
-	copy := &nativeSession{id: s.id, owner: s.owner, account: s.account, model: s.model, parent: s.parent, system: s.system, thinking: s.thinking, recoveryConversation: s.conversationID(), tools: s.tools, receipts: append([]NativeResult(nil), s.receipts...), receiptsTruncated: s.receiptsTruncated, recoveryRequest: s.recoveryRequest, recoveryRequestOmitted: s.recoveryRequestOmitted, pending: map[string]bool{}, pendingCalls: map[string]NativeBlock{}}
+	copy := &nativeSession{id: s.id, owner: s.owner, account: s.account, model: s.model, parent: s.parent, system: s.system, thinking: s.thinking, recoveryConversation: s.conversationID(), tools: s.tools, receipts: append([]nativeRecoveryReceipt(nil), s.receipts...), receiptsTruncated: s.receiptsTruncated, receiptToolBytes: s.receiptToolBytes, recoveryRequest: s.recoveryRequest, recoveryRequestOmitted: s.recoveryRequestOmitted, pending: map[string]bool{}, pendingCalls: map[string]NativeBlock{}}
 	for id, value := range s.pending {
 		copy.pending[id] = value
 	}
