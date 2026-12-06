@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"claude2api/internal/utils"
@@ -86,6 +87,11 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 		if label := utils.UpstreamErrorLabel(data); label != "" {
 			failure.upstreamLabel = label
 			failure.Message += "; upstream_error=" + label
+		}
+		if status == 400 {
+			if issues := utils.UpstreamValidationIssues(data); len(issues) > 0 {
+				failure.Message += "; validation=" + strings.Join(issues, ",")
+			}
 		}
 		failure.quotaHints = responseQuotaHints(retryAfter, data, time.Now().UTC())
 		if status == 429 {

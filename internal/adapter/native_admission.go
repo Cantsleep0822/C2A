@@ -3,6 +3,7 @@ package adapter
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ type nativeRequestEntry struct {
 	digest                      [32]byte
 	requestID, sessionID, cause string
 	causeStatus                 int
-	quota                       *service.NativeError
+	terminal                    *service.NativeError
 	expires                     time.Time // Zero while the request owns the admission.
 }
 
@@ -154,16 +155,17 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 			case prior.expires.IsZero():
 				failure.Code = "native_request_in_progress"
 				failure.Message = "The original native request is still running. Inspect that request before submitting again."
-			case prior.quota != nil:
+			case prior.terminal != nil:
 				// Claude Code probes thinking compatibility on 400/422 and
 				// retries with a changed body. An automatic replay depends on
-				// the original generation, which already failed on quota.
+				// the original generation, which has already been terminated.
 				if key.explicitID == "" {
 					failure.Status = http.StatusFailedDependency
 				}
-				failure.Message = "Replay blocked for original request " + prior.requestID + " (upstream quota 429). " + prior.quota.Message
-				failure.CauseCode, failure.CauseStatus = prior.quota.Code, prior.quota.Status
-				failure.QuotaPhase, failure.QuotaRetryAt, failure.QuotaPaused = prior.quota.QuotaPhase, prior.quota.QuotaRetryAt, prior.quota.QuotaPaused
+				failure.Message = fmt.Sprintf("Replay blocked for original request %s (%s, HTTP %d). %s", prior.requestID, prior.terminal.Code, prior.terminal.Status, prior.terminal.Message)
+				failure.CauseCode, failure.CauseStatus = prior.terminal.Code, prior.terminal.Status
+				failure.QuotaPhase, failure.QuotaRetryAt, failure.QuotaPaused = prior.terminal.QuotaPhase, prior.terminal.QuotaRetryAt, prior.terminal.QuotaPaused
+				failure.ContinuationPaused = prior.terminal.ContinuationPaused
 			}
 			return nil, *prior, failure
 		}
@@ -189,9 +191,9 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	r := a.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	terminalQuota := failure != nil && failure.NoRetry && (failure.IsUpstreamQuota() || failure.QuotaPaused)
+	terminalFailure := failure != nil && failure.NoRetry && (failure.IsUpstreamQuota() || failure.IsPaused())
 	uncertain := failure != nil && (failure.Status == 499 || failure.Code == "native_completion_unconfirmed" || failure.Code == "native_session_failed")
-	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain && !terminalQuota) {
+	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain && !terminalFailure) {
 		delete(r.entries, a.key)
 		return
 	}
@@ -204,13 +206,14 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	}
 	if failure != nil {
 		a.entry.cause, a.entry.causeStatus = failure.Code, failure.Status
-		if terminalQuota {
-			a.entry.quota = &service.NativeError{
-				Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", Message: failure.Message,
+		if terminalFailure {
+			a.entry.terminal = &service.NativeError{
+				Status: failure.Status, Code: failure.Code, Message: failure.Message,
 				QuotaPhase: failure.QuotaPhase, QuotaRetryAt: failure.QuotaRetryAt, QuotaPaused: failure.QuotaPaused,
+				ContinuationPaused: failure.ContinuationPaused,
 			}
 			if failure.CauseCode != "" {
-				a.entry.quota.Code, a.entry.quota.Status = failure.CauseCode, failure.CauseStatus
+				a.entry.terminal.Code, a.entry.terminal.Status = failure.CauseCode, failure.CauseStatus
 			}
 		}
 	}

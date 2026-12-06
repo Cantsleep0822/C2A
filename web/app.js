@@ -1133,7 +1133,7 @@ function logOutcome(log) {
   if (log.original_request_id) {
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
-  if (log.continuation_status === "paused") return "额度暂停";
+  if (log.continuation_status === "paused") return log.quota_phase ? "额度暂停" : "工具回执暂停";
   if (!log.success) return "失败";
   if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";

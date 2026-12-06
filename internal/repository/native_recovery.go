@@ -8,8 +8,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Recovery is evidence, never a queue of executable tools. Only quota-failed
-// turns write it. Keep the original receipt separately from delivery certainty.
+// Retain incident evidence after quota or tool-result failures. Keep the
+// original receipt separately from delivery certainty.
 type NativeRecovery struct {
 	SessionID      string    `gorm:"primaryKey" json:"session_id"`
 	Owner          string    `json:"-"`

@@ -244,15 +244,15 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
 	if err != nil {
-		return r, err
+		return r, &nativeResultValidationError{err}
 	}
 	if len(r.Results) > 0 {
 		for _, result := range r.Results {
 			if result.ID == "" {
-				return r, fmt.Errorf("tool result requires a call ID")
+				return r, &nativeResultValidationError{fmt.Errorf("tool result requires a call ID")}
 			}
 			if result.Content == nil {
-				return r, fmt.Errorf("tool result requires content")
+				return r, &nativeResultValidationError{fmt.Errorf("tool result requires content")}
 			}
 		}
 		return r, nil

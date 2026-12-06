@@ -153,24 +153,27 @@ type NativeTurn struct {
 }
 
 type NativeError struct {
-	Status           int
-	Code, Message    string
-	RetryAfter       int
-	NoRetry          bool
-	QuotaPaused      bool
-	CauseCode        string
-	CauseStatus      int
-	QuotaPhase       string
-	QuotaRetryAt     time.Time
-	Details          map[string]int
-	upstreamLabel    string
-	previousTurn     *NativeTurn
-	quotaHints       []repository.AccountRateLimit
-	quotaUsage       *repository.AccountUsage
-	candidateReceipt *nativeReceiptDelivery
+	Status             int
+	Code, Message      string
+	RetryAfter         int
+	NoRetry            bool
+	QuotaPaused        bool
+	ContinuationPaused bool
+	CauseCode          string
+	CauseStatus        int
+	QuotaPhase         string
+	QuotaRetryAt       time.Time
+	Details            map[string]int
+	upstreamLabel      string
+	previousTurn       *NativeTurn
+	quotaHints         []repository.AccountRateLimit
+	quotaUsage         *repository.AccountUsage
+	candidateReceipt   *nativeReceiptDelivery
 }
 
 func (e *NativeError) Error() string { return e.Message }
+
+func (e *NativeError) IsPaused() bool { return e.QuotaPaused || e.ContinuationPaused }
 
 func (e *NativeError) IsUpstreamQuota() bool {
 	return (e.Status == http.StatusTooManyRequests && e.Code == "upstream_rate_limited") ||

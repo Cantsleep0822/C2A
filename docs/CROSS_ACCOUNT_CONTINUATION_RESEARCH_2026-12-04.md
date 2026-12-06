@@ -148,3 +148,33 @@ Claude Code 2.1.310 连接回环网关，实际在隔离目录执行一次 `Writ
 回环用 Claude Code 2.1.310 执行隔离目录内的真实工具调用。模拟 A 接收第一次 `Write` 后以 `usage_limit` 结束，模拟 B 读取真实回执后发出新 ID 的第二次 `Write` 和一次 `Read`，客户端分别执行并返回回执。另用三个模拟账号验证两次换号和回执防重，核对 Messages、Chat Completions 和 Responses 的暂停与流式标记。
 
 此次实现通过新的网页会话与可验证的记录继续客户端任务。上游隐藏思考、原运行和远端容器的跨账号迁移仍依赖提供方支持。真实号池用原 prompt 的验收在手动部署后进行。
+
+## PNG 回执失败与上游暂停
+
+2026-12-06 核对用户新部署后的调用 #2637–#2654、Claude Code 会话 `e2ec6c1b-5d62-40e7-9b27-c6c937b481c9` 及对应镜像快照。原逻辑会话为 `ns_cae86cdef1704c6dbd5c1ce0eb4c2478`。源镜像会话 `65b89b6c-5caa-44e3-9889-7ecfc074f7fa` 在北京时间 15:53:53 以 `usage_limit` 结束，此前的 Bash、Write、Bash 已各收到一次真实回执。候选会话 `9ca92444-990d-43de-b49c-fb5740858204` 成功读取恢复记录，随后返回新的 Bash 和 Read。
+
+| 调用 | 核对结果 |
+| --- | --- |
+| #2643 | 真实 429 换号后，新账号发出 Bash `toolu_0157Yu7wd65CkoEaQm1r2a9X`。 |
+| #2645 | 新账号收到 Bash 回执一次，继续发出 Read `toolu_01Cco6o81WsTcNDx3tr4j4t7` 读取 PNG。 |
+| #2646、#2647 | Magpie 将图片拆成工具占位文本与后续 user 图片消息，网关在提交上游前返回本地 400。 |
+| #2648、#2650、#2653 | 镜像可选功能的 `HEAD /edge-api/kept-page/new` 探测收到上游 404。 |
+| #2649、#2651、#2652、#2654 | 同一镜像会话的原 completion 仍在等待回执，新的 completion 返回上游 409。 |
+
+Read 未收到回执后，上游等待约四分钟并记录 `client_tool_timeout`，随后再次请求 Read、Bash、Bash，这些调用也超时，直到北京时间 16:12:03 才自行结束。API 本地 400 没有停止原 completion，因而出现客户端已失败、镜像仍在运行的现象。
+
+修复将 Magpie 的 `[From the result of NAME (tool call ID):]` 与当前 assistant 工具声明及本轮结果后缀匹配，再把后续图片合入相应工具回执。独立文本和 reminder 继续进入附加上下文。三个 API 入口统一转换行内图片格式，数字值继续使用 `json.Number` 保留原写法。 [回执解析](../internal/adapter/native_results.go)
+
+直连 Messages 的隔离原 prompt 复测 #2660 还发现第二个校验失败。真实镜像返回 `ClaudeAiToolResultRequest.content.0.image.file_name` 缺失。网页接口接受原有的 base64 `source`，同时要求图片块包含 `file_name`。传输层现在复制回执外层块并补入与 MIME 对应的文件名，原回执证据和图片字节继续保留。另建真实诊断会话提交带文件名的图片，Read 回执返回 200，模型正确识别红色方块、蓝色圆形和文字 `SAFFRON 683`，随后发出 Write，Write 回执也返回 200。 [网页回执传输](../internal/service/native_transport.go)
+
+解析失败可定位到同认证主体、同会话的当前待决工具时，网关保存未提交回执并暂停任务。提交回执或执行托管工具后遇到无法恢复的错误，也保留已确认和待确认回执，返回 HTTP 424 或流内错误，携带 `native_tool_result_paused`、`continuation_status=paused`、`retryable=false` 及原始 cause。失败状态在响应送出前登记，重提继续返回原暂停结果。会话释放对原 completion 发出有界的 `stop_response`，停止失败会写入服务日志。停止请求的实际结果仍受上游响应影响。暂停匹配会检查 owner、session 和全部已识别的工具 ID，并避开正在处理回执的并发请求。 [解析失败暂停](../internal/service/native_result_rejection.go) [提交与失败处理](../internal/service/native_session.go) [重提拦截](../internal/adapter/native_admission.go)
+
+镜像 400 的诊断增加固定校验句解析，仅保存白名单字段路径和固定错误代码。后台将普通回执失败标为“工具回执暂停”。经确认的可选页面 HEAD 404 沿用读探测过滤，实际 completion 409 继续进入调用日志。 [校验字段诊断](../internal/utils/mirror_diagnostics.go) [镜像审计](../internal/middleware/audit.go)
+
+北京时间 17:00:11 至 17:06:10，本机 Claude Code 2.1.310 通过仅用于测试的本地修复版网关，连接真实镜像会话 `22d2d64d-a034-468d-b531-8228981b81ac` 完成原 prompt。网关使用正常 Messages handler、NativeManager 和网页回执传输，只把账号工厂接到测试密钥可访问的镜像。工具链为 Write `toolu_01GFjXQYf7YTUfPxSbbJV8LE`、Bash `toolu_01Wr7TQTgQkFghK8YvRdjuaX`、Read `toolu_01EFWdixadaBr1EmshfBrq6i`，各确认接收一次。Read 返回 PNG 后模型给出最终回答，CLI 以 0 退出，上游快照以 `end_turn` 结束。这次使用固定账号，覆盖了真实图片回执及完整原任务执行。
+
+临时 Go overlay 的竞态回归覆盖三个端点的图片格式、Magpie 多图片合并和关联边界、SDK 系统元数据、暂停与重复提交、同 owner 的精确停止及并发保护。模拟 A 接收图片回执后触发 429，B 读取上下文后发出新的 Write，该 Write 回执只提交到 B 一次。补充回归通过正常会话入口先接收 Write，再让后续 Read 在解析或上游提交阶段失败，数据库保留先前 `accepted` 及本次 `not_submitted` 或 `unconfirmed` 状态，两条回执重提均被阻断。全项目编译检查、`go vet`、前端语法检查和 Windows/Linux 构建通过。
+
+本轮源码尚待用户手动部署。真实账号池发生 429 后，由新账号发出下一次 Write 并确认接收回执的原 prompt 验收，将在用户确认本次部署完成后继续。
+
+交付前已确认临时 CLI 和网关正常退出、网关端口关闭，并删除整个 `.claude429-media-20261206` 测试目录，涵盖临时脚本、Go overlay、独立配置、测试地图、日志、测试数据库、构建二进制与编译缓存。调查结论和验证标识保留在本文。镜像中的诊断会话及服务端调用日志继续保留，便于部署后对照。

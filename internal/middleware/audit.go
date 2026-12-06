@@ -150,6 +150,11 @@ func expectedMirrorReadMiss(r *http.Request, status int, trace *MirrorAudit) boo
 		return false
 	}
 	path := r.URL.Path
+	// The mirror shell probes optional kept-page support without a body.
+	// Preserve the upstream 404 while excluding this HEAD probe from calls.
+	if r.Method == http.MethodHead && path == "/edge-api/kept-page/new" {
+		return true
+	}
 	// The browser may read the timeline through a server-streaming Connect
 	// RPC using POST. Preserve its response and keep it out of model logs.
 	if r.Method == http.MethodPost && path == "/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/StreamTimeline" {

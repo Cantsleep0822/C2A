@@ -10,6 +10,21 @@ import (
 const nativeFailureTTL = 15 * time.Minute
 const nativeQuotaPausedStop = "quota_paused"
 
+func pauseNativeToolResult(cause *NativeError) *NativeError {
+	if cause.IsPaused() {
+		return cause
+	}
+	failure := *cause
+	failure.Status, failure.Code = http.StatusFailedDependency, "native_tool_result_paused"
+	failure.ContinuationPaused, failure.NoRetry, failure.RetryAfter = true, true, 0
+	if failure.CauseCode == "" {
+		failure.CauseCode, failure.CauseStatus = cause.Code, cause.Status
+	}
+	failure.Message = "Task paused because the pending tool result could not be continued. " + cause.Message +
+		". The gateway closes this session and requests a stop for any active completion. Inspect the recorded results before resuming to avoid repeating tools that already ran."
+	return &failure
+}
+
 func pauseNativeQuota(cause *NativeError) *NativeError {
 	if cause.QuotaPaused {
 		return cause
@@ -68,6 +83,7 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 	failure := nativeFailure{
 		code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
 		causeCode: ne.CauseCode, causeStatus: ne.CauseStatus, quotaPhase: ne.QuotaPhase, quotaRetryAt: ne.QuotaRetryAt, quotaPaused: ne.QuotaPaused,
+		continuationPaused: ne.ContinuationPaused,
 	}
 	if ne.NoRetry {
 		failure.resultStatus = ne.Status
@@ -103,10 +119,11 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 	if !ok || time.Now().After(f.expires) {
 		return nil
 	}
-	if (result || f.quotaPaused) && f.turn != nil {
+	if (result || f.quotaPaused || f.continuationPaused) && f.turn != nil {
 		return &NativeError{
 			Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn,
 			CauseCode: f.causeCode, CauseStatus: f.causeStatus, QuotaPhase: f.quotaPhase, QuotaRetryAt: f.quotaRetryAt, QuotaPaused: f.quotaPaused,
+			ContinuationPaused: f.continuationPaused,
 		}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."

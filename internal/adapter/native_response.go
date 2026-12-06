@@ -23,6 +23,10 @@ var runNative = func(ctx context.Context, r service.NativeRequest, emit func(ser
 	return service.DefaultNativeManager().Run(ctx, r, emit)
 }
 
+var pauseRejectedNativeResults = func(r service.NativeRequest, cause *service.NativeError) (service.NativeTurn, *service.NativeError) {
+	return service.DefaultNativeManager().PauseRejectedResults(r, cause)
+}
+
 func nativeHTTPStatus(ne *service.NativeError) int {
 	// Official SDKs retry 409 automatically, and gateways can drop the
 	// advisory retry header. An irrecoverable continuation is unprocessable.
@@ -77,7 +81,7 @@ func nativeAPIError(c *gin.Context, err error) {
 }
 
 func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
-	if ne.QuotaPaused {
+	if ne.IsPaused() {
 		payload["continuation_status"] = "paused"
 	}
 	if ne.CauseCode != "" {
@@ -158,7 +162,19 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		logNative(c, raw, endpoint, model, stream, r, out, err, timing)
 	}()
 	if err != nil {
-		err = &service.NativeError{Status: 400, Code: "invalid_request_error", Message: err.Error()}
+		failure := &service.NativeError{Status: 400, Code: "invalid_request_error", Message: err.Error()}
+		var validation *nativeResultValidationError
+		if errors.As(err, &validation) {
+			if paused, terminal := pauseRejectedNativeResults(r, failure); terminal != nil {
+				out, failure, ran = paused, terminal, true
+				c.Header("X-Native-Session-ID", out.SessionID)
+				if admission != nil {
+					admission.finish(out, failure, ran, time.Now())
+					admission = nil
+				}
+			}
+		}
+		err = failure
 		nativeAPIError(c, err)
 		return
 	}
@@ -293,7 +309,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if err != nil {
 		var failure *service.NativeError
-		if errors.As(err, &failure) && (failure.IsUpstreamQuota() || failure.QuotaPaused) {
+		if errors.As(err, &failure) && (failure.IsUpstreamQuota() || failure.IsPaused()) {
 			if stream && timing.firstUpstream != 0 && !failure.NoRetry {
 				terminal := *failure
 				terminal.NoRetry = true
@@ -447,7 +463,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
 			entry.StatusCode, entry.Error = nativeHTTPStatus(ne), ne.Code+": "+ne.Message
-			if ne.QuotaPaused {
+			if ne.IsPaused() {
 				entry.ContinuationStatus = "paused"
 			}
 			if ne.QuotaPhase != "" {

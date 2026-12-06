@@ -53,15 +53,16 @@ type NativeManager struct {
 }
 
 type nativeFailure struct {
-	code, message string
-	expires       time.Time
-	resultStatus  int
-	turn          *NativeTurn
-	causeCode     string
-	causeStatus   int
-	quotaPhase    string
-	quotaRetryAt  time.Time
-	quotaPaused   bool
+	code, message      string
+	expires            time.Time
+	resultStatus       int
+	turn               *NativeTurn
+	causeCode          string
+	causeStatus        int
+	quotaPhase         string
+	quotaRetryAt       time.Time
+	quotaPaused        bool
+	continuationPaused bool
 }
 
 type nativeSession struct {
@@ -746,8 +747,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			} else if ne != nil && (submissionAttempted || out.managedToolRan) {
 				// A failed request can still have delivered the receipt or run a tool.
 				// A retry must not repeat that side effect.
-				ne = closedToolStreamFailure(ne)
-				err = ne
+				failure := pauseNativeToolResult(ne)
+				err, out.StopReason = failure, "tool_result_paused"
+				preserveNativeSource(s.backend)
+				m.retainQuotaRecovery(s, s.id, failure, out.Blocks...)
 			}
 			if s.completed != nil {
 				m.releaseCompletion(s)

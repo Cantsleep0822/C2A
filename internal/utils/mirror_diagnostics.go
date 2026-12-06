@@ -2,7 +2,9 @@ package utils
 
 import (
 	"encoding/json"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -15,7 +17,11 @@ var mirrorFields = map[string]bool{
 	"rendering_mode": true, "timezone": true, "effort": true,
 	"locale": true, "text": true, "name": true, "input_schema": true,
 	"extracted_content": true, "type": true,
+	"content": true, "image": true, "document": true, "source": true,
+	"file_name": true, "media_type": true, "data": true, "tool_use_id": true, "is_error": true,
 }
+
+var toolResultValidationMessage = regexp.MustCompile(`^ClaudeAiToolResultRequest((?:\.[A-Za-z_]+|\.[0-9]+){1,8}): (Field required|Input should be a valid string|Input should be a valid list|Input should be a valid boolean)$`)
 
 func MirrorRequestShape(data []byte) map[string]string {
 	var body map[string]json.RawMessage
@@ -72,6 +78,23 @@ func UpstreamValidationIssues(data []byte) []string {
 			}
 		case map[string]any:
 			code, _ := item["type"].(string)
+			// The web endpoint also returns a fixed validation sentence instead
+			// of loc/type objects. Preserve only its allowlisted path and code.
+			if code == "invalid_request_error" {
+				message, _ := item["message"].(string)
+				if match := toolResultValidationMessage.FindStringSubmatch(message); match != nil {
+					path := strings.Split(strings.TrimPrefix(match[1], "."), ".")
+					for i, part := range path {
+						if _, err := strconv.Atoi(part); err == nil {
+							path[i] = "[]"
+						} else if !mirrorFields[part] {
+							path[i] = "*"
+						}
+					}
+					codes := map[string]string{"Field required": "missing", "Input should be a valid string": "string_type", "Input should be a valid list": "list_type", "Input should be a valid boolean": "bool_type"}
+					issues[strings.Join(path, ".")+":"+codes[match[2]]] = true
+				}
+			}
 			switch code {
 			case "missing", "string_type", "list_type", "dict_type", "model_type", "bool_type", "int_type", "float_type", "literal_error", "enum", "extra_forbidden", "json_invalid", "uuid_parsing", "uuid_type", "value_error", "type_error.str", "type_error.list", "type_error.dict", "value_error.missing":
 				var path []string

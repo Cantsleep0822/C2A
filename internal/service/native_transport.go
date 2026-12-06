@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"net/http"
 	"slices"
@@ -178,14 +179,56 @@ func (b *claudeNativeBackend) openCompletion(ctx context.Context, payload map[st
 
 func (b *claudeNativeBackend) Submit(ctx context.Context, result NativeResult) error {
 	result.Type = "tool_result"
-	if text, ok := result.Content.(string); ok {
-		result.Content = []map[string]any{{"type": "text", "text": text}}
-	}
+	result.Content = webNativeResultContent(result.Content)
 	body, err := b.post(ctx, "tool_result", result, false)
 	if err == nil {
 		body.Close()
 	}
 	return err
+}
+
+// Claude.ai's image result requires file_name in addition to the API source.
+// Copy only the wire envelope so receipt evidence keeps the caller's bytes.
+func webNativeResultContent(content any) any {
+	var blocks []any
+	switch value := content.(type) {
+	case string:
+		return []map[string]any{{"type": "text", "text": value}}
+	case []any:
+		blocks = slices.Clone(value)
+	case []map[string]any:
+		blocks = make([]any, len(value))
+		for i, block := range value {
+			blocks[i] = block
+		}
+	default:
+		return content
+	}
+	for i, item := range blocks {
+		block, ok := item.(map[string]any)
+		if !ok || block["type"] != "image" {
+			continue
+		}
+		if name, ok := block["file_name"].(string); ok && name != "" {
+			continue
+		}
+		name := "tool-result-image"
+		source, _ := block["source"].(map[string]any)
+		switch source["media_type"] {
+		case "image/png":
+			name += ".png"
+		case "image/jpeg":
+			name += ".jpg"
+		case "image/gif":
+			name += ".gif"
+		case "image/webp":
+			name += ".webp"
+		}
+		copy := maps.Clone(block)
+		copy["file_name"] = name
+		blocks[i] = copy
+	}
+	return blocks
 }
 
 func (b *claudeNativeBackend) post(ctx context.Context, action string, payload any, stream bool) (io.ReadCloser, error) {
