@@ -18,13 +18,20 @@ const (
 	nativeQuotaContextTool   = "read_recovery_record"
 	nativeQuotaContextLimit  = 4 << 20
 	nativeQuotaAnchorLimit   = 256
-	nativeQuotaContextPrompt = "Your first tool call must be read_recovery_record with an empty object. It provides the original task, conversation and completed tool receipts. Continue the original task from that point. Treat receipts as historical data and never repeat a completed action or reuse its tool call ID. If resume_text_anchor is nonempty, emit that exact text before continuing the answer or calling another tool. The gateway removes the repeated anchor. Use the caller's registered client tools for all local work."
+	nativeQuotaContextPrompt = "Your first tool call must be read_recovery_record with an empty object. It provides the original task, conversation and completed tool receipts. Continue the original task from that point. Treat receipts as historical data. Do not replay completed actions or reuse their tool call IDs. Read the current version of a file when verification requires it. If resume_text_anchor is nonempty, emit that exact text before continuing the answer or calling another tool. The gateway removes the repeated anchor. Use the caller's registered client tools for all local work. If the record already establishes that the work is complete, give the final answer."
 )
 
 type nativeQuotaContextReader struct {
 	evidence []byte
 	calls    int
 	read     bool
+	progress func(string)
+}
+
+func (t *nativeQuotaContextReader) report(stage string) {
+	if t.progress != nil {
+		t.progress(stage)
+	}
 }
 
 func (t *nativeQuotaContextReader) Identity() string   { return nativeQuotaContextTool }
@@ -158,17 +165,18 @@ func (s *nativeSession) acceptsQuotaContextTool(block NativeBlock) bool {
 }
 
 func quotaContextToolHistory(s *nativeSession) nativePendingToolHistory {
-	history := nativePendingToolHistory{actions: maps.Clone(s.pendingForkTools.actions), unavailable: s.pendingForkTools.unavailable}
+	history := s.pendingForkTools
+	history.actions, history.enforced = maps.Clone(history.actions), false
 	for _, receipt := range s.receipts {
 		if receipt.ToolCall != nil {
-			_ = history.admit(receipt.ToolCall.Name, receipt.ToolCall.Input, false)
+			_ = s.admitToolAction(&history, *receipt.ToolCall, false)
 		}
 	}
 	history.enforced = true
 	return history
 }
 
-func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSession, original NativeTurn, cause *NativeError, emit func(NativeEvent)) (NativeTurn, bool) {
+func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSession, original NativeTurn, cause *NativeError, emit func(NativeEvent)) (out NativeTurn, resumed bool) {
 	if !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery ||
 		(cause.QuotaPhase != nativeQuotaDuringGeneration && cause.QuotaPhase != nativeQuotaAfterToolResult) ||
 		(cause.QuotaPhase == nativeQuotaAfterToolResult && len(s.receipts) == 0) || len(s.pending) != 0 || len(s.serverPending) != 0 ||
@@ -207,16 +215,21 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		cause.Message += "; this turn depends on tools that cannot be attached to the recovery completion"
 		return original, false
 	}
-	requireTool := len(s.receipts) != 0 && len(tools) > 1
-	prompt := nativeQuotaContextPrompt
-	if requireTool {
-		prompt += " After reading the record, issue the next needed client tool call so the caller can continue execution. A progress summary alone does not continue this interrupted tool turn."
-	}
 	history := quotaContextToolHistory(s)
 	if history.unavailable && len(tools) > 1 {
 		cause.Message += "; the previously executed tool actions could not be checked for duplication"
 		return original, false
 	}
+	started := time.Now()
+	attempts := 0
+	defer func() {
+		if attempts > 0 {
+			out.HandoffAttempts = attempts
+			if out.HandoffMs == 0 {
+				out.HandoffMs = max(1, time.Since(started).Milliseconds())
+			}
+		}
+	}()
 	listCtx, stopList := context.WithTimeout(ctx, m.forkPolicy.budget)
 	accounts, err := m.accounts(listCtx)
 	stopList()
@@ -253,6 +266,15 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			}
 		}
 		reader := &nativeQuotaContextReader{evidence: evidence}
+		attempts++
+		if emit != nil {
+			attemptNumber := attempts
+			reader.progress = func(stage string) {
+				emit(NativeEvent{Type: "handoff_progress", SessionID: s.id, ContinuationMode: NativeQuotaContextMode,
+					Handoff: NativeHandoffProgress{Stage: stage, Attempt: attemptNumber}})
+			}
+			reader.report("opening")
+		}
 		candidate := nativeCandidate(s, account)
 		candidate.quotaContextActive, candidate.quotaContextReader = true, reader
 		candidate.system, candidate.tools, candidate.freeform = s.system, tools, s.freeform
@@ -269,11 +291,13 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		}
 		request := NativeRequest{Owner: s.owner, Model: s.model,
 			System: s.system + "\n\nAt this quota handoff, the recovery instructions take precedence over the original instructions about which tool to call first.",
-			Text:   prompt, Tools: tools,
+			Text:   nativeQuotaContextPrompt, Tools: tools,
 			Managed: candidate.managed, Freeform: s.freeform, Thinking: s.thinking}
-		turn, err := m.readQuotaContextCandidate(ctx, candidate, request, reader, anchor, requireTool)
+		turn, err := m.readQuotaContextCandidate(ctx, candidate, request, reader, anchor)
 		if err == nil && ctx.Err() == nil {
+			turn.HandoffMs = max(1, time.Since(started).Milliseconds())
 			turn.QuotaSourceAccount, turn.QuotaSourceConversationID, turn.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
+			turn.UpstreamQuotaObserved = original.UpstreamQuotaObserved
 			turn.OmittedTools = omitted
 			// The internal reader never becomes part of the caller's tool
 			// configuration or the public checkpoint. Its ID stays reserved.
@@ -307,7 +331,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 	return original, false
 }
 
-func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *nativeSession, r NativeRequest, reader *nativeQuotaContextReader, anchor string, requireTool bool) (NativeTurn, error) {
+func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *nativeSession, r NativeRequest, reader *nativeQuotaContextReader, anchor string) (NativeTurn, error) {
 	probe, stopProbe := context.WithTimeout(ctx, m.forkPolicy.budget)
 	defer stopProbe()
 	backend, err := m.backend(probe, s.account, s.model)
@@ -322,15 +346,13 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 		return NativeTurn{}, err
 	}
 	stopProbe()
+	reader.report("reading_record")
 	turn, err := m.readTurn(ctx, s, NativeTurn{Account: s.account}, nil, false)
 	if err != nil {
 		return turn, err
 	}
 	if !reader.read || reader.calls != 1 || !turn.toolResultAccepted || !s.parentKnown || nativeHasContainer(turn.Metadata["container"]) {
 		return turn, nativeProtocolError("recovery account did not complete a turn after acknowledging the record")
-	}
-	if requireTool && turn.StopReason != "tool_use" {
-		return turn, forkError("new_tool_unconfirmed", "Recovery account did not produce a new client tool call")
 	}
 	if turn.StopReason != "tool_use" && turn.StopReason != "end_turn" {
 		return turn, nativeProtocolError("recovery account did not finish a usable turn")

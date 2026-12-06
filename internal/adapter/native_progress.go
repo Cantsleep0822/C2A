@@ -29,19 +29,23 @@ type nativeStreamProgress struct {
 	lastSummaryMs           int64
 	summaryUpdates          int
 	latestSummary           string
+	handoff                 service.NativeHandoffProgress
+	handoffSince            time.Time
 }
 
 type nativeProgressSnapshot struct {
-	RequestID      string `json:"request_id"`
-	Endpoint       string `json:"endpoint"`
-	Model          string `json:"model"`
-	ElapsedMs      int64  `json:"elapsed_ms"`
-	ThinkingMs     int64  `json:"thinking_block_ms"`
-	Thinking       bool   `json:"thinking"`
-	FirstSummaryMs int64  `json:"first_summary_ms,omitempty"`
-	LastSummaryMs  int64  `json:"last_summary_ms,omitempty"`
-	SummaryUpdates int    `json:"summary_updates"`
-	LatestSummary  string `json:"latest_summary,omitempty"`
+	RequestID      string                         `json:"request_id"`
+	Endpoint       string                         `json:"endpoint"`
+	Model          string                         `json:"model"`
+	ElapsedMs      int64                          `json:"elapsed_ms"`
+	ThinkingMs     int64                          `json:"thinking_block_ms"`
+	Thinking       bool                           `json:"thinking"`
+	FirstSummaryMs int64                          `json:"first_summary_ms,omitempty"`
+	LastSummaryMs  int64                          `json:"last_summary_ms,omitempty"`
+	SummaryUpdates int                            `json:"summary_updates"`
+	LatestSummary  string                         `json:"latest_summary,omitempty"`
+	Handoff        *service.NativeHandoffProgress `json:"handoff,omitempty"`
+	HandoffMs      int64                          `json:"handoff_ms,omitempty"`
 }
 
 func trackNativeStream(requestID, endpoint, model string, started time.Time) *nativeStreamProgress {
@@ -53,13 +57,18 @@ func trackNativeStream(requestID, endpoint, model string, started time.Time) *na
 }
 
 func (p *nativeStreamProgress) observe(e service.NativeEvent) {
-	if e.Type != "thinking_progress" && ((e.Type != "start" && e.Type != "stop") || e.Block.Type != "thinking" || e.Block.WebInternal) {
+	if e.Type != "handoff_progress" && e.Type != "thinking_progress" && ((e.Type != "start" && e.Type != "stop") || e.Block.Type != "thinking" || e.Block.WebInternal) {
 		return
 	}
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch e.Type {
+	case "handoff_progress":
+		if p.handoffSince.IsZero() {
+			p.handoffSince = now
+		}
+		p.handoff = e.Handoff
 	case "start":
 		if p.thinkingBlocks == nil {
 			p.thinkingBlocks = make(map[int]struct{})
@@ -131,6 +140,10 @@ func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnaps
 		RequestID: p.requestID, Endpoint: p.endpoint, Model: p.model, ElapsedMs: now.Sub(p.started).Milliseconds(),
 		ThinkingMs: elapsed.Milliseconds(), Thinking: p.finished.IsZero() && !p.thinkingSince.IsZero(),
 		FirstSummaryMs: p.firstSummaryMs, LastSummaryMs: p.lastSummaryMs, SummaryUpdates: p.summaryUpdates,
+	}
+	if !p.handoffSince.IsZero() {
+		handoff := p.handoff
+		out.Handoff, out.HandoffMs = &handoff, now.Sub(p.handoffSince).Milliseconds()
 	}
 	if includeSummary {
 		out.LatestSummary = p.latestSummary

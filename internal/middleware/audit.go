@@ -56,6 +56,10 @@ func APIAudit() gin.HandlerFunc {
 			slog.Debug("[HTTP] Responses WebSocket fallback to SSE", "request_id", id)
 			return
 		}
+		if c.GetBool("billing_usage_probe") && w.Status() == http.StatusNotImplemented {
+			slog.Debug("[HTTP] unsupported balance probe", "request_id", id, "path", c.Request.URL.Path)
+			return
+		}
 		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: time.Since(started).Milliseconds()}
 		entry.RequestID = id
 		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
@@ -66,8 +70,8 @@ func APIAudit() gin.HandlerFunc {
 					slog.Debug("[mirror] client cancelled the request", "request_id", id, "path", c.Request.URL.Path)
 					return
 				}
-				if expectedMirrorReadMiss(c.Request, w.Status(), trace) {
-					slog.Debug("[mirror] upstream resource not found", "request_id", id, "path", c.Request.URL.Path)
+				if expectedMirrorReadFailure(c.Request, w.Status(), trace) {
+					slog.Debug("[mirror] optional read unavailable", "request_id", id, "path", c.Request.URL.Path, "status", w.Status(), "error", trace.UpstreamError)
 					return
 				}
 				entry.Account, entry.ConversationID, entry.Model = trace.Account, trace.ConversationID, trace.Model
@@ -82,6 +86,19 @@ func APIAudit() gin.HandlerFunc {
 		}
 		if !mirror && json.Unmarshal(w.body.Bytes(), &response) == nil && len(response.Error) > 0 {
 			entry.Error = string(response.Error)
+			var details struct {
+				Cause struct {
+					Code   string `json:"code"`
+					Status int    `json:"status"`
+				} `json:"cause"`
+				ContinuationStatus string `json:"continuation_status"`
+				ContinuationPhase  string `json:"continuation_phase"`
+				QuotaPhase         string `json:"quota_phase"`
+			}
+			if json.Unmarshal(response.Error, &details) == nil {
+				entry.CauseCode, entry.CauseStatus = details.Cause.Code, details.Cause.Status
+				entry.ContinuationStatus, entry.ContinuationPhase, entry.QuotaPhase = details.ContinuationStatus, details.ContinuationPhase, details.QuotaPhase
+			}
 		} else {
 			entry.Error = "Request rejected before completion"
 			if mirror {
@@ -145,11 +162,22 @@ func APIAudit() gin.HandlerFunc {
 	}
 }
 
-func expectedMirrorReadMiss(r *http.Request, status int, trace *MirrorAudit) bool {
-	if status != http.StatusNotFound || trace.UpstreamStatus != status || trace.Account == "" || trace.UpstreamHost != "claude.ai" {
+func expectedMirrorReadFailure(r *http.Request, status int, trace *MirrorAudit) bool {
+	if trace.UpstreamStatus != status || trace.Account == "" || trace.UpstreamHost != "claude.ai" {
 		return false
 	}
 	path := r.URL.Path
+	if status == http.StatusForbidden && r.Method == http.MethodGet && trace.UpstreamError == "permission_error" {
+		// The mirror shell probes subscription status independently of chat. Keep
+		// the upstream denial for the browser and recognize only the selected org.
+		if org, err := uuid.Parse(trace.OrganizationID); err == nil && org != uuid.Nil {
+			return path == "/api/organizations/"+org.String()+"/subscription_status"
+		}
+		return false
+	}
+	if status != http.StatusNotFound {
+		return false
+	}
 	// The mirror shell probes optional kept-page support without a body.
 	// Preserve the upstream 404 while excluding this HEAD probe from calls.
 	if r.Method == http.MethodHead && path == "/edge-api/kept-page/new" {

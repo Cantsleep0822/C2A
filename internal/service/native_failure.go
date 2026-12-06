@@ -9,6 +9,7 @@ import (
 
 const nativeFailureTTL = 15 * time.Minute
 const nativeQuotaPausedStop = "quota_paused"
+const nativeContinuationPausedStop = "continuation_paused"
 
 func pauseNativeToolResult(cause *NativeError) *NativeError {
 	if cause.IsPaused() {
@@ -38,6 +39,18 @@ func pauseNativeQuota(cause *NativeError) *NativeError {
 	}
 	failure.Message = "Task paused because a safe quota continuation could not be confirmed. " + cause.Message +
 		". Inspect the original session and the recorded tool results before resuming. Repeating this request will not resume the task."
+	return &failure
+}
+
+func pauseNativeContinuation(cause *NativeError) *NativeError {
+	failure := *cause
+	failure.Status, failure.Code = http.StatusFailedDependency, "native_continuation_paused"
+	failure.ContinuationPaused, failure.NoRetry, failure.RetryAfter = true, true, 0
+	if failure.CauseCode == "" {
+		failure.CauseCode, failure.CauseStatus = cause.Code, cause.Status
+	}
+	failure.Message = "Task paused after the account handoff. " + cause.Message +
+		". Inspect the recorded tool results before resuming. Repeating this request will not resume the task."
 	return &failure
 }
 
@@ -83,7 +96,7 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 	failure := nativeFailure{
 		code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
 		causeCode: ne.CauseCode, causeStatus: ne.CauseStatus, quotaPhase: ne.QuotaPhase, quotaRetryAt: ne.QuotaRetryAt, quotaPaused: ne.QuotaPaused,
-		continuationPaused: ne.ContinuationPaused,
+		continuationPaused: ne.ContinuationPaused, continuationPhase: ne.ContinuationPhase,
 	}
 	if ne.NoRetry {
 		failure.resultStatus = ne.Status
@@ -123,7 +136,7 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 		return &NativeError{
 			Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn,
 			CauseCode: f.causeCode, CauseStatus: f.causeStatus, QuotaPhase: f.quotaPhase, QuotaRetryAt: f.quotaRetryAt, QuotaPaused: f.quotaPaused,
-			ContinuationPaused: f.continuationPaused,
+			ContinuationPaused: f.continuationPaused, ContinuationPhase: f.continuationPhase,
 		}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."

@@ -137,9 +137,13 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	}
 	preserveNativeSource(s.backend)
 	delivery := "unknown_verify_upstream_before_resubmit"
-	if cause.QuotaPhase == nativeQuotaAfterToolResult {
+	phase := cause.QuotaPhase
+	if cause.ContinuationPhase != "" {
+		phase = cause.ContinuationPhase
+	}
+	if phase == nativeQuotaAfterToolResult {
 		delivery = nativeReceiptAccepted
-	} else if cause.QuotaPhase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
+	} else if phase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
 		delivery = "not_applicable"
 	}
 	evidence := map[string]any{
@@ -149,6 +153,9 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 		"pending_tool_ids":                         s.pending, "pending_tool_calls": s.pendingCalls, "tools": s.tools,
 		"system": s.system, "thinking": s.thinking, "delivery": delivery, "quota_phase": cause.QuotaPhase,
 		"automatically_replayable": false,
+	}
+	if cause.ContinuationPhase != "" {
+		evidence["continuation_phase"] = cause.ContinuationPhase
 	}
 	if !cause.QuotaRetryAt.IsZero() {
 		evidence["quota_retry_at"] = cause.QuotaRetryAt.UTC().Format(time.RFC3339)

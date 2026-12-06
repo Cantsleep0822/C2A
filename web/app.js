@@ -971,6 +971,12 @@ function fmtLogDuration(ms) {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${seconds % 60}s` : fmtSeconds(ms);
 }
 
+const handoffStageTitles = {
+  opening: "正在连接接手账号",
+  reading_record: "等待接手账号读取恢复记录",
+  waiting_for_output: "恢复记录已接收，等待新输出",
+};
+
 function watchLiveLogs(active) {
   const generation = ++liveLogsGeneration;
   clearTimeout(liveLogsTimer);
@@ -994,6 +1000,7 @@ async function loadLiveLogs(generation) {
         <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
+          ${s.handoff ? `<span>第 ${Number(s.handoff.attempt)} 次候选验证 · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · ${fmtLogDuration(s.handoff_ms || 0)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
           ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于请求开始后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
         </div>
@@ -1107,11 +1114,16 @@ async function showLogDetail(id) {
         ${l.original_request_id ? logMeta("原请求 ID", l.original_request_id) : ""}
 		${l.native_session_id ? logMeta("工具会话 ID", l.native_session_id) : ""}
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
-		${l.continuation_mode ? logMeta("续接方式", l.continuation_mode, l.quota_phase) : (l.quota_phase ? logMeta("额度终止阶段", l.quota_phase) : "")}
+		${l.continuation_mode ? logMeta("续接方式", l.continuation_mode) : ""}
+		${l.quota_phase ? logMeta(l.upstream_quota_observed === true ? "额度终止阶段" : "限额处理阶段", l.quota_phase) : ""}
+		${l.continuation_phase ? logMeta("接手后暂停阶段", l.continuation_phase) : ""}
 		${l.quota_source_account ? logMeta("额度耗尽的账号", l.quota_source_account, l.quota_source_conversation_id) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
+        ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
+        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("本轮上游限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
+        ${l.handoff_attempts ? logMeta("换号验证", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试`) : ""}
         ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} ${l.first_upstream_ms ? "首次输出" : "首字"}`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
         ${l.first_upstream_ms ? logMeta("流式进度", `上游 ${fmtSeconds(l.first_upstream_ms)} · 思考 ${fmtSeconds(l.first_reasoning_ms)}`, `正文 ${fmtSeconds(l.first_text_ms)} · 工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
@@ -1121,7 +1133,7 @@ async function showLogDetail(id) {
       </div>
       ${l.error ? `<div class="log-error-box"><b>请求错误</b><span>${esc(l.error)}</span></div>` : ""}
       <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${l.input_tokens || 0} 估算 Token</span></div>${renderLogRequest(l.request)}</section>
-      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${renderLogResponse(l.response)}</section>`;
+      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${renderLogResponse(l)}</section>`;
     switchPage("log-detail");
     window.scrollTo(0, 0);
   } catch (e) {
@@ -1133,7 +1145,11 @@ function logOutcome(log) {
   if (log.original_request_id) {
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
-  if (log.continuation_status === "paused") return log.quota_phase ? "额度暂停" : "工具回执暂停";
+  if (log.continuation_status === "paused") {
+    if (log.continuation_phase) return "接手后暂停";
+    if (log.quota_phase) return log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
+    return "工具回执暂停";
+  }
   if (!log.success) return "失败";
   if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
@@ -1176,7 +1192,8 @@ function renderLogRequest(value) {
   return messages || tools ? `<div class="${nav ? "log-request-layout" : ""}">${nav}<div class="log-messages">${messages}</div></div>${tools}` : `<pre class="log-detail-text">${esc(JSON.stringify(value, null, 2))}</pre>`;
 }
 
-function renderLogResponse(value) {
+function renderLogResponse(log) {
+  const value = log.response;
   if (!value) return detailDisabled();
   try {
     const blocks = JSON.parse(value);
@@ -1184,11 +1201,17 @@ function renderLogResponse(value) {
     if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
-      const callViews = calls.map((b) => `<details class="log-tools" open><summary>${b.type === "tool_use" ? "客户端工具调用" : "服务端工具调用"} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`).join("");
+      const deliveryTitles = { returned: "已返回客户端", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
+      const callViews = calls.map((b) => {
+        const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
+        const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;
+        const title = b.type === "tool_use" ? deliveryTitles[delivery] : "服务端工具调用";
+        return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
+      }).join("");
       const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;
       const compatibility = Array.isArray(omitted) && omitted.length
         ? `<div class="log-detail-off"><b>本轮省略的工具</b><span>${esc(omitted.join("、"))}</span></div>` : "";
-      const empty = calls.length ? "本轮返回工具调用，无正文。" : blocks.length ? "上游仅返回思考或内部内容，无可显示正文；请结合请求状态查看诊断。" : "未产生模型内容；如请求失败，请查看请求错误。";
+      const empty = calls.length ? "本轮无正文，工具状态见下方。" : blocks.length ? "上游仅返回思考或内部内容。" : "本轮未产生模型内容。";
       return `${compatibility}<div class="log-response">${text ? renderMarkdown(text) : esc(empty)}</div>${callViews}<details class="log-tools"><summary>上游内容块（诊断记录，非客户端响应原文）</summary><pre>${esc(JSON.stringify(blocks, null, 2))}</pre></details>`;
     }
   } catch { /* Legacy responses are plain Markdown. */ }

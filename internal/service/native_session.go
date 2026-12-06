@@ -60,6 +60,7 @@ type nativeFailure struct {
 	causeCode          string
 	causeStatus        int
 	quotaPhase         string
+	continuationPhase  string
 	quotaRetryAt       time.Time
 	quotaPaused        bool
 	continuationPaused bool
@@ -521,10 +522,11 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 	}
 	var previousOut NativeTurn
 	var previousErr error
+	var upstreamQuotaObserved bool
 	for attempt := 0; ; attempt++ {
 		visible := false
 		forward := func(e NativeEvent) {
-			if e.Type != "ready" && e.Type != "metadata" {
+			if e.Type != "ready" && e.Type != "metadata" && e.Type != "handoff_progress" {
 				visible = true
 			}
 			if emit != nil {
@@ -532,6 +534,8 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			}
 		}
 		out, err = m.runOnce(ctx, r, forward)
+		upstreamQuotaObserved = upstreamQuotaObserved || out.UpstreamQuotaObserved
+		out.UpstreamQuotaObserved = upstreamQuotaObserved
 		var unavailable *NativeError
 		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded") {
 			return previousOut, previousErr
@@ -684,6 +688,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			var ne *NativeError
 			quotaAfterStart := false
 			if errors.As(err, &ne) && ne.IsUpstreamQuota() {
+				out.UpstreamQuotaObserved = true
 				if ne.QuotaPhase == "" {
 					switch {
 					case out.toolResultAccepted:
@@ -726,8 +731,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				preserveNativeSource(s.backend)
 				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
 				if !r.CloseAfterTurn {
-					if recovered, ok := m.recoverQuotaContext(ctx, s, out, ne, emit); ok {
-						out, err = recovered, nil
+					var resumed bool
+					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit)
+					if resumed {
+						err = nil
 						m.finishNativeTurn(ctx, s, false)
 						return
 					}
@@ -736,14 +743,14 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			} else if ne != nil && s.quotaContextActive && (readingTurn || submissionAttempted) &&
 				(ne.Code == "native_fork_tool_replay_blocked" || ne.Code == "native_fork_tool_history_unavailable" || ne.Code == "native_protocol_error") {
 				failure := *ne
-				failure.QuotaPhase = nativeQuotaDuringGeneration
+				failure.ContinuationPhase = nativeQuotaDuringGeneration
 				if out.toolResultAccepted {
-					failure.QuotaPhase = nativeQuotaAfterToolResult
+					failure.ContinuationPhase = nativeQuotaAfterToolResult
 				} else if submissionAttempted {
-					failure.QuotaPhase = nativeQuotaToolResultUnconfirmed
+					failure.ContinuationPhase = nativeQuotaToolResultUnconfirmed
 				}
 				m.retainQuotaRecovery(s, s.id, &failure, out.Blocks...)
-				err, out.StopReason = pauseNativeQuota(&failure), nativeQuotaPausedStop
+				err, out.StopReason = pauseNativeContinuation(&failure), nativeContinuationPausedStop
 			} else if ne != nil && (submissionAttempted || out.managedToolRan) {
 				// A failed request can still have delivered the receipt or run a tool.
 				// A retry must not repeat that side effect.
@@ -1043,6 +1050,14 @@ func sameJSON(a, b any) bool {
 	return string(x) == string(y)
 }
 
+func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, error) {
+	if block.Type == "tool_use" {
+		block.ToolBlocked = true
+		out.Blocks = append(out.Blocks, block)
+	}
+	return out, err
+}
+
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool) (out NativeTurn, err error) {
 	out = initial
 	indexes := map[int]int{}
@@ -1146,17 +1161,17 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
 					if s.quotaContextActive && !s.acceptsQuotaContextTool(b) {
-						return out, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools")
+						return out.rejectTool(b, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools"))
 					}
 					if b.ID == "" {
-						return out, nativeProtocolError("missing call ID for tool " + protocolLabel(b.Name))
+						return out.rejectTool(b, nativeProtocolError("missing call ID for tool "+protocolLabel(b.Name)))
 					}
 					if _, known := s.contextToolIDs[b.ID]; known || nativeCopiedToolID(s.backend, b.ID) {
 						preserveNativeSource(s.backend)
-						return out, nativeProtocolError("upstream repeated a tool ID from the copied native branch")
+						return out.rejectTool(b, nativeProtocolError("upstream repeated a tool ID from the copied native branch"))
 					}
 					if b.Name == "" {
-						return out, nativeProtocolError("tool call is missing its name")
+						return out.rejectTool(b, nativeProtocolError("tool call is missing its name"))
 					}
 					known, client := false, false
 					for _, tool := range s.tools {
@@ -1189,7 +1204,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						s.serverPending[b.ID] = true
 					}
 					if !known {
-						return out, nativeProtocolError("unregistered tool " + protocolLabel(b.Name) + " (call ID present); client tools must match the registered name exactly")
+						return out.rejectTool(b, nativeProtocolError("unregistered tool "+protocolLabel(b.Name)+" (call ID present); client tools must match the registered name exactly"))
 					}
 					if b.Type == "tool_use" {
 						_, b.Freeform = s.freeform[b.Name]
@@ -1211,7 +1226,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					}
 					m.mu.Unlock()
 					if exists {
-						return out, nativeProtocolError("duplicate upstream tool ID")
+						return out.rejectTool(b, nativeProtocolError("duplicate upstream tool ID"))
 					}
 				}
 				indexes[e.Index] = len(out.Blocks)
@@ -1281,21 +1296,20 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						b.Input = json.RawMessage(`{}`)
 					}
 					if err := validateNativeToolArguments(b, s.freeform); err != nil {
+						b.ToolBlocked = true
 						return out, err
 					}
 					recoveryRead := b.Type == "mcp_tool_use" && s.quotaContextReader != nil && b.InternalName == nativeQuotaContextTool
 					if !recoveryRead && b.Type != "server_tool_use" && (s.pendingForkTools.enforced || (m.forkPending != nil && m.forkPolicy.enabled)) {
-						name := b.Name
-						if b.Type == "mcp_tool_use" {
-							name = b.InternalName
-						}
-						if err := s.pendingForkTools.admit(name, b.Input, false); err != nil {
+						if err := s.admitToolAction(&s.pendingForkTools, *b, false); err != nil {
+							b.ToolBlocked = true
 							preserveNativeSource(s.backend)
 							return out, err
 						}
 					}
 					if b.Type == "tool_use" {
 						if len(indexes) != 1 {
+							b.ToolBlocked = true
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
 						}
 						s.pending[b.ID] = true
@@ -1339,6 +1353,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						// The probe's synthetic reader has its own call ID. Its
 						// result must never become a receipt from the user's tools.
 						submitErr = s.backend.Submit(ctx, receipt)
+						if submitErr == nil && s.quotaContextReader.read {
+							s.quotaContextReader.report("waiting_for_output")
+						}
 					} else {
 						submitErr = m.submitNativeReceipt(ctx, s, receipt, *b)
 					}

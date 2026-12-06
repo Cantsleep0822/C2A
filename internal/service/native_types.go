@@ -62,6 +62,7 @@ type NativeBlock struct {
 	Freeform     bool                       `json:"-"`
 	InternalName string                     `json:"-"`
 	WebInternal  bool                       `json:"-"`
+	ToolBlocked  bool                       `json:"-"`
 }
 
 // Preserve server results, citations, file references, caller metadata and
@@ -130,6 +131,12 @@ type NativeEvent struct {
 	Delta            map[string]any
 	Progress         string // Public website summary, separate from signed thinking.
 	Metadata         map[string]json.RawMessage
+	Handoff          NativeHandoffProgress
+}
+
+type NativeHandoffProgress struct {
+	Stage   string `json:"stage"`
+	Attempt int    `json:"attempt"`
 }
 
 type NativeTurn struct {
@@ -140,6 +147,9 @@ type NativeTurn struct {
 	QuotaSourceAccount        string
 	QuotaSourceConversationID string
 	QuotaPhase                string
+	UpstreamQuotaObserved     bool
+	HandoffAttempts           int
+	HandoffMs                 int64
 	Blocks                    []NativeBlock
 	StopReason                string
 	StopSequence              *string
@@ -162,6 +172,7 @@ type NativeError struct {
 	CauseCode          string
 	CauseStatus        int
 	QuotaPhase         string
+	ContinuationPhase  string
 	QuotaRetryAt       time.Time
 	Details            map[string]int
 	upstreamLabel      string

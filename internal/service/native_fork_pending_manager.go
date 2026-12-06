@@ -11,6 +11,7 @@ import (
 )
 
 func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSession, r NativeRequest, out NativeTurn, cause *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
+	out.UpstreamQuotaObserved = cause.IsUpstreamQuota()
 	if m.forkPending == nil || !m.forkPolicy.enabled || len(r.Results) != 1 || len(s.pendingCalls) != 1 ||
 		r.ResultFollowup != "" || r.ResultContext != "" || len(out.Blocks) > 0 || nativeHasContainer(s.metadata["container"]) || !s.parentKnown || len(s.serverPending) > 0 || ctx.Err() != nil {
 		return out, cause
@@ -21,7 +22,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	m.cooldownAfter(s, cause)
 	started := time.Now()
 	preserveNativeSource(s.backend)
-	if s.pendingForkTools.unavailable || len(s.pendingForkTools.actions) == 0 {
+	if s.pendingForkTools.unavailable || !s.pendingForkTools.observed {
 		return out, nativeForkUnavailable(cause, "tool_history_unavailable", 0, time.Since(started))
 	}
 	key := s.account + "\x00" + s.conversationID() + "\x00pending"

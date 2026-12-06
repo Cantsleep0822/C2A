@@ -554,6 +554,7 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 	email := record.Email
 	if trace := middleware.MirrorAuditFrom(r); trace != nil {
 		trace.Account = email
+		trace.OrganizationID = record.OrgUUID
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		for i := 0; i+1 < len(parts); i++ {
 			if parts[i] == "chat_conversations" || parts[i] == "chat_conversations_v2" {

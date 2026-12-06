@@ -14,9 +14,15 @@ type APILog struct {
 	StopReason                string          `json:"stop_reason,omitempty"`
 	ContinuationMode          string          `json:"continuation_mode,omitempty"`
 	ContinuationStatus        string          `json:"continuation_status,omitempty"`
+	ContinuationPhase         string          `json:"continuation_phase,omitempty"`
+	HandoffAttempts           int             `json:"handoff_attempts,omitempty"`
+	HandoffMs                 int64           `json:"handoff_ms,omitempty"`
 	QuotaSourceAccount        string          `json:"quota_source_account,omitempty"`
 	QuotaSourceConversationID string          `json:"quota_source_conversation_id,omitempty"`
 	QuotaPhase                string          `json:"quota_phase,omitempty"`
+	UpstreamQuotaObserved     *bool           `json:"upstream_quota_observed,omitempty"`
+	CauseCode                 string          `json:"cause_code,omitempty"`
+	CauseStatus               int             `json:"cause_status,omitempty"`
 	RequestID                 string          `json:"request_id" gorm:"index"`
 	OriginalRequestID         string          `json:"original_request_id,omitempty"`
 	ID                        int64           `json:"id" gorm:"primaryKey"`

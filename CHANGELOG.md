@@ -2,6 +2,9 @@
 
 ## 未发布
 
+- 修复真实换号后重复读图的误拦截。识别 Claude Code 原生 `Read` 的工具定义，以新调用 ID 交给客户端读取当前文件。旧调用 ID、已消费回执和重复写入类动作依旧拦截。已识别的 Bash 调用按执行参数去重，忽略展示用的 `description`。
+- 证据续接在候选确认记录和已有正文末尾后，接受新的有效工具调用或非空最终正文。接手后出现校验失败时返回 `native_continuation_paused`，在详情中显示真实底层原因、本轮上游限额信号和工具交付状态。实时日志及已打开的流显示换号验证阶段，调用详情记录验证耗时。
+- 镜像启动时，当前组织的可选订阅状态 GET 如果被 Claude.ai 以 `permission_error` 拒绝，按浏览器探测记录到调试日志，浏览器仍收到原始 403。已鉴权的余额探测明确返回不可重试的 501，调试日志可查。
 - 修复 Claude Code 经 Magpie 转译后的 PNG 回执 400。按当前工具名和调用 ID 合并被拆到 user 消息中的图片，保留附带文本和 reminder。Messages、Chat Completions、Responses 的行内图片统一进入原生工具回执，网页传输补齐必需的 `file_name`。
 - 工具回执解析或提交后无法接续时返回 `native_tool_result_paused`、`continuation_status=paused` 和 `retryable=false`，按原 completion ID 请求停止生成，保存已有回执和失败原因。重复请求保留暂停状态，已确认回执只提交一次。后台显示“工具回执暂停”，400 诊断保留白名单校验字段。
 - 核对 2026-12-06 原 prompt 的线上失败。#2643 已在真实 429 换号后返回新工具，#2646、#2647 的图片解析失败使上游继续等待回执，后续同会话 completion 因仍在运行返回 409。修复版本地网关连接真实镜像完成原 prompt 的 Write、Bash、Read 图片及最终回答，三条回执各确认一次。真实 429 后下一次 Write 的完整验收仍待本次源码手动部署后进行。 [调查与验证](docs/CROSS_ACCOUNT_CONTINUATION_RESEARCH_2026-12-04.md#png-回执失败与上游暂停)

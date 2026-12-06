@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -89,6 +90,9 @@ func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
 	}
 	if ne.QuotaPhase != "" {
 		payload["quota_phase"] = ne.QuotaPhase
+	}
+	if ne.ContinuationPhase != "" {
+		payload["continuation_phase"] = ne.ContinuationPhase
 	}
 	if !ne.QuotaRetryAt.IsZero() {
 		payload["quota_retry_at"] = ne.QuotaRetryAt.UTC().Format(time.RFC3339)
@@ -196,7 +200,28 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		timing.progress = trackNativeStream(c.GetString("request_id"), endpoint, model, started)
 		// Start lazily so early validation/upstream failures retain HTTP status.
 		internalBlocks := map[int]bool{}
+		continuationComment := func(info gin.H) {
+			if !c.Writer.Written() {
+				return
+			}
+			writer := heartbeat
+			if wire != nil {
+				writer = wire.sseWriter
+			}
+			if writer != nil {
+				data, _ := json.Marshal(info)
+				writer.frame(": native_continuation " + string(data) + "\n\n")
+				if writer.err != nil {
+					cancel()
+				}
+			}
+		}
 		emit = func(e service.NativeEvent) {
+			if e.Type == "handoff_progress" {
+				timing.progress.observe(e)
+				continuationComment(gin.H{"mode": e.ContinuationMode, "status": "checking", "stage": e.Handoff.Stage, "attempt": e.Handoff.Attempt})
+				return
+			}
 			if e.Type == "ready" {
 				ready = e.SessionID
 				if admission != nil {
@@ -206,20 +231,8 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 					if !c.Writer.Written() {
 						c.Header("X-Native-Continuation-Mode", e.ContinuationMode)
 					} else {
-						writer := heartbeat
-						if wire != nil {
-							writer = wire.sseWriter
-						}
-						if writer != nil {
-							// SSE comments are ignored by clients that only parse
-							// standard events, including translating SDK gateways.
-							info, _ := json.Marshal(gin.H{"mode": e.ContinuationMode, "status": "resumed",
-								"native_session_id": ready, "omitted_tools": e.OmittedTools})
-							writer.frame(": native_continuation " + string(info) + "\n\n")
-							if writer.err != nil {
-								cancel()
-							}
-						}
+						continuationComment(gin.H{"mode": e.ContinuationMode, "status": "resumed",
+							"native_session_id": ready, "omitted_tools": e.OmittedTools})
 					}
 				}
 				if outputSchema != nil {
@@ -452,6 +465,10 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	entry.RequestID = requestID
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.ContinuationMode = out.ContinuationMode
+	entry.HandoffAttempts, entry.HandoffMs = out.HandoffAttempts, out.HandoffMs
+	if out.SessionID != "" || out.UpstreamQuotaObserved {
+		entry.UpstreamQuotaObserved = &out.UpstreamQuotaObserved
+	}
 	entry.QuotaSourceAccount, entry.QuotaSourceConversationID, entry.QuotaPhase = out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase
 	if err == nil && out.ContinuationMode != "" {
 		entry.ContinuationStatus = "resumed"
@@ -463,6 +480,8 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
 			entry.StatusCode, entry.Error = nativeHTTPStatus(ne), ne.Code+": "+ne.Message
+			entry.CauseCode, entry.CauseStatus = ne.CauseCode, ne.CauseStatus
+			entry.ContinuationPhase = ne.ContinuationPhase
 			if ne.IsPaused() {
 				entry.ContinuationStatus = "paused"
 			}
@@ -487,11 +506,24 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	}
 	if config.Get().DetailedAPILog {
 		entry.Request, _ = utils.RequestLog(raw)
-		blocks := out.Blocks
+		var blocks []service.NativeBlock
 		if len(out.OmittedTools) > 0 {
 			notice := service.NativeBlock{Type: "native_tool_compatibility"}
 			notice.Set("omitted_tools", out.OmittedTools)
-			blocks = append([]service.NativeBlock{notice}, blocks...)
+			blocks = append(blocks, notice)
+		}
+		for _, block := range out.Blocks {
+			if block.Type == "tool_use" {
+				delivery := "observed"
+				if block.ToolBlocked {
+					delivery = "blocked"
+				} else if err == nil && out.StopReason == "tool_use" {
+					delivery = "returned"
+				}
+				block.Extra = maps.Clone(block.Extra)
+				block.Set("gateway_tool_delivery", delivery)
+			}
+			blocks = append(blocks, block)
 		}
 		data, _ := json.Marshal(blocks)
 		entry.Response = utils.RedactMedia(string(data)).(string)

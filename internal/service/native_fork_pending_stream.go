@@ -122,7 +122,7 @@ func (m *NativeManager) validatePendingOutputTool(s *nativeSession, candidate Na
 		if err := validateNativeToolArguments(&block, s.freeform); err != nil {
 			return err
 		}
-		return s.pendingForkTools.admit(block.Name, block.Input, true)
+		return s.admitToolAction(&s.pendingForkTools, block, true)
 	}
 	return nativeProtocolError("pending continuation requested an undeclared client tool")
 }

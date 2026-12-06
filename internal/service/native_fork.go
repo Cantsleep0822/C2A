@@ -88,7 +88,8 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 	started := time.Now()
 	s.forkHeld = true
 	preserveNativeSource(s.backend)
-	failed := NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: nativeQuotaPausedStop}
+	failed := NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: nativeQuotaPausedStop,
+		UpstreamQuotaObserved: cause.IsUpstreamQuota()}
 	if cause.QuotaPhase == "" {
 		cause.QuotaPhase = nativeQuotaBeforeGeneration
 	}
@@ -165,6 +166,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 			cancel() // Opening is verified; generation has the usual turn deadline.
 			turn, readErr := m.readForkTurn(ctx, s, candidate, r, cause, emit)
 			if readErr == nil {
+				turn.UpstreamQuotaObserved = failed.UpstreamQuotaObserved
 				slog.Info("[native] verified server-side branch fork", "session", s.id, "attempts", attempts,
 					"elapsed_ms", time.Since(started).Milliseconds(), "stop_reason", turn.StopReason, "thinking_validation", "exported_fields_only")
 				return turn, nil
@@ -176,6 +178,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 			var failure *NativeError
 			if errors.As(readErr, &failure) {
 				reason = failure.Code
+				failed.UpstreamQuotaObserved = failed.UpstreamQuotaObserved || failure.IsUpstreamQuota()
 				m.cooldownAfter(candidate, failure)
 			}
 			break
@@ -184,6 +187,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 		var failure *NativeError
 		if errors.As(copyErr, &failure) {
 			reason = failure.Code
+			failed.UpstreamQuotaObserved = failed.UpstreamQuotaObserved || failure.IsUpstreamQuota()
 			if failure.Code == "upstream_rate_limited" {
 				m.cooldownAfter(&nativeSession{account: accountID, model: s.model}, failure)
 			}
