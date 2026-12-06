@@ -16,7 +16,9 @@ import (
 type NativeRequest struct {
 	// Immutable ingress JSON is retained by reference for failure evidence.
 	// Recovery may read the conversation fields through a scoped tool result.
-	OriginalRequest                                 json.RawMessage `json:"-"`
+	OriginalRequest                                 json.RawMessage               `json:"-"`
+	Observe                                         NativeObserver                `json:"-"`
+	OutputLimit                                     *repository.NativeOutputLimit `json:"-"`
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
@@ -139,6 +141,23 @@ type NativeHandoffProgress struct {
 	Attempt int    `json:"attempt"`
 }
 
+// NativeObserver receives diagnostic metadata separately from public events.
+type NativeObserver func(NativeObservation)
+
+type NativeObservation struct {
+	Stage            string
+	Attempt          int
+	RecoveryBytes    int
+	RecoveryTaskKind string
+	WebGeneration    *repository.NativeWebGeneration
+}
+
+func (observer NativeObserver) record(event NativeObservation) {
+	if observer != nil {
+		observer(event)
+	}
+}
+
 type NativeTurn struct {
 	SessionID                 string
 	ConversationID            string
@@ -150,6 +169,7 @@ type NativeTurn struct {
 	UpstreamQuotaObserved     bool
 	HandoffAttempts           int
 	HandoffMs                 int64
+	TerminalTool              string
 	Blocks                    []NativeBlock
 	StopReason                string
 	StopSequence              *string

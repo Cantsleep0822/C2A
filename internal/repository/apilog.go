@@ -9,51 +9,88 @@ import (
 
 // APILog 是 2api 调用日志。
 type APILog struct {
-	NativeSessionID           string          `json:"native_session_id,omitempty"`
-	ConversationID            string          `json:"conversation_id,omitempty"`
-	StopReason                string          `json:"stop_reason,omitempty"`
-	ContinuationMode          string          `json:"continuation_mode,omitempty"`
-	ContinuationStatus        string          `json:"continuation_status,omitempty"`
-	ContinuationPhase         string          `json:"continuation_phase,omitempty"`
-	HandoffAttempts           int             `json:"handoff_attempts,omitempty"`
-	HandoffMs                 int64           `json:"handoff_ms,omitempty"`
-	QuotaSourceAccount        string          `json:"quota_source_account,omitempty"`
-	QuotaSourceConversationID string          `json:"quota_source_conversation_id,omitempty"`
-	QuotaPhase                string          `json:"quota_phase,omitempty"`
-	UpstreamQuotaObserved     *bool           `json:"upstream_quota_observed,omitempty"`
-	CauseCode                 string          `json:"cause_code,omitempty"`
-	CauseStatus               int             `json:"cause_status,omitempty"`
-	RequestID                 string          `json:"request_id" gorm:"index"`
-	OriginalRequestID         string          `json:"original_request_id,omitempty"`
-	ID                        int64           `json:"id" gorm:"primaryKey"`
-	CreatedAt                 string          `json:"created_at"`
-	Endpoint                  string          `json:"endpoint"`
-	Method                    string          `json:"method"`
-	Path                      string          `json:"path"`
-	Source                    string          `json:"source"`
-	Model                     string          `json:"model"`
-	Account                   string          `json:"account"`
-	Stream                    bool            `json:"stream"`
-	Success                   bool            `json:"success"`
-	StatusCode                int             `json:"status_code"`
-	TransportStatusCode       int             `json:"transport_status_code,omitempty"`
-	InputTokens               int             `json:"input_tokens"`
-	OutputTokens              int             `json:"output_tokens"`
-	ThinkingTokens            *int            `json:"thinking_tokens"`
-	DurationMs                int64           `json:"duration_ms"`
-	FirstTokenMs              int64           `json:"first_token_ms"`
-	FirstUpstreamMs           int64           `json:"first_upstream_ms,omitempty"`
-	FirstReasoningMs          int64           `json:"first_reasoning_ms,omitempty"`
-	ThinkingBlockMs           int64           `json:"thinking_block_ms,omitempty"`
-	FirstSummaryMs            int64           `json:"first_summary_ms,omitempty"`
-	LastSummaryMs             int64           `json:"last_summary_ms,omitempty"`
-	SummaryUpdates            int             `json:"summary_updates,omitempty"`
-	FirstTextMs               int64           `json:"first_text_ms,omitempty"`
-	FirstToolMs               int64           `json:"first_tool_ms,omitempty"`
-	TPS                       float64         `json:"tps"`
-	Error                     string          `json:"error"`
-	Request                   json.RawMessage `json:"request" gorm:"type:text;serializer:json"`
-	Response                  string          `json:"response" gorm:"type:text"`
+	NativeDiagnostics         *NativeLogDiagnostics `json:"native_diagnostics,omitempty" gorm:"type:text;serializer:json"`
+	NativeSessionID           string                `json:"native_session_id,omitempty"`
+	ConversationID            string                `json:"conversation_id,omitempty"`
+	StopReason                string                `json:"stop_reason,omitempty"`
+	ContinuationMode          string                `json:"continuation_mode,omitempty"`
+	ContinuationStatus        string                `json:"continuation_status,omitempty"`
+	ContinuationPhase         string                `json:"continuation_phase,omitempty"`
+	HandoffAttempts           int                   `json:"handoff_attempts,omitempty"`
+	HandoffMs                 int64                 `json:"handoff_ms,omitempty"`
+	QuotaSourceAccount        string                `json:"quota_source_account,omitempty"`
+	QuotaSourceConversationID string                `json:"quota_source_conversation_id,omitempty"`
+	QuotaPhase                string                `json:"quota_phase,omitempty"`
+	UpstreamQuotaObserved     *bool                 `json:"upstream_quota_observed,omitempty"`
+	CauseCode                 string                `json:"cause_code,omitempty"`
+	CauseStatus               int                   `json:"cause_status,omitempty"`
+	RequestID                 string                `json:"request_id" gorm:"index"`
+	OriginalRequestID         string                `json:"original_request_id,omitempty"`
+	ID                        int64                 `json:"id" gorm:"primaryKey"`
+	CreatedAt                 string                `json:"created_at"`
+	Endpoint                  string                `json:"endpoint"`
+	Method                    string                `json:"method"`
+	Path                      string                `json:"path"`
+	Source                    string                `json:"source"`
+	Model                     string                `json:"model"`
+	Account                   string                `json:"account"`
+	Stream                    bool                  `json:"stream"`
+	Success                   bool                  `json:"success"`
+	StatusCode                int                   `json:"status_code"`
+	TransportStatusCode       int                   `json:"transport_status_code,omitempty"`
+	InputTokens               int                   `json:"input_tokens"`
+	OutputTokens              int                   `json:"output_tokens"`
+	ThinkingTokens            *int                  `json:"thinking_tokens"`
+	DurationMs                int64                 `json:"duration_ms"`
+	FirstTokenMs              int64                 `json:"first_token_ms"`
+	FirstUpstreamMs           int64                 `json:"first_upstream_ms,omitempty"`
+	FirstReasoningMs          int64                 `json:"first_reasoning_ms,omitempty"`
+	ThinkingBlockMs           int64                 `json:"thinking_block_ms,omitempty"`
+	FirstSummaryMs            int64                 `json:"first_summary_ms,omitempty"`
+	LastSummaryMs             int64                 `json:"last_summary_ms,omitempty"`
+	SummaryUpdates            int                   `json:"summary_updates,omitempty"`
+	FirstTextMs               int64                 `json:"first_text_ms,omitempty"`
+	FirstToolMs               int64                 `json:"first_tool_ms,omitempty"`
+	TPS                       float64               `json:"tps"`
+	Error                     string                `json:"error"`
+	Request                   json.RawMessage       `json:"request" gorm:"type:text;serializer:json"`
+	Response                  string                `json:"response" gorm:"type:text"`
+}
+
+// NativeLogDiagnostics contains bounded metadata and excludes request content.
+// A nil value keeps logs written before these measurements distinguishable.
+type NativeLogDiagnostics struct {
+	RequestKind      string               `json:"request_kind,omitempty"`
+	Effort           string               `json:"effort,omitempty"`
+	EffortField      string               `json:"effort_field,omitempty"`
+	OutputLimit      *NativeOutputLimit   `json:"output_limit,omitempty"`
+	WebGeneration    *NativeWebGeneration `json:"web_generation,omitempty"`
+	FirstEventMs     int64                `json:"first_event_ms,omitempty"`
+	FirstClientMs    int64                `json:"first_client_ms,omitempty"`
+	BufferedOutput   bool                 `json:"buffered_output,omitempty"`
+	RecoveryBytes    int                  `json:"recovery_bytes,omitempty"`
+	RecoveryTaskKind string               `json:"recovery_task_kind,omitempty"`
+	Timeline         []NativeLogMilestone `json:"timeline,omitempty"`
+	TerminalTool     string               `json:"terminal_tool,omitempty"`
+	TerminalWaitMs   int64                `json:"terminal_wait_ms,omitempty"`
+	ReportedUsage    map[string]int64     `json:"reported_usage,omitempty"`
+}
+
+type NativeOutputLimit struct {
+	Field string `json:"field"`
+	Value int    `json:"value"`
+}
+
+type NativeWebGeneration struct {
+	Model    string `json:"model"`
+	Effort   string `json:"effort,omitempty"`
+	Existing bool   `json:"existing,omitempty"`
+}
+
+type NativeLogMilestone struct {
+	Stage   string `json:"stage"`
+	AtMs    int64  `json:"at_ms"`
+	Attempt int    `json:"attempt,omitempty"`
 }
 
 func GetAPILog(id int64) (APILog, bool) {

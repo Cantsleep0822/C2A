@@ -164,7 +164,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			if emit != nil {
 				emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), ContinuationMode: out.ContinuationMode})
 			}
-			out, readErr := m.readTurn(ctx, s, out, emit, true)
+			out, readErr := m.readTurn(ctx, s, out, emit, true, r.Observe)
 			if readErr == nil && ctx.Err() == nil {
 				slog.Info("[native] verified pending tool fork", "session", s.id, "attempts", attempts, "stop_reason", out.StopReason, "elapsed_ms", time.Since(started).Milliseconds())
 			}

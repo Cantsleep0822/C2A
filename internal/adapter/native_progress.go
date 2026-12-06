@@ -31,6 +31,7 @@ type nativeStreamProgress struct {
 	latestSummary           string
 	handoff                 service.NativeHandoffProgress
 	handoffSince            time.Time
+	handoffStageSince       time.Time
 }
 
 type nativeProgressSnapshot struct {
@@ -46,6 +47,7 @@ type nativeProgressSnapshot struct {
 	LatestSummary  string                         `json:"latest_summary,omitempty"`
 	Handoff        *service.NativeHandoffProgress `json:"handoff,omitempty"`
 	HandoffMs      int64                          `json:"handoff_ms,omitempty"`
+	HandoffStageMs int64                          `json:"handoff_stage_ms,omitempty"`
 }
 
 func trackNativeStream(requestID, endpoint, model string, started time.Time) *nativeStreamProgress {
@@ -67,6 +69,9 @@ func (p *nativeStreamProgress) observe(e service.NativeEvent) {
 	case "handoff_progress":
 		if p.handoffSince.IsZero() {
 			p.handoffSince = now
+		}
+		if p.handoff != e.Handoff {
+			p.handoffStageSince = now
 		}
 		p.handoff = e.Handoff
 	case "start":
@@ -144,6 +149,9 @@ func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnaps
 	if !p.handoffSince.IsZero() {
 		handoff := p.handoff
 		out.Handoff, out.HandoffMs = &handoff, now.Sub(p.handoffSince).Milliseconds()
+		if !p.handoffStageSince.IsZero() {
+			out.HandoffStageMs = now.Sub(p.handoffStageSince).Milliseconds()
+		}
 	}
 	if includeSummary {
 		out.LatestSummary = p.latestSummary

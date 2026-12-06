@@ -240,7 +240,7 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 	if annotated, ok := candidate.backend.(interface{ omittedNativeTools() []string }); ok {
 		out.OmittedTools = annotated.omittedNativeTools()
 	}
-	out, err := m.readTurn(ctx, candidate, out, buffer, false)
+	out, err := m.readTurn(ctx, candidate, out, buffer, false, r.Observe)
 	if err != nil || ctx.Err() != nil || !nativeHasAnswer(out.Blocks) {
 		if out.managedToolRan || len(candidate.webCalls) != 0 || len(candidate.serverCalls) != 0 {
 			// B may already have performed hosted work. Keep its evidence

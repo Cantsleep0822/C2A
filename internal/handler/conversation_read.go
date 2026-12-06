@@ -45,23 +45,30 @@ func AdminReadConversation(c *gin.Context) {
 		c.JSON(status, gin.H{"error": message})
 		return
 	}
-	type row struct{ Role, Time, Content string }
+	type row struct{ Role, Time, Stop, Content string }
 	rows := []row{}
 	if messages, ok := value["chat_messages"].([]any); ok {
 		for _, message := range messages {
 			if item, ok := message.(map[string]any); ok {
 				role, _ := item["sender"].(string)
 				at, _ := item["created_at"].(string)
+				stop, _ := item["stop_reason"].(string)
 				content, _ := json.MarshalIndent(item, "", "  ")
-				rows = append(rows, row{role, at, string(content)})
+				rows = append(rows, row{role, at, stop, string(content)})
 			}
 		}
 	}
 	data := struct {
 		ID                    int64
 		Account, Conversation string
+		TerminalTool          string
+		TerminalWaitSeconds   int64
 		Rows                  []row
-	}{id, log.Account, log.ConversationID, rows}
+	}{ID: id, Account: log.Account, Conversation: log.ConversationID, Rows: rows}
+	if log.NativeDiagnostics != nil {
+		data.TerminalTool = log.NativeDiagnostics.TerminalTool
+		data.TerminalWaitSeconds = log.NativeDiagnostics.TerminalWaitMs / 1000
+	}
 	var body bytes.Buffer
 	if err := conversationPage.Execute(&body, data); err != nil {
 		c.JSON(500, gin.H{"error": "无法显示会话"})
@@ -70,4 +77,16 @@ func AdminReadConversation(c *gin.Context) {
 	c.Data(200, "text/html; charset=utf-8", body.Bytes())
 }
 
-var conversationPage = template.Must(template.New("conversation").Parse(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>会话记录 · #{{.ID}}</title><style>body{max-width:1100px;margin:32px auto;padding:0 20px;color:#292723;background:#faf9f5;font:15px/1.65 system-ui,sans-serif}h1{font-size:24px}header,article{padding:20px;margin-bottom:18px;border:1px solid #dedbd3;border-radius:12px;background:white}p{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}summary{cursor:pointer}small{color:#716d65}a{color:#9e482e}</style><header><a href="/">返回后台</a><h1>会话记录 · 调用 #{{.ID}}</h1><p>{{.Account}}<br><small>{{.Conversation}}</small></p><p>这是本次读取的上游会话快照。保留工具输入、结果和失败详情；刷新页面可读取最新记录。</p></header>{{range .Rows}}<article><details open><summary><b>{{.Role}}</b> <small>{{.Time}}</small></summary><pre>{{.Content}}</pre></details></article>{{else}}<p>上游暂未返回消息。</p>{{end}}</html>`))
+var conversationPage = template.Must(template.New("conversation").Parse(`<!doctype html><html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>会话记录 · #{{.ID}}</title>
+<style>body{max-width:1100px;margin:32px auto;padding:0 20px;color:#292723;background:#faf9f5;font:15px/1.65 system-ui,sans-serif}h1{font-size:24px}header,article{padding:20px;margin-bottom:18px;border:1px solid #dedbd3;border-radius:12px;background:white}p{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}summary{cursor:pointer}small{color:#716d65}a{color:#9e482e}</style>
+<header>
+  <a href="/">返回后台</a><h1>会话记录 · 调用 #{{.ID}}</h1>
+  <p>{{.Account}}<br><small>{{.Conversation}}</small></p>
+  <p>这是本次读取的上游会话快照。刷新页面可读取最新记录。</p>
+  {{if .TerminalTool}}<p><strong>本次调用已向客户端交付终止型工具 {{.TerminalTool}}。</strong>
+    网关等待回执{{if .TerminalWaitSeconds}} {{.TerminalWaitSeconds}} 秒{{end}}后可回收上游流。客户端的工具执行结果以本地记录为准。</p>{{end}}
+</header>
+{{range .Rows}}<article><details open><summary><b>{{.Role}}</b> <small>{{.Time}}{{if .Stop}} · 上游结束原因 {{.Stop}}{{end}}</small></summary><pre>{{.Content}}</pre></details></article>
+{{else}}<p>上游暂未返回消息。</p>{{end}}</html>`))

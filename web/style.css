@@ -720,6 +720,11 @@ button.model-pill:hover {
 .log-secondary { color: var(--muted); font-size: 11px; font-weight: 400; }
 .log-mode { white-space: nowrap; }
 .log-mode .is-stream { color: var(--accent); }
+.log-mode .log-request-kind {
+  display: block;
+  margin-top: 2px;
+  white-space: normal;
+}
 .log-token, .log-tps { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .log-table .log-token, .log-table .log-tps { text-align: right; }
 .log-token b { font-weight: 500; }
@@ -803,6 +808,23 @@ button.model-pill:hover {
 }
 .log-detail-section {
   margin-top: 28px;
+}
+.log-timeline {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.log-timeline li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.log-timeline time {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .log-section-head {
   display: flex;

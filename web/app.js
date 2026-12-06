@@ -977,6 +977,68 @@ const handoffStageTitles = {
   waiting_for_output: "恢复记录已接收，等待新输出",
 };
 
+const logRequestKinds = {
+  claude_code_turn: "Claude Code 主调用",
+  permission_check: "Auto Mode 权限审查",
+  session_title: "会话标题",
+  workflow_agent: "Workflow 子代理",
+};
+
+const logContinuationModes = {
+  tool_evidence: "证据续接 · 新网页会话",
+  native_fork: "上游原生历史分支",
+  native_pending_fork: "上游原生待回执分支",
+};
+
+const logTimelineStages = {
+  quota_observed: "已观察到上游限额",
+  recovery_start: "恢复证据已整理",
+  opening: "开始连接候选会话",
+  reading_record: "上游生成已确认，等待读取记录",
+  waiting_for_output: "上游已接收恢复回执",
+  candidate_thinking: "开始收到候选思考块",
+  candidate_content: "开始收到候选正文或工具块",
+  candidate_verified: "候选输出已验证",
+  candidate_unverified: "候选未通过验证",
+};
+
+function logBufferedOutput(log) {
+  return log.stream && (log.native_diagnostics?.buffered_output ||
+    log.continuation_mode === "tool_evidence" || log.continuation_mode === "native_fork");
+}
+
+function logNativeDetails(log) {
+  const d = log.native_diagnostics;
+  if (!d) return "";
+  const web = d.web_generation;
+  const usage = d.reported_usage;
+  const taskKind = d.recovery_task_kind === "notification_marker" ? "任务字段以后台通知标记开头" : "任务字段来自请求文本";
+  const counters = usage ? [
+    ["input_tokens", "输入"], ["output_tokens", "输出"],
+    ["cache_read_input_tokens", "缓存读取"], ["cache_creation_input_tokens", "缓存写入"],
+  ].filter(([key]) => usage[key] != null).map(([key, label]) => `${label} ${logNumbers.format(usage[key])}`) : [];
+  return `
+    ${logRequestKinds[d.request_kind] ? logMeta("请求用途", logRequestKinds[d.request_kind], "按客户端指令特征识别") : ""}
+    ${d.effort ? logMeta("网关解析的思考档位", d.effort, d.effort_field || "网关默认") : ""}
+    ${web ? logMeta(web.existing ? "沿用的网页生成" : "已发送的网页生成参数", web.model, web.effort ? `effort ${web.effort}` : "未指定 effort") : ""}
+    ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
+    ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
+    ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
+    ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
+}
+
+function logNativeTimeline(log) {
+  const timeline = log.native_diagnostics?.timeline;
+  if (!timeline?.length) return "";
+  return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
+    <div class="log-section-head"><div><h3 id="log-timeline-title">限额与续接时间线</h3></div><span>相对请求开始</span></div>
+    <ol class="log-timeline">${timeline.map((entry) => `<li>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}</span>
+      <time>${fmtLogDuration(entry.at_ms)}</time>
+    </li>`).join("")}</ol>
+  </section>`;
+}
+
 function watchLiveLogs(active) {
   const generation = ++liveLogsGeneration;
   clearTimeout(liveLogsTimer);
@@ -1000,7 +1062,7 @@ async function loadLiveLogs(generation) {
         <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
-          ${s.handoff ? `<span>第 ${Number(s.handoff.attempt)} 次候选验证 · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · ${fmtLogDuration(s.handoff_ms || 0)}</span>` : ""}
+          ${s.handoff ? `<span>候选 ${Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
           ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于请求开始后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
         </div>
@@ -1035,8 +1097,10 @@ async function loadLogs() {
       .map((l) => {
         const output = l.output_tokens + (l.thinking_tokens ?? 0);
         const hasUsage = l.success || l.input_tokens > 0 || output > 0;
-        const firstTone = l.first_token_ms === 0 ? "muted" : l.first_token_ms <= 3000 ? "ok" : l.first_token_ms <= 10000 ? "warn" : "err";
-        const firstLabel = l.first_upstream_ms ? "首次输出" : "首字";
+        const first = l.native_diagnostics?.first_client_ms || l.first_token_ms;
+        const firstTone = first === 0 ? "muted" : first <= 3000 ? "ok" : first <= 10000 ? "warn" : "err";
+        const firstLabel = l.native_diagnostics?.first_client_ms ? "首个内容帧" : "首字";
+        const kind = logRequestKinds[l.native_diagnostics?.request_kind];
         const outcome = logOutcome(l);
         const durationTone = l.duration_ms === 0 ? "muted" : l.duration_ms <= 30000 ? "ok" : l.duration_ms <= 60000 ? "warn" : "err";
         const statusTone = l.success ? "ok" : l.original_request_id ? "warn" : "err";
@@ -1046,11 +1110,11 @@ async function loadLogs() {
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
-        <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span></td>
-        <td class="log-tps">${l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
+        <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
+        <td class="log-tps">${logBufferedOutput(l) ? "缓冲" : l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
         <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
         <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
-        <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(l.first_token_ms)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
+        <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(first)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
         <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(error)}">${error ? `<span class="log-error-preview">${esc(error)}</span>` : "查看详情"}</button></td>
       </tr>`;
       })
@@ -1104,7 +1168,9 @@ async function showLogDetail(id) {
   try {
     const data = await api(`/api/logs/${id}`);
     const l = data.log;
+    const d = l.native_diagnostics;
     const result = l.transport_status_code ? `调用 ${l.status_code} · HTTP ${l.transport_status_code}` : `HTTP ${l.status_code || "—"}`;
+    const speed = logBufferedOutput(l) ? "缓冲交付" : l.tps > 0 ? `${l.tps.toFixed(1)} 估算 TPS` : "";
     $("#log-detail-title").innerHTML = `调用详情 <span>#${l.id}</span>`;
     $("#log-detail-body").innerHTML = `
       <div class="log-detail-meta">
@@ -1114,23 +1180,28 @@ async function showLogDetail(id) {
         ${l.original_request_id ? logMeta("原请求 ID", l.original_request_id) : ""}
 		${l.native_session_id ? logMeta("工具会话 ID", l.native_session_id) : ""}
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
-		${l.continuation_mode ? logMeta("续接方式", l.continuation_mode) : ""}
+		${l.continuation_mode ? logMeta("续接方式", logContinuationModes[l.continuation_mode] || l.continuation_mode, l.continuation_mode) : ""}
 		${l.quota_phase ? logMeta(l.upstream_quota_observed === true ? "额度终止阶段" : "限额处理阶段", l.quota_phase) : ""}
 		${l.continuation_phase ? logMeta("接手后暂停阶段", l.continuation_phase) : ""}
-		${l.quota_source_account ? logMeta("额度耗尽的账号", l.quota_source_account, l.quota_source_conversation_id) : ""}
+		${l.quota_source_account ? logMeta("额度耗尽的账号", l.quota_source_account) : ""}
+		${l.quota_source_conversation_id ? logMeta("额度终止的网页会话", l.quota_source_conversation_id) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
         ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("本轮上游限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
-        ${l.handoff_attempts ? logMeta("换号验证", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试`) : ""}
-        ${logMeta("性能", `${fmtSeconds(l.first_token_ms)} ${l.first_upstream_ms ? "首次输出" : "首字"}`, `${Number(l.tps || 0).toFixed(1)} TPS · ${fmtSeconds(l.duration_ms)} 总耗时`)}
-        ${l.first_upstream_ms ? logMeta("流式进度", `上游 ${fmtSeconds(l.first_upstream_ms)} · 思考 ${fmtSeconds(l.first_reasoning_ms)}`, `正文 ${fmtSeconds(l.first_text_ms)} · 工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
+        ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
+        ${logMeta("总耗时", fmtSeconds(l.duration_ms), speed)}
+        ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms)) : ""}
+        ${d?.first_client_ms ? logMeta("首个客户端内容帧", fmtSeconds(d.first_client_ms)) : l.first_token_ms ? logMeta("首个网关输出", fmtSeconds(l.first_token_ms)) : ""}
+        ${l.first_upstream_ms ? logMeta("流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
         ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
-        ${logMeta("用量来源", "可见文本估算", "缓存用量未提供")}
+        ${logMeta("日志用量来源", "网关估算", "上游报告的字段单独展示")}
+        ${logNativeDetails(l)}
       </div>
+      ${logNativeTimeline(l)}
       ${l.error ? `<div class="log-error-box"><b>请求错误</b><span>${esc(l.error)}</span></div>` : ""}
       <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${l.input_tokens || 0} 估算 Token</span></div>${renderLogRequest(l.request)}</section>
       <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${renderLogResponse(l)}</section>`;
@@ -1152,6 +1223,7 @@ function logOutcome(log) {
   }
   if (!log.success) return "失败";
   if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
+  if (log.native_diagnostics?.terminal_tool) return "已交付终止型工具";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
 }
 

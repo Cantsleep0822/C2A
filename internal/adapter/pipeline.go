@@ -243,6 +243,7 @@ type sseWriter struct {
 	w            gin.ResponseWriter
 	controller   *http.ResponseController
 	writeTimeout time.Duration
+	frames       int
 	err          error
 }
 
@@ -289,6 +290,9 @@ func (s *sseWriter) frame(frame string) {
 		s.err = s.controller.Flush()
 		if errors.Is(s.err, http.ErrNotSupported) {
 			s.err = nil
+		}
+		if s.err == nil {
+			s.frames++
 		}
 	}
 }

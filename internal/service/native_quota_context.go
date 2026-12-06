@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -22,15 +23,42 @@ const (
 )
 
 type nativeQuotaContextReader struct {
-	evidence []byte
-	calls    int
-	read     bool
-	progress func(string)
+	evidence        []byte
+	calls           int
+	read            bool
+	progress        func(string)
+	observe         NativeObserver
+	attempt         int
+	receiptAccepted bool
+	sawThinking     bool
+	sawOutput       bool
 }
 
 func (t *nativeQuotaContextReader) report(stage string) {
+	if stage == "waiting_for_output" {
+		t.receiptAccepted = true
+	}
+	t.observe.record(NativeObservation{Stage: stage, Attempt: t.attempt})
 	if t.progress != nil {
 		t.progress(stage)
+	}
+}
+
+func (t *nativeQuotaContextReader) observeBlock(block NativeBlock) {
+	if t.observe == nil || !t.receiptAccepted || block.WebInternal {
+		return
+	}
+	switch block.Type {
+	case "thinking", "redacted_thinking":
+		if !t.sawThinking {
+			t.sawThinking = true
+			t.observe.record(NativeObservation{Stage: "candidate_thinking", Attempt: t.attempt})
+		}
+	case "text", "tool_use":
+		if !t.sawOutput {
+			t.sawOutput = true
+			t.observe.record(NativeObservation{Stage: "candidate_content", Attempt: t.attempt})
+		}
 	}
 }
 
@@ -176,7 +204,7 @@ func quotaContextToolHistory(s *nativeSession) nativePendingToolHistory {
 	return history
 }
 
-func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSession, original NativeTurn, cause *NativeError, emit func(NativeEvent)) (out NativeTurn, resumed bool) {
+func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSession, original NativeTurn, cause *NativeError, emit func(NativeEvent), observe NativeObserver) (out NativeTurn, resumed bool) {
 	if !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery ||
 		(cause.QuotaPhase != nativeQuotaDuringGeneration && cause.QuotaPhase != nativeQuotaAfterToolResult) ||
 		(cause.QuotaPhase == nativeQuotaAfterToolResult && len(s.receipts) == 0) || len(s.pending) != 0 || len(s.serverPending) != 0 ||
@@ -221,6 +249,14 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		return original, false
 	}
 	started := time.Now()
+	if observe != nil {
+		taskKind := "request_text"
+		task := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s.recoveryTask), "user: "))
+		if strings.HasPrefix(task, "<system-reminder>") && strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(task, "<system-reminder>")), "[SYSTEM NOTIFICATION - NOT USER INPUT]") {
+			taskKind = "notification_marker"
+		}
+		observe.record(NativeObservation{Stage: "recovery_start", RecoveryBytes: len(evidence), RecoveryTaskKind: taskKind})
+	}
 	attempts := 0
 	defer func() {
 		if attempts > 0 {
@@ -265,16 +301,16 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 				break
 			}
 		}
-		reader := &nativeQuotaContextReader{evidence: evidence}
 		attempts++
+		reader := &nativeQuotaContextReader{evidence: evidence, observe: observe, attempt: attempts}
 		if emit != nil {
 			attemptNumber := attempts
 			reader.progress = func(stage string) {
 				emit(NativeEvent{Type: "handoff_progress", SessionID: s.id, ContinuationMode: NativeQuotaContextMode,
 					Handoff: NativeHandoffProgress{Stage: stage, Attempt: attemptNumber}})
 			}
-			reader.report("opening")
 		}
+		reader.report("opening")
 		candidate := nativeCandidate(s, account)
 		candidate.quotaContextActive, candidate.quotaContextReader = true, reader
 		candidate.system, candidate.tools, candidate.freeform = s.system, tools, s.freeform
@@ -292,7 +328,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		request := NativeRequest{Owner: s.owner, Model: s.model,
 			System: s.system + "\n\nAt this quota handoff, the recovery instructions take precedence over the original instructions about which tool to call first.",
 			Text:   nativeQuotaContextPrompt, Tools: tools,
-			Managed: candidate.managed, Freeform: s.freeform, Thinking: s.thinking}
+			Managed: candidate.managed, Freeform: s.freeform, Thinking: s.thinking, Observe: observe}
 		turn, err := m.readQuotaContextCandidate(ctx, candidate, request, reader, anchor)
 		if err == nil && ctx.Err() == nil {
 			turn.HandoffMs = max(1, time.Since(started).Milliseconds())
@@ -304,6 +340,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			clear(candidate.serverCalls)
 			candidate.lastServerCall = ""
 			m.adoptNativeCandidate(s, candidate)
+			observe.record(NativeObservation{Stage: "candidate_verified", Attempt: attempts})
 			turn.SessionID, turn.ConversationID, turn.ContinuationMode = s.id, s.conversationID(), NativeQuotaContextMode
 			turn.Blocks = append(slices.Clone(original.Blocks), turn.Blocks...)
 			for _, index := range original.unfinishedOutput {
@@ -317,6 +354,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			emitNativeQuotaContext(turn, original, emit)
 			return turn, true
 		}
+		observe.record(NativeObservation{Stage: "candidate_unverified", Attempt: attempts})
 		var failure *NativeError
 		reason = "candidate_unconfirmed"
 		if errors.As(err, &failure) {
@@ -347,7 +385,7 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	}
 	stopProbe()
 	reader.report("reading_record")
-	turn, err := m.readTurn(ctx, s, NativeTurn{Account: s.account}, nil, false)
+	turn, err := m.readTurn(ctx, s, NativeTurn{Account: s.account}, nil, false, r.Observe)
 	if err != nil {
 		return turn, err
 	}

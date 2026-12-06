@@ -131,7 +131,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 
 	var out service.NativeTurn
-	timing := nativeStreamTiming{started: started}
+	timing := nativeStreamTiming{started: started, trace: &nativeCallTrace{started: started}}
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	var ran bool
@@ -139,6 +139,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var wire *nativeOutput
 	var heartbeat *sseWriter
 	r, err := prepareNative(c, raw, endpoint, model)
+	r.Observe = timing.trace.observe
 	var outputSchema *jsonschema.Schema
 	if err == nil {
 		outputSchema, err = prepareNativeJSONOutput(raw, endpoint, &r)
@@ -428,6 +429,8 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 type nativeStreamTiming struct {
 	started                                             time.Time
 	firstUpstream, firstReasoning, firstText, firstTool int64
+	firstClient                                         int64
+	trace                                               *nativeCallTrace
 	progress                                            *nativeStreamProgress
 }
 
@@ -457,6 +460,19 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		FirstUpstreamMs: timing.firstUpstream, FirstReasoningMs: timing.firstReasoning, FirstTextMs: timing.firstText, FirstToolMs: timing.firstTool,
 		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens,
 	}
+	diagnostics := timing.trace.snapshot()
+	diagnostics.RequestKind = nativeRequestKind(r.System)
+	diagnostics.Effort, diagnostics.EffortField = r.Thinking.Effort, r.Thinking.EffortField
+	diagnostics.OutputLimit = r.OutputLimit
+	diagnostics.FirstClientMs = timing.firstClient
+	diagnostics.BufferedOutput = stream && err == nil && (out.ContinuationMode == service.NativeQuotaContextMode ||
+		out.ContinuationMode == "native_fork" || c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
+	diagnostics.ReportedUsage = reportedNativeUsage(out.Usage)
+	if err == nil && out.StopReason == "tool_use" && out.TerminalTool != "" {
+		diagnostics.TerminalTool = out.TerminalTool
+		diagnostics.TerminalWaitMs = service.NativeTerminalToolWait.Milliseconds()
+	}
+	entry.NativeDiagnostics = &diagnostics
 	if timing.progress != nil {
 		progress := timing.progress.snapshot(false)
 		entry.ThinkingBlockMs = progress.ThinkingMs
@@ -528,7 +544,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		data, _ := json.Marshal(blocks)
 		entry.Response = utils.RedactMedia(string(data)).(string)
 	}
-	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 {
+	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 && !diagnostics.BufferedOutput {
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
 	repository.InsertAPILog(entry)
@@ -678,6 +694,14 @@ func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[str
 }
 
 func (n *nativeOutput) event(e service.NativeEvent) {
+	if n.timing != nil && n.timing.firstClient == 0 {
+		before := n.sseWriter.frames
+		defer func() {
+			if n.sseWriter.frames > before {
+				n.timing.mark(&n.timing.firstClient)
+			}
+		}()
+	}
 	if e.Type == "start" || e.Type == "stop" {
 		n.blocks[e.Index] = e.Block
 	}

@@ -9,9 +9,10 @@ import (
 // ThinkingOptions travels with each turn. Effort is never encoded in a model
 // name, converted to a prompt, or silently reduced to a different level.
 type ThinkingOptions struct {
-	Type     string
-	Effort   string
-	Explicit bool
+	Type        string
+	Effort      string
+	EffortField string
+	Explicit    bool
 }
 
 func CanonicalModel(model string) string {
@@ -42,6 +43,9 @@ func ParseThinking(raw json.RawMessage, model string) (ThinkingOptions, error) {
 			return fmt.Errorf("conflicting effort parameters")
 		}
 		effort = level
+		if out.EffortField == "" {
+			out.EffortField = field
+		}
 		out.Explicit = true
 		return nil
 	}

@@ -148,7 +148,7 @@ var nativeManagerMu sync.Mutex
 var defaultNativeManager *NativeManager
 var errNativeTurnDeadline = errors.New("native turn deadline exceeded")
 
-const nativeTerminalToolWait = 45 * time.Second
+const NativeTerminalToolWait = 45 * time.Second
 
 func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
@@ -225,7 +225,7 @@ func (m *NativeManager) expire(now time.Time) {
 			default:
 			}
 			idle := now.Sub(s.last)
-			terminal := s.terminalToolPending && idle >= nativeTerminalToolWait
+			terminal := s.terminalToolPending && idle >= NativeTerminalToolWait
 			ttl := m.ttl
 			if len(s.pending) > 0 || s.paused {
 				ttl = m.toolTTL
@@ -253,6 +253,9 @@ func (m *NativeManager) expire(now time.Time) {
 					s.closeStream()
 				} else if s.events != nil || s.paused {
 					m.rememberFailure(s, nativeError(409, code, message), "")
+					if code == "native_terminal_tool_expired" {
+						slog.Info("[native] terminal tool receipt wait expired", "session", s.id, "wait_ms", idle.Milliseconds())
+					}
 				}
 				m.drop(s)
 			}
@@ -688,6 +691,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			var ne *NativeError
 			quotaAfterStart := false
 			if errors.As(err, &ne) && ne.IsUpstreamQuota() {
+				r.Observe.record(NativeObservation{Stage: "quota_observed"})
 				out.UpstreamQuotaObserved = true
 				if ne.QuotaPhase == "" {
 					switch {
@@ -732,7 +736,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
 				if !r.CloseAfterTurn {
 					var resumed bool
-					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit)
+					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r.Observe)
 					if resumed {
 						err = nil
 						m.finishNativeTurn(ctx, s, false)
@@ -988,6 +992,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			m.observeNativeQuota(openedAccount, openedModel, e)
 		})
 		s.opening = false
+	} else if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.webGeneration.Model != "" {
+		settings := backend.webGeneration
+		settings.Existing = true
+		r.Observe.record(NativeObservation{WebGeneration: &settings})
 	}
 	if annotated, ok := s.backend.(interface{ omittedNativeTools() []string }); ok {
 		out.OmittedTools = append(out.OmittedTools, annotated.omittedNativeTools()...)
@@ -996,7 +1004,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools, ContinuationMode: out.ContinuationMode})
 	}
 	readingTurn = true
-	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0)
+	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0, r.Observe)
 }
 
 func (m *NativeManager) recoveryTask(r NativeRequest) string {
@@ -1058,7 +1066,7 @@ func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, erro
 	return out, err
 }
 
-func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool) (out NativeTurn, err error) {
+func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool, observe NativeObserver) (out NativeTurn, err error) {
 	out = initial
 	indexes := map[int]int{}
 	defer func() {
@@ -1083,6 +1091,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 		out.Metadata[key] = value
 	}
 	out.Usage = map[string]json.RawMessage{}
+	firstEvent := observe != nil
 	for {
 		select {
 		case <-ctx.Done():
@@ -1105,6 +1114,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				return out, nativeProtocolError("upstream stream interrupted")
 			}
 			e := packet.event
+			if firstEvent {
+				observe.record(NativeObservation{Stage: "upstream_event"})
+				firstEvent = false
+			}
 			turnBytes += packet.size
 			if turnBytes > 8<<20 {
 				return out, nativeProtocolError("turn exceeded 8 MiB")
@@ -1228,6 +1241,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if exists {
 						return out.rejectTool(b, nativeProtocolError("duplicate upstream tool ID"))
 					}
+				}
+				if s.quotaContextReader != nil {
+					s.quotaContextReader.observeBlock(b)
 				}
 				indexes[e.Index] = len(out.Blocks)
 				partial[len(out.Blocks)] = &strings.Builder{}
@@ -1379,6 +1395,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						return out, nativeError(499, "request_cancelled", "Client disconnected during tool delivery")
 					}
 					out.StopReason = "tool_use"
+					if s.terminalToolPending {
+						out.TerminalTool = b.Name
+					}
 					return out, nil
 				}
 			case "message_delta", "message_stop":

@@ -166,6 +166,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	var body map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &body)
+	r.OutputLimit = requestedNativeOutputLimit(body, endpoint)
 	r.ToolsProvided = len(body["tools"]) > 0 && string(body["tools"]) != "null" || len(body["mcp_servers"]) > 0 && string(body["mcp_servers"]) != "null"
 	if container := body["container"]; len(container) > 0 && string(container) != "null" {
 		if json.Unmarshal(container, &r.ContainerID) != nil {

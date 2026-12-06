@@ -28,6 +28,7 @@ type claudeNativeBackend struct {
 	completionID  string
 	omittedTools  []string
 	copiedToolIDs map[string]struct{}
+	webGeneration repository.NativeWebGeneration
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
@@ -71,6 +72,7 @@ func (b *claudeNativeBackend) retainedConversation() (string, string, []string) 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
 	b.completionID = ""
 	b.omittedTools = nil
+	b.webGeneration = repository.NativeWebGeneration{}
 	plan, err := webNativeTools(r.Tools)
 	if err != nil {
 		return nil, err
@@ -151,16 +153,20 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	body, err := b.openCompletion(ctx, payload)
 	failure, rejected := err.(*NativeError)
-	if !rejected || failure.Status != http.StatusBadRequest || failure.upstreamLabel != "invalid_request_error" ||
-		len(plan.fallbackOmissions) == 0 || ctx.Err() != nil {
-		return body, err
+	if rejected && failure.Status == http.StatusBadRequest && failure.upstreamLabel == "invalid_request_error" &&
+		len(plan.fallbackOmissions) > 0 && ctx.Err() == nil {
+		// Keep all client tools and the hosted browsing tool when the upstream
+		// rejects an optional tool before generation.
+		payload["tools"] = plan.fallbackTools
+		body, err = b.openCompletion(ctx, payload)
+		if err == nil {
+			b.omittedTools = plan.fallbackOmissions
+		}
 	}
-	// The upstream rejected the request before SSE or tool execution. Keep all
-	// client tools and the hosted browsing tool. Try the same turn once.
-	payload["tools"] = plan.fallbackTools
-	body, err = b.openCompletion(ctx, payload)
-	if err == nil {
-		b.omittedTools = plan.fallbackOmissions
+	if err == nil && body != nil {
+		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.Effort}
+		settings := b.webGeneration
+		r.Observe.record(NativeObservation{WebGeneration: &settings})
 	}
 	return body, err
 }
