@@ -55,6 +55,17 @@ func nativeCopiedToolID(backend NativeBackend, id string) bool {
 	return ok && history.hasCopiedToolID(id)
 }
 
+func nativeCopiedToolIDs(backend NativeBackend) map[string]struct{} {
+	switch b := backend.(type) {
+	case *claudeNativeBackend:
+		return b.copiedToolIDs
+	case *nativePendingBackend:
+		return b.copiedToolIDs
+	default:
+		return nil
+	}
+}
+
 type nativeToolAction struct {
 	name      string
 	arguments [sha256.Size]byte

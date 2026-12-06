@@ -131,7 +131,7 @@ func nativeReceiptSize(v any, depth int) int {
 	return n
 }
 
-func (m *NativeManager) retainQuotaRecovery(s *nativeSession, cause *NativeError, blocks ...NativeBlock) {
+func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, cause *NativeError, blocks ...NativeBlock) {
 	if m.forkBackend == nil || !m.forkPolicy.enabled {
 		return
 	}
@@ -176,7 +176,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, cause *NativeError
 	if conversation == "" {
 		conversation = s.conversationID()
 	}
-	state := &repository.NativeRecovery{SessionID: s.id, Owner: s.owner, Account: s.account, ConversationID: conversation, ParentID: s.parent, Model: s.model, Reason: cause.Code, Payload: data, ExpiresAt: time.Now().UTC().Add(24 * time.Hour)}
+	state := &repository.NativeRecovery{SessionID: sessionID, Owner: s.owner, Account: s.account, ConversationID: conversation, ParentID: s.parent, Model: s.model, Reason: cause.Code, Payload: data, ExpiresAt: time.Now().UTC().Add(24 * time.Hour)}
 	// One write only on failure, with a strict deadline. Await it so shutdown
 	// cannot discard the only retained copy of a delivered local tool result.
 	if err = repository.SaveNativeRecovery(context.Background(), state); err != nil {
@@ -203,5 +203,5 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 	}
 	failure := *cause
 	m.cleanup.Add(1)
-	go func() { defer m.cleanup.Done(); m.retainQuotaRecovery(copy, &failure) }()
+	go func() { defer m.cleanup.Done(); m.retainQuotaRecovery(copy, copy.id, &failure) }()
 }

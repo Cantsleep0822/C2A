@@ -144,6 +144,13 @@ func webInternalTool(name string) bool {
 // Claude Code's terminal tools can end the client loop without a receipt.
 // Recognize their specific contracts; ordinary tools with the same name must
 // retain the usual wait instead of losing their stream after 45 seconds.
+func IsClaudeCodeInstructions(text string) bool {
+	const cli = "You are Claude Code, Anthropic's official CLI for Claude"
+	return strings.Contains(text, cli+".") ||
+		strings.Contains(text, cli+", running within the Claude Agent SDK.") ||
+		strings.Contains(text, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+}
+
 func nativeTerminalClientTool(name string, tools []map[string]any, system string) bool {
 	if name != "SubagentHandback" && name != "StructuredOutput" {
 		return false
@@ -154,9 +161,7 @@ func nativeTerminalClientTool(name string, tools []map[string]any, system string
 		}
 		schema, _ := tool["input_schema"].(map[string]any)
 		if name == "StructuredOutput" {
-			claudeCode := strings.Contains(system, "You are Claude Code, Anthropic's official CLI for Claude.") ||
-				strings.Contains(system, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
-			return claudeCode && schema["type"] == "object" && tool["description"] ==
+			return IsClaudeCodeInstructions(system) && schema["type"] == "object" && tool["description"] ==
 				"Use this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response to provide the structured output."
 		}
 		properties, _ := schema["properties"].(map[string]any)

@@ -9,7 +9,7 @@ func NativeCapabilities(c *gin.Context) {
 		"quota_continuation": gin.H{
 			"mode":         "experimental_server_native_fork",
 			"trigger":      "An explicit quota rejection before generation can switch to an eligible account in the same pool. Existing chats require a completed checkpoint or a verified pending-tool fork with a receipt that was rejected or has not been submitted.",
-			"verification": "The target uses its own credentials and must confirm the mutation and match the full source branch. A completed branch requires a verified message_start. A pending-tool fork requires confirmation of the exact receipt and usable new output before binding. Success is recorded after the first verified turn returns.",
+			"verification": "The target uses its own credentials and must confirm the mutation and match the full source branch. The previous checkpoint remains available until a completed-branch candidate delivers a verified first turn. A pending-tool fork requires confirmation of the exact receipt and usable new output before binding.",
 			"limits":       "Cross-account authorization and pending-state copying are not verified on live accounts. A pending fork requires matching full history plus a real unconsumed elicitation, exact tool ID/arguments and model, on both accounts. Accepted receipts, terminated turns, upgraded conversations, containers and unverifiable attachment remaps are not migrated. Hidden reasoning and server cache preservation cannot be proved from exported data.",
 			"fallback":     "No textual transcript, summary, context attachment, hidden_context or synthetic continuation message. Source retained on failure; original quota remains authoritative.",
 			"cost":         "No extra upstream reads or database writes on successful ordinary turns. Default fork budget 8000 ms, at most 2 targets, 5 minute negative cache per source conversation/model. Recovery evidence writes only on quota-failed tool turns, bounded by 2 seconds.",
@@ -17,8 +17,10 @@ func NativeCapabilities(c *gin.Context) {
 		"quota_tool_evidence": gin.H{
 			"mode":          "tool_evidence",
 			"trigger":       "An upstream quota stop during generation or after accepting a receipt, with sufficient evidence and no unresolved tool or container.",
-			"transport":     "An eligible account in the same pool opens its own conversation and reads the scoped record through a new tool result. Original tool calls and receipts remain recorded data.",
-			"verification":  "The candidate acknowledges the record and matches the final source text before supplying new text. The gateway keeps the logical session ID and the source output. The recovered session is read-only and can continue in memory.",
+			"transport":     "An eligible account opens its own conversation with the caller's client tools and reads the scoped context through a new internal tool result. Original calls and accepted receipts remain historical data.",
+			"verification":  "The candidate first acknowledges the record and matches any source-text suffix. An interrupted tool turn with client tools requires a fresh validated client call before binding. The gateway preserves the logical session and routes that new call's receipt to the candidate. Previously issued IDs and repeated tool actions in the completion are rejected.",
+			"unavailable":   "When quota continuation cannot be verified, the gateway returns native_quota_paused and continuation_status=paused with retryable=false and the original quota cause. The status is HTTP 424 or a standard error event in an already open stream. It does not ask SDKs to continue an upstream pause_turn.",
+			"notification":  "Successful handoff is identified by X-Native-Continuation-Mode before response headers, or a native_continuation SSE comment when streaming has already begun. The usual tool_use/tool_calls termination hands execution back to the client.",
 			"configuration": "Enabled by default with NATIVE_QUOTA_FORK. NATIVE_QUOTA_CONTEXT_RECOVERY=false disables this fallback.",
 		},
 		"system_transport":   "personalized_styles plus explicit first-turn request instructions; no synthetic context.txt; web instructions are not the official API system role",

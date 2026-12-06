@@ -113,6 +113,11 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 		}
 		if probeErr == nil {
 			cancel() // The admitted stream has its own lifetime after the probe.
+			out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
+			if out.QuotaPhase == "" {
+				out.QuotaPhase = nativeQuotaToolResultUnconfirmed
+			}
+			out.ContinuationMode = "native_pending_fork"
 			old := s.backend
 			s.closeStream()
 			m.mu.Lock()
@@ -156,7 +161,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			out.toolResultAccepted = true
 			out.generationStarted = true
 			if emit != nil {
-				emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID()})
+				emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), ContinuationMode: out.ContinuationMode})
 			}
 			out, readErr := m.readTurn(ctx, s, out, emit, true)
 			if readErr == nil && ctx.Err() == nil {

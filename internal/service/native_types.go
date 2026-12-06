@@ -133,20 +133,23 @@ type NativeEvent struct {
 }
 
 type NativeTurn struct {
-	SessionID          string
-	ConversationID     string
-	Account            string
-	ContinuationMode   string
-	Blocks             []NativeBlock
-	StopReason         string
-	StopSequence       *string
-	Metadata           map[string]json.RawMessage
-	Usage              map[string]json.RawMessage
-	OmittedTools       []string
-	managedToolRan     bool
-	toolResultAccepted bool
-	generationStarted  bool
-	unfinishedOutput   []int
+	SessionID                 string
+	ConversationID            string
+	Account                   string
+	ContinuationMode          string
+	QuotaSourceAccount        string
+	QuotaSourceConversationID string
+	QuotaPhase                string
+	Blocks                    []NativeBlock
+	StopReason                string
+	StopSequence              *string
+	Metadata                  map[string]json.RawMessage
+	Usage                     map[string]json.RawMessage
+	OmittedTools              []string
+	managedToolRan            bool
+	toolResultAccepted        bool
+	generationStarted         bool
+	unfinishedOutput          []int
 }
 
 type NativeError struct {
@@ -154,6 +157,7 @@ type NativeError struct {
 	Code, Message    string
 	RetryAfter       int
 	NoRetry          bool
+	QuotaPaused      bool
 	CauseCode        string
 	CauseStatus      int
 	QuotaPhase       string

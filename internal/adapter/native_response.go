@@ -69,14 +69,17 @@ func nativeAPIError(c *gin.Context, err error) {
 	}
 	if original := c.GetString("native_original_request_id"); original != "" {
 		payload["original_request_id"] = original
-		if id := c.Writer.Header().Get("X-Native-Session-ID"); id != "" {
-			payload["native_session_id"] = id
-		}
+	}
+	if id := c.Writer.Header().Get("X-Native-Session-ID"); id != "" {
+		payload["native_session_id"] = id
 	}
 	c.JSON(status, gin.H{"type": "error", "error": payload, "request_id": c.GetString("request_id")})
 }
 
 func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
+	if ne.QuotaPaused {
+		payload["continuation_status"] = "paused"
+	}
 	if ne.CauseCode != "" {
 		payload["cause"] = gin.H{"code": ne.CauseCode, "status": ne.CauseStatus}
 	}
@@ -180,18 +183,37 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		emit = func(e service.NativeEvent) {
 			if e.Type == "ready" {
 				ready = e.SessionID
-				if e.ContinuationMode != "" && !c.Writer.Written() {
-					c.Header("X-Native-Continuation-Mode", e.ContinuationMode)
-				}
 				if admission != nil {
 					admission.ready(ready)
+				}
+				if e.ContinuationMode != "" {
+					if !c.Writer.Written() {
+						c.Header("X-Native-Continuation-Mode", e.ContinuationMode)
+					} else {
+						writer := heartbeat
+						if wire != nil {
+							writer = wire.sseWriter
+						}
+						if writer != nil {
+							// SSE comments are ignored by clients that only parse
+							// standard events, including translating SDK gateways.
+							info, _ := json.Marshal(gin.H{"mode": e.ContinuationMode, "status": "resumed",
+								"native_session_id": ready, "omitted_tools": e.OmittedTools})
+							writer.frame(": native_continuation " + string(info) + "\n\n")
+							if writer.err != nil {
+								cancel()
+							}
+						}
+					}
 				}
 				if outputSchema != nil {
 					return
 				}
-				c.Header("X-Native-Session-ID", e.SessionID)
-				if len(e.OmittedTools) > 0 {
-					c.Header("X-Native-Tools-Omitted", strings.Join(e.OmittedTools, ", "))
+				if !c.Writer.Written() {
+					c.Header("X-Native-Session-ID", e.SessionID)
+					if len(e.OmittedTools) > 0 {
+						c.Header("X-Native-Tools-Omitted", strings.Join(e.OmittedTools, ", "))
+					}
 				}
 				return
 			}
@@ -271,7 +293,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if err != nil {
 		var failure *service.NativeError
-		if errors.As(err, &failure) && failure.IsUpstreamQuota() {
+		if errors.As(err, &failure) && (failure.IsUpstreamQuota() || failure.QuotaPaused) {
 			if stream && timing.firstUpstream != 0 && !failure.NoRetry {
 				terminal := *failure
 				terminal.NoRetry = true
@@ -293,7 +315,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			if wire == nil {
 				startOutput()
 			}
-			wire.fail(err)
+			wire.fail(err, out.SessionID)
 		}
 		return
 	}
@@ -413,6 +435,11 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	}
 	entry.RequestID = requestID
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
+	entry.ContinuationMode = out.ContinuationMode
+	entry.QuotaSourceAccount, entry.QuotaSourceConversationID, entry.QuotaPhase = out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase
+	if err == nil && out.ContinuationMode != "" {
+		entry.ContinuationStatus = "resumed"
+	}
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 	if err != nil {
 		entry.StatusCode = 502
@@ -420,6 +447,12 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
 			entry.StatusCode, entry.Error = nativeHTTPStatus(ne), ne.Code+": "+ne.Message
+			if ne.QuotaPaused {
+				entry.ContinuationStatus = "paused"
+			}
+			if ne.QuotaPhase != "" {
+				entry.QuotaPhase = ne.QuotaPhase
+			}
 			if len(ne.Details) > 0 {
 				details, _ := json.Marshal(ne.Details)
 				entry.Error += " (accounts=" + string(details) + ")"
@@ -430,11 +463,11 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		}
 		slog.Warn("[API] native request failed", "request_id", c.GetString("request_id"), "endpoint", endpoint, "model", model, "status", entry.StatusCode, "error", entry.Error)
 	}
-	if len(out.OmittedTools) > 0 && out.ContinuationMode == "" {
+	if len(out.OmittedTools) > 0 && out.ContinuationMode != service.NativeQuotaContextMode {
 		slog.Info("[API] retried without optional Claude API tools", "request_id", requestID, "tools", out.OmittedTools)
 	}
 	if out.ContinuationMode != "" {
-		slog.Info("[API] tool evidence continuation", "request_id", requestID, "mode", out.ContinuationMode, "account", out.Account, "success", err == nil)
+		slog.Info("[API] quota continuation", "request_id", requestID, "mode", out.ContinuationMode, "source_account", out.QuotaSourceAccount, "account", out.Account, "success", err == nil)
 	}
 	if config.Get().DetailedAPILog {
 		entry.Request, _ = utils.RequestLog(raw)
@@ -789,7 +822,7 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 	}
 	n.response.emit(event, gin.H{"response": obj})
 }
-func (n *nativeOutput) fail(err error) {
+func (n *nativeOutput) fail(err error, sessionID string) {
 	payload := gin.H{"type": "api_error", "code": "native_upstream_error", "message": "Native upstream stream failed; no prompt fallback was used"}
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
@@ -809,6 +842,9 @@ func (n *nativeOutput) fail(err error) {
 	}
 	if n.requestID != "" {
 		payload["request_id"] = n.requestID
+	}
+	if sessionID != "" {
+		payload["native_session_id"] = sessionID
 	}
 	if n.message != nil {
 		n.message.event("error", gin.H{"type": "error", "error": payload})

@@ -1107,6 +1107,8 @@ async function showLogDetail(id) {
         ${l.original_request_id ? logMeta("原请求 ID", l.original_request_id) : ""}
 		${l.native_session_id ? logMeta("工具会话 ID", l.native_session_id) : ""}
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
+		${l.continuation_mode ? logMeta("续接方式", l.continuation_mode, l.quota_phase) : (l.quota_phase ? logMeta("额度终止阶段", l.quota_phase) : "")}
+		${l.quota_source_account ? logMeta("额度耗尽的账号", l.quota_source_account, l.quota_source_conversation_id) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
@@ -1131,7 +1133,9 @@ function logOutcome(log) {
   if (log.original_request_id) {
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
+  if (log.continuation_status === "paused") return "额度暂停";
   if (!log.success) return "失败";
+  if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
 }
 
@@ -1183,7 +1187,7 @@ function renderLogResponse(value) {
       const callViews = calls.map((b) => `<details class="log-tools" open><summary>${b.type === "tool_use" ? "客户端工具调用" : "服务端工具调用"} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`).join("");
       const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;
       const compatibility = Array.isArray(omitted) && omitted.length
-        ? `<div class="log-detail-off"><b>上游拒绝原工具组合，本轮重试省略了以下工具</b><span>${esc(omitted.join("、"))}</span></div>` : "";
+        ? `<div class="log-detail-off"><b>本轮省略的工具</b><span>${esc(omitted.join("、"))}</span></div>` : "";
       const empty = calls.length ? "本轮返回工具调用，无正文。" : blocks.length ? "上游仅返回思考或内部内容，无可显示正文；请结合请求状态查看诊断。" : "未产生模型内容；如请求失败，请查看请求错误。";
       return `${compatibility}<div class="log-response">${text ? renderMarkdown(text) : esc(empty)}</div>${callViews}<details class="log-tools"><summary>上游内容块（诊断记录，非客户端响应原文）</summary><pre>${esc(JSON.stringify(blocks, null, 2))}</pre></details>`;
     }

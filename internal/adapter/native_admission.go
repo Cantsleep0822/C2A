@@ -1,7 +1,6 @@
 package adapter
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
@@ -49,7 +48,7 @@ type nativeRequestAdmission struct {
 func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (nativeRequestKey, [32]byte, error) {
 	var digest [32]byte
 	var key nativeRequestKey
-	claudeClient := strings.HasPrefix(c.Request.UserAgent(), "claude-cli/") || c.GetHeader("X-Claude-Code-Session-ID") != ""
+	claudeClient := isClaudeCodeClient(c)
 	keys := c.Request.Header.Values("Idempotency-Key")
 	if len(keys) > 0 {
 		id := strings.TrimSpace(keys[0])
@@ -57,7 +56,7 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (n
 			return key, digest, &service.NativeError{Status: http.StatusBadRequest, Code: "invalid_idempotency_key", Message: "Idempotency-Key must be a single value of 1 to 128 printable ASCII characters", NoRetry: true}
 		}
 		key.explicitID = id
-	} else if !claudeClient && (endpoint != "chat/completions" || !containsClaudeCodeInstructions(raw)) {
+	} else if !claudeClient && (endpoint != "chat/completions" || !service.IsClaudeCodeInstructions(string(raw))) {
 		return key, digest, nil
 	}
 
@@ -104,9 +103,8 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (n
 	return key, digest, nil
 }
 
-func containsClaudeCodeInstructions(raw json.RawMessage) bool {
-	return bytes.Contains(raw, []byte("You are Claude Code, Anthropic's official CLI for Claude.")) ||
-		bytes.Contains(raw, []byte("You are a Claude agent, built on Anthropic's Claude Agent SDK."))
+func isClaudeCodeClient(c *gin.Context) bool {
+	return strings.HasPrefix(c.Request.UserAgent(), "claude-cli/") || c.GetHeader("X-Claude-Code-Session-ID") != ""
 }
 
 func containsClaudeCodeSystemMessage(raw json.RawMessage) bool {
@@ -119,7 +117,7 @@ func containsClaudeCodeSystemMessage(raw json.RawMessage) bool {
 	}
 	// The Messages-to-Chat translation can omit Claude Code's session headers.
 	for _, message := range messages {
-		if (message.Role == "system" || message.Role == "developer") && containsClaudeCodeInstructions(message.Content) {
+		if (message.Role == "system" || message.Role == "developer") && service.IsClaudeCodeInstructions(string(message.Content)) {
 			return true
 		}
 	}
@@ -165,7 +163,7 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 				}
 				failure.Message = "Replay blocked for original request " + prior.requestID + " (upstream quota 429). " + prior.quota.Message
 				failure.CauseCode, failure.CauseStatus = prior.quota.Code, prior.quota.Status
-				failure.QuotaPhase, failure.QuotaRetryAt = prior.quota.QuotaPhase, prior.quota.QuotaRetryAt
+				failure.QuotaPhase, failure.QuotaRetryAt, failure.QuotaPaused = prior.quota.QuotaPhase, prior.quota.QuotaRetryAt, prior.quota.QuotaPaused
 			}
 			return nil, *prior, failure
 		}
@@ -191,7 +189,7 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	r := a.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	terminalQuota := failure != nil && failure.NoRetry && failure.IsUpstreamQuota()
+	terminalQuota := failure != nil && failure.NoRetry && (failure.IsUpstreamQuota() || failure.QuotaPaused)
 	uncertain := failure != nil && (failure.Status == 499 || failure.Code == "native_completion_unconfirmed" || failure.Code == "native_session_failed")
 	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain && !terminalQuota) {
 		delete(r.entries, a.key)
@@ -209,7 +207,10 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 		if terminalQuota {
 			a.entry.quota = &service.NativeError{
 				Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", Message: failure.Message,
-				QuotaPhase: failure.QuotaPhase, QuotaRetryAt: failure.QuotaRetryAt,
+				QuotaPhase: failure.QuotaPhase, QuotaRetryAt: failure.QuotaRetryAt, QuotaPaused: failure.QuotaPaused,
+			}
+			if failure.CauseCode != "" {
+				a.entry.quota.Code, a.entry.quota.Status = failure.CauseCode, failure.CauseStatus
 			}
 		}
 	}

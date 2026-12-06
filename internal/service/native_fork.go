@@ -3,8 +3,8 @@ package service
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"strconv"
 	"time"
@@ -82,13 +82,16 @@ func newNativeForkBackend(ctx context.Context, original NativeBackend, saved *re
 	return candidate, leaf, nil
 }
 
-// forkCompletion is called only after an explicit quota rejection at a stable
-// turn boundary. The source checkpoint has already been claimed. Neither the
-// session binding nor the public call-ID map changes until B opens successfully.
-func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, saved *repository.NativeContinuation, r NativeRequest, cause *NativeError) (io.ReadCloser, error) {
+// The source checkpoint is already claimed. Verify the candidate's first
+// usable turn before binding it or publishing any of its events.
+func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, saved *repository.NativeContinuation, r NativeRequest, cause *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
 	started := time.Now()
 	s.forkHeld = true
 	preserveNativeSource(s.backend)
+	failed := NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: nativeQuotaPausedStop}
+	if cause.QuotaPhase == "" {
+		cause.QuotaPhase = nativeQuotaBeforeGeneration
+	}
 	forkCtx, cancel := context.WithTimeout(ctx, m.forkPolicy.budget)
 	defer cancel()
 	key := s.account + "\x00" + s.conversationID() + "\x00" + s.model
@@ -103,15 +106,15 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 	}
 	m.mu.Unlock()
 	if time.Now().Before(until) {
-		return nil, nativeForkUnavailable(cause, "cached_unavailable", 0, time.Since(started))
+		return failed, pauseNativeQuota(nativeForkUnavailable(cause, "cached_unavailable", 0, time.Since(started)))
 	}
 	if busy {
-		return nil, nativeForkUnavailable(cause, "migration_capacity", 0, time.Since(started))
+		return failed, pauseNativeQuota(nativeForkUnavailable(cause, "migration_capacity", 0, time.Since(started)))
 	}
 	defer func() { m.mu.Lock(); m.forkActive--; m.mu.Unlock() }()
 	accounts, err := m.accounts(forkCtx)
 	if err != nil {
-		return nil, nativeForkUnavailable(cause, "accounts_unavailable", 0, time.Since(started))
+		return failed, pauseNativeQuota(nativeForkUnavailable(cause, "accounts_unavailable", 0, time.Since(started)))
 	}
 	for _, a := range accounts {
 		m.quotas.hydrate(a)
@@ -144,84 +147,40 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 				break
 			}
 		}
-		candidate, parent, copyErr := m.forkBackend(forkCtx, s.backend, saved, target, s.parent, s.model)
-		var body io.ReadCloser
+		candidate := nativeCandidate(s, accountID)
+		backend, parent, copyErr := m.forkBackend(forkCtx, s.backend, saved, target, s.parent, s.model)
+		candidate.backend, candidate.parent = backend, parent
+		candidate.system, candidate.tools, candidate.managed, candidate.freeform = r.System, r.Tools, r.Managed, r.Freeform
+		candidate.contextToolIDs = s.contextToolIDs
 		if copyErr == nil {
-			if candidate == nil || parent == "" {
+			if backend == nil || parent == "" {
 				copyErr = forkError("protocol", "Native fork returned no verified parent")
 			} else if reset := m.quotas.blocked(target, s.model, time.Now()); !reset.IsZero() {
 				copyErr = quotaError(reset)
 			} else {
-				// The migration budget bounds connection establishment, not the
-				// lifetime of B's generation or its later local tool executions.
-				openCtx, openCancel := context.WithCancel(ctx)
-				stopDeadline := context.AfterFunc(forkCtx, openCancel)
-				body, copyErr = candidate.Open(openCtx, parent, r)
-				if copyErr == nil {
-					opened := body
-					body, copyErr = verifyNativeForkStart(opened, r.Model)
-					if copyErr != nil {
-						opened.Close()
-					}
-				}
-				stopDeadline()
-				if copyErr == nil && forkCtx.Err() != nil {
-					copyErr = forkCtx.Err()
-				}
-				if copyErr == nil && openCtx.Err() != nil {
-					copyErr = openCtx.Err()
-				}
-				if copyErr == nil {
-					body = &nativeForkBody{ReadCloser: body, cancel: openCancel, attempts: attempts, elapsed: time.Since(started)}
-				} else {
-					openCancel()
-				}
+				copyErr = m.openNativeCandidate(forkCtx, candidate, parent, r)
 			}
 		}
 		if copyErr == nil {
-			old := s.backend
-			m.mu.Lock()
-			if s.reserved {
-				m.busy[s.account]--
-				if m.busy[s.account] == 0 {
-					delete(m.busy, s.account)
-				}
+			cancel() // Opening is verified; generation has the usual turn deadline.
+			turn, readErr := m.readForkTurn(ctx, s, candidate, r, cause, emit)
+			if readErr == nil {
+				slog.Info("[native] verified server-side branch fork", "session", s.id, "attempts", attempts,
+					"elapsed_ms", time.Since(started).Milliseconds(), "stop_reason", turn.StopReason, "thinking_validation", "exported_fields_only")
+				return turn, nil
 			}
-			s.account, s.backend, s.parent, s.reserved = accountID, candidate, parent, true
-			m.notifyCapacity()
-			m.mu.Unlock()
-			if old != nil {
-				preserveNativeSource(old)
-				m.cleanup.Add(1)
-				go func() { defer m.cleanup.Done(); old.Close() }()
+			m.drop(candidate)
+			// A generation began on B. Never submit the same turn to another
+			// candidate automatically, even when its first response was unusable.
+			reason = "candidate_turn_unconfirmed"
+			var failure *NativeError
+			if errors.As(readErr, &failure) {
+				reason = failure.Code
+				m.cooldownAfter(candidate, failure)
 			}
-			s.forkHeld = false
-			return body, nil
+			break
 		}
-		if body != nil {
-			body.Close()
-		}
-		if candidate != nil {
-			// Open may have reached the server despite a transport error. Stop
-			// only its own completion asynchronously, never retry that send.
-			m.cleanup.Add(1)
-			go func(b NativeBackend) {
-				defer m.cleanup.Done()
-				if aborter, ok := b.(nativeCompletionAborter); ok {
-					stopCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-					_ = aborter.Abort(stopCtx)
-					stop()
-				}
-				b.Close()
-			}(candidate)
-		}
-		m.mu.Lock()
-		m.busy[accountID]--
-		if m.busy[accountID] == 0 {
-			delete(m.busy, accountID)
-		}
-		m.notifyCapacity()
-		m.mu.Unlock()
+		m.drop(candidate)
 		var failure *NativeError
 		if errors.As(copyErr, &failure) {
 			reason = failure.Code
@@ -260,17 +219,59 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 	s.forkHeld = true
 	preserveNativeSource(s.backend)
 	slog.Info("[native] source retained after unavailable native fork", "session", s.id, "reason", reason, "attempts", attempts, "elapsed_ms", time.Since(started).Milliseconds())
-	return nil, nativeForkUnavailable(cause, reason, attempts, time.Since(started))
+	return failed, pauseNativeQuota(nativeForkUnavailable(cause, reason, attempts, time.Since(started)))
 }
 
-type nativeForkBody struct {
-	io.ReadCloser
-	cancel   context.CancelFunc
-	attempts int
-	elapsed  time.Duration
+func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSession, r NativeRequest, cause *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
+	var buffered []NativeEvent
+	var buffer func(NativeEvent)
+	if emit != nil {
+		buffer = func(event NativeEvent) {
+			event.Block.Extra = maps.Clone(event.Block.Extra)
+			event.Metadata = maps.Clone(event.Metadata)
+			buffered = append(buffered, event)
+		}
+	}
+	out := NativeTurn{SessionID: s.id, Account: candidate.account, ConversationID: candidate.conversationID()}
+	if annotated, ok := candidate.backend.(interface{ omittedNativeTools() []string }); ok {
+		out.OmittedTools = annotated.omittedNativeTools()
+	}
+	out, err := m.readTurn(ctx, candidate, out, buffer, false)
+	if err != nil || ctx.Err() != nil || !nativeHasAnswer(out.Blocks) {
+		if out.managedToolRan || len(candidate.webCalls) != 0 || len(candidate.serverCalls) != 0 {
+			// B may already have performed hosted work. Keep its evidence
+			// available and do not advertise the original turn for replay.
+			preserveNativeSource(candidate.backend)
+			candidate.recoveryRequest, candidate.recoveryRequestOmitted = s.recoveryRequest, s.recoveryRequestOmitted
+			evidenceCause := *cause
+			evidenceCause.QuotaPhase = nativeQuotaToolResultUnconfirmed
+			if out.toolResultAccepted {
+				evidenceCause.QuotaPhase = nativeQuotaAfterToolResult
+			}
+			m.retainQuotaRecovery(candidate, s.id, &evidenceCause, out.Blocks...)
+		}
+		if err == nil {
+			err = forkError("generation_unconfirmed", "Candidate ended without a usable turn")
+		}
+		return out, err
+	}
+	out.ContinuationMode = "native_fork"
+	out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
+	m.adoptNativeCandidate(s, candidate)
+	s.system, s.tools, s.managed, s.freeform, s.thinking = r.System, r.Tools, r.Managed, r.Freeform, r.Thinking
+	s.nextTools = nil
+	s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated =
+		candidate.receipts, candidate.receiptBytes, candidate.receiptToolBytes, candidate.receiptsTruncated
+	s.recoveryTask = m.recoveryTask(r)
+	if emit != nil {
+		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(),
+			ContinuationMode: out.ContinuationMode, OmittedTools: out.OmittedTools})
+		for _, event := range buffered {
+			emit(event)
+		}
+	}
+	return out, nil
 }
-
-func (b *nativeForkBody) Close() error { b.cancel(); return b.ReadCloser.Close() }
 
 func preserveNativeSource(backend NativeBackend) {
 	if b, ok := backend.(*claudeNativeBackend); ok {

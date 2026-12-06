@@ -204,15 +204,17 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		r.System = req.Instructions
 		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
 	}
-	claudeCode := strings.Contains(r.System, "You are Claude Code, Anthropic's official CLI for Claude.") ||
-		strings.Contains(r.System, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+	claudeCode := isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
-			claudeCode = claudeCode || strings.Contains(m.Content, "You are Claude Code, Anthropic's official CLI for Claude.") ||
-				strings.Contains(m.Content, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+			claudeCode = claudeCode || service.IsClaudeCodeInstructions(m.Content)
 		}
 	}
-	r.System = nativeSystemInstructions(r.System, claudeCode)
+	system := nativeSystemInstructions(r.System, claudeCode)
+	if system == "" && strings.TrimSpace(r.System) != "" {
+		r.SystemProvided = false
+	}
+	r.System = system
 	conversation := make([]Message, 0, len(messages))
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
