@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"maps"
+	"regexp"
 )
 
 // These are observations of completed upstream tools, never executable client
@@ -77,6 +78,10 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		// A complete create_file contains all of its file bytes in the input.
 		// Other sandbox tools may depend on processes, files or opaque handles
 		// not represented in their results; do not infer portability from stop.
+		if nativeWebNoopRecord(call, *result) {
+			paired[call.ID] = true
+			continue
+		}
 		var input map[string]json.RawMessage
 		if call.Name != "create_file" || json.Unmarshal(call.Input, &input) != nil || input == nil {
 			return "web_tool_state_not_portable"
@@ -103,6 +108,32 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		}
 	}
 	return ""
+}
+
+// Only completed literal echo statements (optionally after a failed cd to the
+// non-directory /dev/null) have no sandbox state. Substitutions and writes are
+// excluded, and arbitrary shell commands remain non-transferable.
+var nativeWebNoopCommand = regexp.MustCompile("^(?:cd /dev/null 2>&1;[ \\t]*)?echo[ \\t]+(?:\"[^\"$`\\\\\\r\\n]*\"|'[^'\\r\\n]*')$")
+
+func nativeWebNoopRecord(call, result NativeBlock) bool {
+	if call.Name != "bash_tool" || call.Field("tool_origin") != "first_party" ||
+		result.Field("tool_origin") != "first_party" || result.Field("is_error") == true || !nativeWebTextResult(result) {
+		return false
+	}
+	var args struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(call.Input, &args) != nil || json.Unmarshal(call.Input, &fields) != nil {
+		return false
+	}
+	for key := range fields {
+		if key != "command" && key != "description" {
+			return false
+		}
+	}
+	return nativeWebNoopCommand.MatchString(args.Command)
 }
 
 func nativeWebTextResult(block NativeBlock) bool {

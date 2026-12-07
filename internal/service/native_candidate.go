@@ -85,6 +85,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 		s.lastServerCall = candidate.lastServerCall
 	}
 	s.forkHeld, s.opening, s.restored, s.quotaFailure = false, false, false, nil
+	s.closedPending = false
 	s.last = time.Now()
 	if old != nil {
 		preserveNativeSource(old)

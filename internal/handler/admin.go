@@ -219,7 +219,11 @@ func AdminListLogs(c *gin.Context) {
 
 func AdminGetLog(c *gin.Context) {
 	id := int64(atoiDefault(c.Param("id"), 0))
-	log, ok := repository.GetAPILog(id)
+	log, ok, err := repository.GetAPILog(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "调用详情读取失败或超时，请稍后重试"})
+		return
+	}
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "日志不存在"})
 		return

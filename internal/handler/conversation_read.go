@@ -25,7 +25,11 @@ func AdminReadConversation(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "调用编号无效"})
 		return
 	}
-	log, ok := repository.GetAPILog(id)
+	log, ok, err := repository.GetAPILog(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "调用详情读取失败或超时，请稍后重试"})
+		return
+	}
 	if !ok || log.Account == "" || log.ConversationID == "" {
 		c.JSON(404, gin.H{"error": "这条日志未记录账号或网页会话"})
 		return

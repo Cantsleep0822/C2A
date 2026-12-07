@@ -22,5 +22,5 @@ func CountTokens(c *gin.Context) {
 		Tools    json.RawMessage    `json:"tools,omitempty"`
 	}{request.System, request.Messages, request.Tools})
 	c.Header("X-Usage-Source", "estimated")
-	c.JSON(200, gin.H{"input_tokens": utils.EstimateTokens(string(data))})
+	c.JSON(200, gin.H{"input_tokens": utils.EstimateContentTokens(json.RawMessage(data))})
 }

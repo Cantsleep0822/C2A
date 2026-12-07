@@ -49,7 +49,7 @@ func pauseNativeContinuation(cause *NativeError) *NativeError {
 	if failure.CauseCode == "" {
 		failure.CauseCode, failure.CauseStatus = cause.Code, cause.Status
 	}
-	failure.Message = "Task paused after the account handoff. " + cause.Message +
+	failure.Message = "Task paused because a verified continuation could not be completed. " + cause.Message +
 		". Inspect the recorded tool results before resuming. Repeating this request will not resume the task."
 	return &failure
 }

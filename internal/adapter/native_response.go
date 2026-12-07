@@ -487,6 +487,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	entry.RequestID = requestID
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.ContinuationMode = out.ContinuationMode
+	entry.ContinuationPhase = out.ContinuationPhase
 	entry.HandoffAttempts, entry.HandoffMs = out.HandoffAttempts, out.HandoffMs
 	if out.SessionID != "" || out.UpstreamQuotaObserved {
 		entry.UpstreamQuotaObserved = &out.UpstreamQuotaObserved
@@ -568,8 +569,10 @@ func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.Tex
 	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(r.ResultContext) + utils.EstimateTokens(string(tools))}
 	u.InputTokens += utils.EstimateTokens(r.ResultFollowup)
 	for _, result := range r.Results {
-		content, _ := json.Marshal(result.Content)
-		u.InputTokens += utils.EstimateTokens(string(content))
+		u.InputTokens += utils.EstimateContentTokens(result.Content)
+	}
+	for _, image := range r.Images {
+		u.InputTokens += utils.EstimateImageTokens(map[string]any{"type": "base64", "data": image})
 	}
 	for _, b := range out.Blocks {
 		u.OutputTokens += utils.EstimateTokens(b.Text) + utils.EstimateTokens(string(b.Input))

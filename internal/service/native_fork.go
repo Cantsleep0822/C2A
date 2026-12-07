@@ -23,6 +23,11 @@ type nativeForkPolicy struct {
 	attempts        int
 }
 
+type nativeForkCooldown struct {
+	until  time.Time
+	reason string
+}
+
 func loadNativeForkPolicy() nativeForkPolicy {
 	p := nativeForkPolicy{
 		enabled: true, contextRecovery: os.Getenv("NATIVE_QUOTA_CONTEXT_RECOVERY") != "false",
@@ -100,14 +105,15 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 		key = s.account + "\x00" + saved.ConversationID + "\x00" + s.model
 	}
 	m.mu.Lock()
-	until := m.forkCooldown[key]
+	cached := m.forkCooldown[key]
+	until := cached.until
 	busy := m.forkActive >= 2
 	if !busy && !time.Now().Before(until) {
 		m.forkActive++
 	}
 	m.mu.Unlock()
 	if time.Now().Before(until) {
-		return failed, pauseNativeQuota(nativeForkUnavailable(cause, "cached_unavailable", 0, time.Since(started)))
+		return failed, pauseNativeQuota(nativeForkUnavailable(cause, cached.reason, 0, time.Since(started)))
 	}
 	if busy {
 		return failed, pauseNativeQuota(nativeForkUnavailable(cause, "migration_capacity", 0, time.Since(started)))
@@ -203,11 +209,11 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 	// repeated SDK retry never fans out across the whole account pool.
 	m.mu.Lock()
 	if m.forkCooldown == nil {
-		m.forkCooldown = map[string]time.Time{}
+		m.forkCooldown = map[string]nativeForkCooldown{}
 	}
 	if len(m.forkCooldown) >= 1024 {
 		for k, v := range m.forkCooldown {
-			if time.Now().After(v) {
+			if time.Now().After(v.until) {
 				delete(m.forkCooldown, k)
 			}
 		}
@@ -218,7 +224,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 			}
 		}
 	}
-	m.forkCooldown[key] = time.Now().Add(5 * time.Minute)
+	m.forkCooldown[key] = nativeForkCooldown{until: time.Now().Add(5 * time.Minute), reason: reason}
 	m.mu.Unlock()
 	s.forkHeld = true
 	preserveNativeSource(s.backend)
@@ -288,6 +294,7 @@ func preserveNativeSource(backend NativeBackend) {
 
 func nativeForkUnavailable(cause *NativeError, reason string, attempts int, elapsed time.Duration) *NativeError {
 	copy := *cause
+	copy.RecoveryBlockedReason = reason
 	copy.Message += "; native fork unavailable (" + reason + "); original conversation retained, no history prompt was sent"
 	copy.Details = map[string]int{"native_fork_attempts": attempts, "native_fork_elapsed_ms": int(elapsed.Milliseconds())}
 	return &copy

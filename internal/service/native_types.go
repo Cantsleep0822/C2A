@@ -145,12 +145,15 @@ type NativeHandoffProgress struct {
 type NativeObserver func(NativeObservation)
 
 type NativeObservation struct {
-	Stage            string
-	Reason           string
-	Attempt          int
-	RecoveryBytes    int
-	RecoveryTaskKind string
-	WebGeneration    *repository.NativeWebGeneration
+	Stage              string
+	Reason             string
+	Attempt            int
+	RecoveryBytes      int
+	RecoveryMediaBytes int
+	RecoveryImages     int
+	RecoveryCause      string
+	RecoveryTaskKind   string
+	WebGeneration      *repository.NativeWebGeneration
 }
 
 func (observer NativeObserver) record(event NativeObservation) {
@@ -160,6 +163,7 @@ func (observer NativeObserver) record(event NativeObservation) {
 }
 
 type NativeTurn struct {
+	ContinuationPhase         string
 	SessionID                 string
 	ConversationID            string
 	Account                   string

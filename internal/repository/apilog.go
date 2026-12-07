@@ -3,8 +3,11 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // APILog 是 2api 调用日志。
@@ -73,6 +76,9 @@ type NativeLogDiagnostics struct {
 	RecoveryBlockedReason string               `json:"recovery_blocked_reason,omitempty"`
 	PreviousFailure       bool                 `json:"previous_failure,omitempty"`
 	RecoveryBytes         int                  `json:"recovery_bytes,omitempty"`
+	RecoveryMediaBytes    int                  `json:"recovery_media_bytes,omitempty"`
+	RecoveryImages        int                  `json:"recovery_images,omitempty"`
+	RecoveryCause         string               `json:"recovery_cause,omitempty"`
 	RecoveryTaskKind      string               `json:"recovery_task_kind,omitempty"`
 	Timeline              []NativeLogMilestone `json:"timeline,omitempty"`
 	TerminalTool          string               `json:"terminal_tool,omitempty"`
@@ -97,14 +103,24 @@ type NativeLogMilestone struct {
 	Attempt int    `json:"attempt,omitempty"`
 }
 
-func GetAPILog(id int64) (APILog, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {
+	if db == nil {
+		return APILog{}, false, errors.New("log database unavailable")
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	var out APILog
-	if db.WithContext(ctx).First(&out, id).Error != nil {
-		return APILog{}, false
+	err := readWithRetry(ctx, func() error {
+		out = APILog{}
+		return db.WithContext(ctx).First(&out, id).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return APILog{}, false, nil
 	}
-	return out, true
+	if err != nil {
+		return APILog{}, false, err
+	}
+	return out, true, nil
 }
 
 func LoadAPILogs(parent context.Context, limit, offset int) ([]APILog, int64, error) {

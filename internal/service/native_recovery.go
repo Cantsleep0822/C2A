@@ -22,6 +22,11 @@ const (
 	nativeReceiptNotSubmitted = "not_submitted"
 	nativeReceiptUnconfirmed  = "unconfirmed"
 	nativeReceiptAccepted     = "accepted"
+	// The source snapshot proved that the receiver expired before this real
+	// client result arrived. It was NOT accepted there and must not be resent.
+	nativeReceiptExpired          = "receiver_expired"
+	nativeContinuationOutputLimit = "after_output_limit"
+	nativeContinuationToolTimeout = "after_tool_timeout"
 )
 
 type nativeReceiptDelivery struct {
@@ -45,7 +50,7 @@ func (s *nativeSession) keepReceipt(result NativeResult, delivery string, call N
 	}
 	conversation := s.conversationID()
 	size := nativeReceiptSize(result.Content, 0) + len(result.ID) + 2*(len(s.account)+len(conversation)) + 256
-	if s.receiptBytes+size > 4<<20 || len(s.receipts) >= 128 {
+	if s.receiptBytes+size > nativeRecoveryReceiptLimit || len(s.receipts) >= nativePendingToolHistoryLimit {
 		s.receiptsTruncated = true
 		return
 	}
@@ -91,7 +96,7 @@ func (m *NativeManager) submitNativeReceipt(ctx context.Context, s *nativeSessio
 
 func nativeReceiptSize(v any, depth int) int {
 	if depth > 64 {
-		return 8 << 20
+		return nativeRecoveryReceiptLimit + 1
 	}
 	n := 32
 	switch x := v.(type) {
@@ -106,27 +111,27 @@ func nativeReceiptSize(v any, depth int) int {
 	case []any:
 		for _, item := range x {
 			n += nativeReceiptSize(item, depth+1)
-			if n > 4<<20 {
+			if n > nativeRecoveryReceiptLimit {
 				return n
 			}
 		}
 	case map[string]any:
 		for k, item := range x {
 			n += len(k) + nativeReceiptSize(item, depth+1)
-			if n > 4<<20 {
+			if n > nativeRecoveryReceiptLimit {
 				return n
 			}
 		}
 	case []map[string]any:
 		for _, item := range x {
 			n += nativeReceiptSize(item, depth+1)
-			if n > 4<<20 {
+			if n > nativeRecoveryReceiptLimit {
 				return n
 			}
 		}
 	case bool, float64, nil:
 	default:
-		return 8 << 20
+		return nativeRecoveryReceiptLimit + 1
 	}
 	return n
 }
@@ -149,7 +154,9 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	evidence := map[string]any{
 		"receipts": s.receipts, "receipts_truncated": s.receiptsTruncated,
 		"source_web_tools": s.webHistory, "source_web_sandbox_transferred": false,
-		"original_request_base64": []byte(s.recoveryRequest), "original_request_omitted": s.recoveryRequestOmitted,
+		"original_request": s.recoveryRequest, "original_request_omitted": s.recoveryRequestOmitted,
+		"verified_source_messages":                 s.recoveryHistory,
+		"recovery_blocked_reason":                  cause.RecoveryBlockedReason,
 		"observed_output_blocks_may_be_incomplete": blocks,
 		"pending_tool_ids":                         s.pending, "pending_tool_calls": s.pendingCalls, "tools": s.tools,
 		"system": s.system, "thinking": s.thinking, "delivery": delivery, "quota_phase": cause.QuotaPhase,
@@ -164,8 +171,15 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	if cause.candidateReceipt != nil {
 		evidence["candidate_tool_result"] = cause.candidateReceipt
 	}
+	// Version 2 keeps binary media once, with references in both the immutable
+	// request and receipts. This avoids base64-encoding the entire JSON again.
+	media := &nativeRecoveryMedia{}
+	compact, compactErr := media.extract(evidence)
+	if compactErr == nil {
+		evidence = map[string]any{"version": 2, "record": compact, "media": media.blocks}
+	}
 	data, err := json.Marshal(evidence)
-	if err == nil && len(data) > 16<<20 && s.receiptToolBytes > 0 {
+	if compactErr != nil && err == nil && len(data) > 16<<20 && s.receiptToolBytes > 0 {
 		// Preserve original receipts first when optional call metadata does not fit.
 		receipts := append([]nativeRecoveryReceipt(nil), s.receipts...)
 		for i := range receipts {
@@ -207,6 +221,7 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 		copy.pending[id] = value
 	}
 	copy.webHistory = s.webHistory
+	copy.recoveryHistory = s.recoveryHistory
 	copy.webHistory.Records = append([]nativeWebToolRecord(nil), s.webHistory.Records...)
 	for id, value := range s.pendingCalls {
 		copy.pendingCalls[id] = value

@@ -47,7 +47,7 @@ type NativeManager struct {
 	failures      map[string]nativeFailure
 	forkBackend   nativeForkFactory
 	forkPolicy    nativeForkPolicy
-	forkCooldown  map[string]time.Time
+	forkCooldown  map[string]nativeForkCooldown
 	forkActive    int
 	forkPending   nativePendingForkFactory
 }
@@ -107,6 +107,7 @@ type nativeSession struct {
 	recoveryRequest                           json.RawMessage
 	recoveryRequestOmitted                    bool
 	recoveryTask                              string
+	recoveryHistory                           []json.RawMessage
 	quotaContextActive                        bool
 	quotaContextReader                        *nativeQuotaContextReader
 	contextToolIDs                            map[string]struct{}
@@ -114,6 +115,7 @@ type nativeSession struct {
 	pendingCalls                              map[string]NativeBlock
 	pendingForkTools                          nativePendingToolHistory
 	quotaFailure                              *NativeError
+	closedPending                             bool
 }
 type nativePacket struct {
 	event nativeWireEvent
@@ -253,7 +255,18 @@ func (m *NativeManager) expire(now time.Time) {
 					m.queueQuotaRecovery(s, quota)
 					m.rememberFailure(s, pauseNativeQuota(quota), nativeQuotaPausedStop)
 					s.closeStream()
-				} else if s.events != nil || s.paused {
+				} else if _, canRead := s.backend.(nativeSnapshotReader); dead && canRead && len(s.pending) > 0 &&
+					m.forkPolicy.enabled && m.forkPolicy.contextRecovery && idle <= ttl && !terminal {
+					// Keep the pending identity until the real local result arrives.
+					// Read-only verification then distinguishes an upstream timeout
+					// from cancellation; never submit to this closed receiver.
+					preserveNativeSource(s.backend)
+					s.closedPending = true
+					s.closeStream()
+					m.releaseCompletion(s)
+					s.mu.Unlock()
+					continue
+				} else if s.events != nil || s.paused || s.closedPending {
 					m.rememberFailure(s, nativeError(409, code, message), "")
 					if code == "native_terminal_tool_expired" {
 						slog.Info("[native] terminal tool receipt wait expired", "session", s.id, "wait_ms", idle.Milliseconds())
@@ -604,7 +617,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if r.Model != s.model {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
 	}
-	if (s.events != nil || s.quotaFailure != nil) && r.Thinking.Explicit && r.Thinking.Effort != s.thinking.Effort {
+	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && r.Thinking.Explicit && r.Thinking.Effort != s.thinking.Effort {
 		return out, nativeError(409, "native_thinking_in_progress", "Cannot change effort while the existing upstream completion is waiting for tool results; change it on the next user turn")
 	}
 	if r.Continue && !s.paused {
@@ -625,7 +638,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if s.restored && ((s.completed.HasTools && !toolsProvided) || (s.completed.HasSystem && !systemProvided)) {
 		return out, nativeError(400, "native_resume_configuration_required", "Resend the tools and system instructions when reopening this retained conversation")
 	}
-	if (s.events != nil || s.quotaFailure != nil) && toolsProvided {
+	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && toolsProvided {
 		if !compatibleNativeTools(s.tools, r.Tools) {
 			return out, nativeError(409, "native_session_mismatch", "Cannot remove or change an active tool schema while the upstream completion is waiting; return results with the existing tools, then change tools on the next user turn")
 		}
@@ -641,7 +654,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 		}
 	}
-	if (s.events != nil || s.quotaFailure != nil) && systemProvided && r.System != s.system {
+	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && systemProvided && r.System != s.system {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change system instructions inside a native session")
 	}
 	if len(s.pending) > 0 {
@@ -661,7 +674,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	} else if len(r.Results) > 0 {
 		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
 	}
-	if s.events == nil && s.quotaFailure == nil && r.Text == "" && len(r.Images) == 0 && !r.Continue {
+	if s.events == nil && s.quotaFailure == nil && !s.closedPending && r.Text == "" && len(r.Images) == 0 && !r.Continue {
 		return out, nativeError(400, "invalid_request_error", "A user message is required")
 	}
 	var terminalAborter nativeCompletionAborter
@@ -680,7 +693,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	submissionAttempted := false
 	readingTurn := false
 	if m.forkBackend != nil && m.forkPolicy.enabled {
-		s.recoveryRequestOmitted = len(r.OriginalRequest) > 4<<20
+		s.recoveryRequestOmitted = len(r.OriginalRequest) > nativeRecoveryRequestLimit
 		if !s.recoveryRequestOmitted {
 			s.recoveryRequest = r.OriginalRequest
 		} else {
@@ -733,9 +746,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			if ne != nil && (ctx.Err() == nil || quotaAfterStart) {
 				m.cooldownAfter(s, ne)
 			}
-			if quotaAfterStart {
+			if ne != nil && ne.Code == "native_output_exhausted" {
+				ne.ContinuationPhase = nativeContinuationOutputLimit
+				r.Observe.record(NativeObservation{Stage: "output_limit_observed"})
 				preserveNativeSource(s.backend)
-				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
 				if !r.CloseAfterTurn {
 					var resumed bool
 					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r.Observe)
@@ -747,6 +761,22 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				} else {
 					blockQuotaContext(ne, r.Observe, "close_after_turn")
 				}
+				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
+				err, out.StopReason = pauseNativeContinuation(ne), nativeContinuationPausedStop
+			} else if quotaAfterStart {
+				preserveNativeSource(s.backend)
+				if !r.CloseAfterTurn {
+					var resumed bool
+					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r.Observe)
+					if resumed {
+						err = nil
+						m.finishNativeTurn(ctx, s, false)
+						return
+					}
+				} else {
+					blockQuotaContext(ne, r.Observe, "close_after_turn")
+				}
+				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
 				err, out.StopReason = pauseNativeQuota(ne), nativeQuotaPausedStop
 			} else if ne != nil && s.quotaContextActive && (readingTurn || submissionAttempted) &&
 				(ne.Code == "native_fork_tool_replay_blocked" || ne.Code == "native_fork_tool_history_unavailable" || ne.Code == "native_protocol_error") {
@@ -798,7 +828,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 		}
 	}
-	if !s.reserved && quotaBeforeOpen == nil {
+	if !s.reserved && quotaBeforeOpen == nil && !s.closedPending {
 		m.mu.Lock()
 		if m.busy[s.account] >= m.maxPerAccount {
 			m.mu.Unlock()
@@ -853,6 +883,17 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		submissionAttempted = true // Never let a dead result become a fresh SDK retry.
 		return m.recoverNativePending(ctx, s, r, out, failure, emit)
 	}
+	if s.closedPending && len(r.Results) > 0 {
+		for i, result := range r.Results {
+			if i == len(r.Results)-1 && r.ResultContext != "" {
+				result = withNativeResultContext(result, r.ResultContext)
+			}
+			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
+		}
+		submissionAttempted = true // The caller already ran these tools.
+		failure := &NativeError{Status: 409, Code: "native_stream_closed", NoRetry: true, Message: "The upstream connection closed while waiting for this tool result"}
+		return m.recoverExpiredNativeResult(ctx, s, r, out, failure, emit)
+	}
 	for i, result := range r.Results {
 		if i == len(r.Results)-1 && r.ResultContext != "" {
 			result = withNativeResultContext(result, r.ResultContext)
@@ -861,6 +902,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
 			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_rate_limited" {
 				return m.recoverNativePending(ctx, s, r, out, failure, emit)
+			}
+			if failure, ok := err.(*NativeError); ok && failure.Code == "native_upstream_rejected" && failure.Status == 404 {
+				return m.recoverExpiredNativeResult(ctx, s, r, out, failure, emit)
 			}
 			return out, err
 		}
@@ -907,6 +951,27 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.opening = false
 			s.closeStream()
 			turn, forkErr := m.forkCompletion(ctx, s, completed, r, cause, emit)
+			var forkFailure *NativeError
+			if errors.As(forkErr, &forkFailure) && forkFailure.RecoveryBlockedReason == "native_fork_permission" && !r.CloseAfterTurn && m.forkPolicy.contextRecovery {
+				r.Observe.record(NativeObservation{Stage: "native_fork_denied"})
+				if prepareErr := m.prepareCompletedRecovery(ctx, s, completed, r); prepareErr == nil {
+					previousSystem, previousToolsConfig, previousThinking := s.system, s.tools, s.thinking
+					previousManaged, previousFreeform := s.managed, s.freeform
+					s.system, s.tools, s.thinking, s.managed, s.freeform = r.System, r.Tools, r.Thinking, r.Managed, r.Freeform
+					var resumed bool
+					turn, resumed = m.recoverQuotaContext(ctx, s, NativeTurn{SessionID: s.id, Account: s.account, UpstreamQuotaObserved: turn.UpstreamQuotaObserved}, cause, emit, r.Observe)
+					if resumed {
+						s.managed, s.freeform, s.nextTools = r.Managed, r.Freeform, nil
+						return turn, nil
+					}
+					s.system, s.tools, s.thinking = previousSystem, previousToolsConfig, previousThinking
+					s.managed, s.freeform = previousManaged, previousFreeform
+					m.retainQuotaRecovery(s, s.id, cause)
+					forkErr = pauseNativeQuota(cause)
+				} else {
+					blockQuotaContext(forkFailure, r.Observe, prepareErr.Error())
+				}
+			}
 			if forkErr != nil {
 				s.nextTools = previousTools
 				if completed != nil {
@@ -980,6 +1045,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.quotaContextActive = false
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
 			s.webHistory = nativeWebToolHistory{}
+			s.recoveryHistory = nil
 			s.recoveryTask = m.recoveryTask(r)
 		}
 		if s.nextTools != nil {
@@ -1013,7 +1079,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 }
 
 func (m *NativeManager) recoveryTask(r NativeRequest) string {
-	if m.forkPolicy.enabled && m.forkPolicy.contextRecovery && len(r.Images) == 0 && len(r.Text) <= nativeQuotaContextLimit {
+	if m.forkPolicy.enabled && m.forkPolicy.contextRecovery && (len(r.Images) == 0 || len(r.OriginalRequest) > 0) && len(r.Text) <= nativeQuotaContextLimit {
 		return r.Text
 	}
 	return ""
@@ -1027,6 +1093,7 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 		s.receipts, s.recoveryRequest, s.pendingCalls = nil, nil, nil
 		s.receiptBytes, s.receiptToolBytes = 0, 0
 		s.recoveryTask = ""
+		s.recoveryHistory = nil
 		m.quotas.success(s.account, s.model, s.generationStarted)
 		m.releaseCompletion(s)
 		if !s.paused {
@@ -1446,6 +1513,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				s.closeStream()
 				emptyAnswer := !nativeHasAnswer(out.Blocks)
+				if out.StopReason == "max_tokens" && emptyAnswer {
+					return out, &NativeError{Status: 424, Code: "native_output_exhausted", NoRetry: true,
+						Message: "Claude.ai exhausted this completion's output budget without returning new answer text or a client tool. Reducing the API max_tokens value cannot extend the website completion"}
+				}
 				missingSequence := out.StopSequence == nil || *out.StopSequence == ""
 				if (out.StopReason == "end_turn" && emptyAnswer) || (out.StopReason == "stop_sequence" && (emptyAnswer || missingSequence)) {
 					// The web stream can report stop_sequence while the saved

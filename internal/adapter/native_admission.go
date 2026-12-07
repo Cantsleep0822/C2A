@@ -167,6 +167,8 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 				failure.QuotaPhase, failure.QuotaRetryAt, failure.QuotaPaused = prior.terminal.QuotaPhase, prior.terminal.QuotaRetryAt, prior.terminal.QuotaPaused
 				failure.ContinuationPaused = prior.terminal.ContinuationPaused
 				failure.ContinuationPhase = prior.terminal.ContinuationPhase
+				failure.RecoveryBlockedReason = prior.terminal.RecoveryBlockedReason
+				failure.PreviousFailure = true
 			}
 			return nil, *prior, failure
 		}
@@ -212,6 +214,7 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 				Status: failure.Status, Code: failure.Code, Message: failure.Message,
 				QuotaPhase: failure.QuotaPhase, QuotaRetryAt: failure.QuotaRetryAt, QuotaPaused: failure.QuotaPaused,
 				ContinuationPaused: failure.ContinuationPaused, ContinuationPhase: failure.ContinuationPhase,
+				RecoveryBlockedReason: failure.RecoveryBlockedReason,
 			}
 			if failure.CauseCode != "" {
 				a.entry.terminal.Code, a.entry.terminal.Status = failure.CauseCode, failure.CauseStatus

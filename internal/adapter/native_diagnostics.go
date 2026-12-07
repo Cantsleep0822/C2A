@@ -83,6 +83,9 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	}
 	if event.RecoveryBytes > 0 {
 		trace.details.RecoveryBytes = event.RecoveryBytes
+		trace.details.RecoveryMediaBytes = event.RecoveryMediaBytes
+		trace.details.RecoveryImages = event.RecoveryImages
+		trace.details.RecoveryCause = event.RecoveryCause
 		trace.details.RecoveryTaskKind = event.RecoveryTaskKind
 	}
 	const maxMilestones = 64

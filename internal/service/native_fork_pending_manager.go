@@ -27,7 +27,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	}
 	key := s.account + "\x00" + s.conversationID() + "\x00pending"
 	m.mu.Lock()
-	cached := time.Now().Before(m.forkCooldown[key])
+	cached := time.Now().Before(m.forkCooldown[key].until)
 	busy := m.forkActive >= 2
 	if !cached && !busy {
 		m.forkActive++
@@ -211,7 +211,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 	}
 	m.mu.Lock()
 	if m.forkCooldown == nil {
-		m.forkCooldown = map[string]time.Time{}
+		m.forkCooldown = map[string]nativeForkCooldown{}
 	}
 	if len(m.forkCooldown) >= 1024 {
 		for k := range m.forkCooldown {
@@ -219,7 +219,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			break
 		}
 	}
-	m.forkCooldown[key] = time.Now().Add(5 * time.Minute)
+	m.forkCooldown[key] = nativeForkCooldown{until: time.Now().Add(5 * time.Minute), reason: reason}
 	m.mu.Unlock()
 	slog.Info("[native] pending tool fork unavailable", "session", s.id, "reason", reason, "attempts", attempts, "elapsed_ms", time.Since(started).Milliseconds())
 	failure := nativeForkUnavailable(cause, reason, attempts, time.Since(started))

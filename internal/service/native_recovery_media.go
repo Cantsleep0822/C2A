@@ -1,0 +1,102 @@
+package service
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"strings"
+
+	"claude2api/internal/utils"
+)
+
+const (
+	nativeRecoveryRequestLimit = 8 << 20
+	nativeRecoveryReceiptLimit = 8 << 20
+	nativeRecoveryMediaLimit   = 8 << 20
+	nativeRecoveryMediaCount   = 32
+)
+
+// Images are supplied as actual image blocks in the recovery tool result, not
+// base64 text inside JSON. Identical images in the transcript and receipts share
+// one labeled block. Nothing is silently dropped when a bound is reached.
+type nativeRecoveryMedia struct {
+	blocks []map[string]any
+	seen   map[string]bool
+	bytes  int
+}
+
+func (media *nativeRecoveryMedia) extract(value any) (any, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, errors.New("recovery_record_invalid")
+	}
+	var decoded any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&decoded) != nil {
+		return nil, errors.New("recovery_record_invalid")
+	}
+	return media.visit(decoded, 0)
+}
+
+func (media *nativeRecoveryMedia) visit(value any, depth int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("recovery_record_too_deep")
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		if source, ok := utils.APIImageSource(v); ok {
+			data, _ := source["data"].(string)
+			mime, _ := source["media_type"].(string)
+			if source["type"] != "base64" || data == "" || (mime != "image/png" && mime != "image/jpeg" && mime != "image/gif" && mime != "image/webp") {
+				return nil, errors.New("recovery_media_unavailable")
+			}
+			hash := sha256.Sum256([]byte(mime + "\x00" + data))
+			id := "image_" + hex.EncodeToString(hash[:])
+			if !media.seen[id] {
+				if media.bytes+len(data) > nativeRecoveryMediaLimit || len(media.seen) >= nativeRecoveryMediaCount {
+					return nil, errors.New("recovery_media_limit")
+				}
+				if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(data))); err != nil {
+					return nil, errors.New("recovery_media_unavailable")
+				}
+				if media.seen == nil {
+					media.seen = map[string]bool{}
+				}
+				media.seen[id] = true
+				media.bytes += len(data)
+				media.blocks = append(media.blocks,
+					map[string]any{"type": "text", "text": "Recovery image reference: " + id},
+					map[string]any{"type": "image", "source": maps.Clone(source)})
+			}
+			return map[string]any{"type": "recovery_image_reference", "image_id": id, "media_type": mime}, nil
+		}
+		if v["type"] == "image" || v["type"] == "image_url" || v["type"] == "input_image" || v["type"] == "document" || v["type"] == "input_file" {
+			return nil, errors.New("recovery_media_unavailable")
+		}
+		for key, child := range v {
+			if utils.ToolArgumentField(v, key) {
+				continue
+			}
+			clean, err := media.visit(child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			v[key] = clean
+		}
+	case []any:
+		for i, child := range v {
+			clean, err := media.visit(child, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = clean
+		}
+	}
+	return value, nil
+}

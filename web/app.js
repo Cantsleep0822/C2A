@@ -975,6 +975,8 @@ const handoffStageTitles = {
   opening: "正在连接接手账号",
   reading_record: "等待接手账号读取恢复记录",
   waiting_for_output: "恢复记录已接收，等待新输出",
+  candidate_thinking: "候选模型正在思考",
+  candidate_content: "正在校验候选输出",
 };
 
 const logRequestKinds = {
@@ -992,6 +994,9 @@ const logContinuationModes = {
 
 const logTimelineStages = {
   quota_observed: "已观察到上游限额",
+  output_limit_observed: "上游输出上限耗尽且未返回内容",
+  tool_timeout_verified: "已核实上游工具回执等待超时",
+  native_fork_denied: "原生分叉权限不足，核验原会话证据",
   recovery_start: "恢复证据已整理",
   opening: "开始连接候选会话",
   reading_record: "上游生成已确认，等待读取记录",
@@ -1018,6 +1023,28 @@ const logRecoveryReasons = {
   web_tool_result_not_text: "网页工具结果包含不可迁移内容",
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
+  recovery_task_unavailable: "缺少原任务内容",
+  recovery_request_limit: "原请求超过 8 MiB 保留上限",
+  recovery_receipts_limit: "工具回执超过 8 MiB 或 128 条保留上限",
+  recovery_request_invalid: "原请求无法完整解析",
+  recovery_tool_call_unavailable: "缺少完整工具调用参数",
+  receipt_source_mismatch: "最后回执与当前账号或会话不匹配",
+  unfinished_tool_output: "上游工具参数尚未完整生成",
+  unsupported_recovery_output: "输出包含无法安全迁移的内容块",
+  recovery_record_invalid: "恢复记录无法完整解析",
+  recovery_record_too_deep: "恢复记录嵌套过深",
+  recovery_text_limit: "去除图片重复数据后，恢复文本仍超过 4 MiB",
+  recovery_media_limit: "恢复图片超过 8 MiB 或 32 张上限",
+  recovery_media_unavailable: "缺少可迁移的原始图片内容",
+  tool_timeout_unverified: "404 未能与原工具的上游超时记录匹配",
+  source_snapshot_unavailable: "无法读取并验证原会话快照",
+  source_branch_advanced: "原会话分支已推进，拒绝恢复旧状态",
+  source_history_incomplete: "原会话历史或工具配对不完整",
+  source_state_not_portable: "原会话依赖无法验证的上游状态",
+  source_media_not_portable: "原会话包含无法验证的附件或内容",
+  source_media_unavailable: "原会话图片读取失败或超时",
+  source_turn_not_complete: "原会话尚未形成完整结束点",
+  native_fork_permission: "目标账号无权复制原会话",
   recovery_tool_name_conflict: "恢复工具名称与客户端工具冲突",
   required_tools_unavailable: "候选无法提供所需工具",
   tool_history_unavailable: "无法验证已执行动作是否重复",
@@ -1053,6 +1080,8 @@ function logNativeDetails(log) {
     ${d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
+    ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张 · ${logNumbers.format(d.recovery_media_bytes)} 字节`, "去重后以原始图片块传递，未作为 Base64 文本") : ""}
+    ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时"})[d.recovery_cause] || d.recovery_cause) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }
 
@@ -1060,7 +1089,7 @@ function logNativeTimeline(log) {
   const timeline = log.native_diagnostics?.timeline;
   if (!timeline?.length) return "";
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
-    <div class="log-section-head"><div><h3 id="log-timeline-title">限额与续接时间线</h3></div><span>相对请求开始</span></div>
+    <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>相对请求开始</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
       <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
@@ -1211,9 +1240,9 @@ async function showLogDetail(id) {
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
 		${l.continuation_mode ? logMeta("续接方式", logContinuationModes[l.continuation_mode] || l.continuation_mode, l.continuation_mode) : ""}
 		${l.quota_phase ? logMeta(l.upstream_quota_observed === true ? "额度终止阶段" : "限额处理阶段", l.quota_phase) : ""}
-		${l.continuation_phase ? logMeta("接手后暂停阶段", l.continuation_phase) : ""}
-		${l.quota_source_account ? logMeta("额度耗尽的账号", l.quota_source_account) : ""}
-		${l.quota_source_conversation_id ? logMeta("额度终止的网页会话", l.quota_source_conversation_id) : ""}
+		${l.continuation_phase ? logMeta("续接触发阶段", l.continuation_phase) : ""}
+		${l.quota_source_account ? logMeta("续接来源账号", l.quota_source_account) : ""}
+		${l.quota_source_conversation_id ? logMeta("续接来源网页会话", l.quota_source_conversation_id) : ""}
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
@@ -1246,11 +1275,14 @@ function logOutcome(log) {
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
   if (log.continuation_status === "paused") {
+    if (log.continuation_phase === "after_output_limit") return "输出上限续接暂停";
+    if (log.continuation_phase === "after_tool_timeout") return "工具超时续接暂停";
     if (log.continuation_phase) return "接手后暂停";
     if (log.quota_phase) return log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
     return "工具回执暂停";
   }
   if (!log.success) return "失败";
+  if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";
   if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
   if (log.native_diagnostics?.terminal_tool) return "已交付终止型工具";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
