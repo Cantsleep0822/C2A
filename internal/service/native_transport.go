@@ -128,7 +128,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	for _, tool := range r.Tools {
 		typ, _ := tool["type"].(string)
 		if _, server := BuiltinToolKind(typ); !server && !r.CloseAfterTurn {
-			style += "\n\nThe supplied client tools operate in the caller's workspace. Use them for tasks involving the current workspace or local files. Claude.ai's built-in sandbox and its skills are a separate environment; files created there are not files in the caller's workspace."
+			style += "\n\nThe supplied client tools operate in the caller's workspace. Use their exact registered names for all current-workspace and local-file tasks, including reading, writing and running commands. Claude.ai's built-in sandbox and its skills are a separate environment; files created there are not files in the caller's workspace. A sandbox create_file, view or bash_tool is not a substitute for a registered client Write, Read or Bash tool."
 			break
 		}
 	}

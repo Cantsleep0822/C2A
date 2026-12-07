@@ -97,6 +97,7 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 		code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
 		causeCode: ne.CauseCode, causeStatus: ne.CauseStatus, quotaPhase: ne.QuotaPhase, quotaRetryAt: ne.QuotaRetryAt, quotaPaused: ne.QuotaPaused,
 		continuationPaused: ne.ContinuationPaused, continuationPhase: ne.ContinuationPhase,
+		recoveryBlockedReason: ne.RecoveryBlockedReason,
 	}
 	if ne.NoRetry {
 		failure.resultStatus = ne.Status
@@ -137,6 +138,7 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 			Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn,
 			CauseCode: f.causeCode, CauseStatus: f.causeStatus, QuotaPhase: f.quotaPhase, QuotaRetryAt: f.quotaRetryAt, QuotaPaused: f.quotaPaused,
 			ContinuationPaused: f.continuationPaused, ContinuationPhase: f.continuationPhase,
+			RecoveryBlockedReason: f.recoveryBlockedReason, PreviousFailure: true,
 		}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."

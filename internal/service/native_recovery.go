@@ -148,6 +148,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	}
 	evidence := map[string]any{
 		"receipts": s.receipts, "receipts_truncated": s.receiptsTruncated,
+		"source_web_tools": s.webHistory, "source_web_sandbox_transferred": false,
 		"original_request_base64": []byte(s.recoveryRequest), "original_request_omitted": s.recoveryRequestOmitted,
 		"observed_output_blocks_may_be_incomplete": blocks,
 		"pending_tool_ids":                         s.pending, "pending_tool_calls": s.pendingCalls, "tools": s.tools,
@@ -205,6 +206,8 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 	for id, value := range s.pending {
 		copy.pending[id] = value
 	}
+	copy.webHistory = s.webHistory
+	copy.webHistory.Records = append([]nativeWebToolRecord(nil), s.webHistory.Records...)
 	for id, value := range s.pendingCalls {
 		copy.pendingCalls[id] = value
 	}

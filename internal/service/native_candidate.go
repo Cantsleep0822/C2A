@@ -69,6 +69,12 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.stream, s.events, s.generationStarted = candidate.stream, candidate.events, candidate.generationStarted
 	s.pending, s.pendingCalls, s.closedBlocks = candidate.pending, candidate.pendingCalls, candidate.closedBlocks
 	s.metadata, s.serverCalls, s.serverPending, s.webCalls = candidate.metadata, candidate.serverCalls, candidate.serverPending, candidate.webCalls
+	if !candidate.quotaContextActive {
+		// A native branch starts a new completion with its own observations.
+		s.webHistory = candidate.webHistory
+	}
+	// Evidence candidates can use only client tools. Keep the original web
+	// records alongside the original receipts, without transferring a sandbox.
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending
 	s.pendingForkTools, s.quotaContextActive = candidate.pendingForkTools, candidate.quotaContextActive
 	s.contextToolIDs = candidate.contextToolIDs

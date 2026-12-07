@@ -1000,6 +1000,31 @@ const logTimelineStages = {
   candidate_content: "开始收到候选正文或工具块",
   candidate_verified: "候选输出已验证",
   candidate_unverified: "候选未通过验证",
+  recovery_blocked: "证据续接未能启动或确认",
+};
+
+const logRecoveryReasons = {
+  recovery_disabled: "部署配置未启用证据续接",
+  request_cancelled: "请求已取消或超时",
+  receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
+  receipts_unavailable: "缺少已确认的工具回执",
+  client_tool_pending: "仍有客户端工具等待回执",
+  server_tool_pending: "仍有上游工具未完成",
+  container_not_transferable: "活动容器不能通过证据迁移",
+  web_history_truncated: "网页工具历史超过保留上限",
+  web_history_invalid: "网页工具历史配对异常",
+  web_history_incomplete: "缺少完整网页工具调用或结果",
+  web_tool_state_not_portable: "网页工具依赖未验证的沙箱状态",
+  web_tool_result_not_text: "网页工具结果包含不可迁移内容",
+  server_tool_state_not_portable: "服务端工具状态不可迁移",
+  context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
+  recovery_tool_name_conflict: "恢复工具名称与客户端工具冲突",
+  required_tools_unavailable: "候选无法提供所需工具",
+  tool_history_unavailable: "无法验证已执行动作是否重复",
+  account_list_unavailable: "无法读取同池账号",
+  no_eligible_target: "同池没有可用候选账号",
+  manager_stopped: "服务正在停止",
+  close_after_turn: "调用要求本轮结束后关闭会话",
 };
 
 function logBufferedOutput(log) {
@@ -1023,6 +1048,10 @@ function logNativeDetails(log) {
     ${web ? logMeta(web.existing ? "沿用的网页生成" : "已发送的网页生成参数", web.model, web.effort ? `effort ${web.effort}` : "未指定 effort") : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
+    ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
+    ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "在上游执行，不是客户端工具调用") : ""}
+    ${d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
+    ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }

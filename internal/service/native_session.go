@@ -53,17 +53,18 @@ type NativeManager struct {
 }
 
 type nativeFailure struct {
-	code, message      string
-	expires            time.Time
-	resultStatus       int
-	turn               *NativeTurn
-	causeCode          string
-	causeStatus        int
-	quotaPhase         string
-	continuationPhase  string
-	quotaRetryAt       time.Time
-	quotaPaused        bool
-	continuationPaused bool
+	code, message         string
+	expires               time.Time
+	resultStatus          int
+	turn                  *NativeTurn
+	causeCode             string
+	causeStatus           int
+	quotaPhase            string
+	continuationPhase     string
+	quotaRetryAt          time.Time
+	quotaPaused           bool
+	continuationPaused    bool
+	recoveryBlockedReason string
 }
 
 type nativeSession struct {
@@ -79,6 +80,7 @@ type nativeSession struct {
 	freeform                                  NativeTextFormats
 	serverCalls                               map[string]string
 	webCalls                                  map[string]bool
+	webHistory                                nativeWebToolHistory
 	closedBlocks                              map[int]string
 	backend                                   NativeBackend
 	cancel                                    context.CancelFunc
@@ -742,6 +744,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 						m.finishNativeTurn(ctx, s, false)
 						return
 					}
+				} else {
+					blockQuotaContext(ne, r.Observe, "close_after_turn")
 				}
 				err, out.StopReason = pauseNativeQuota(ne), nativeQuotaPausedStop
 			} else if ne != nil && s.quotaContextActive && (readingTurn || submissionAttempted) &&
@@ -975,6 +979,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.pendingForkTools = nativePendingToolHistory{}
 			s.quotaContextActive = false
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
+			s.webHistory = nativeWebToolHistory{}
 			s.recoveryTask = m.recoveryTask(r)
 		}
 		if s.nextTools != nil {
@@ -1025,6 +1030,7 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 		m.quotas.success(s.account, s.model, s.generationStarted)
 		m.releaseCompletion(s)
 		if !s.paused {
+			s.webHistory = nativeWebToolHistory{}
 			s.pendingForkTools = nativePendingToolHistory{}
 			m.saveCompleted(ctx, s)
 		}
@@ -1205,6 +1211,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 							s.webCalls = map[string]bool{}
 						}
 						s.webCalls[b.ID] = true
+						observe.record(NativeObservation{Stage: "web_tool_observed"})
 					}
 					// Explicit server events are authoritative; the web backend can
 					// enable nested tools (e.g. code execution during web filtering).
@@ -1340,11 +1347,15 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				if emit != nil && !b.WebInternal {
 					if s.bufferToolDelivery(b.Type) {
+						observe.record(NativeObservation{Stage: "buffered_tool_output"})
 						// Emit only validated complete calls. Some proxy clients act
 						// on an early tool ID even when the remaining stream fails.
 						emitNativeToolInput(emit, i, *b)
 					}
 					emit(NativeEvent{Type: "stop", Index: i, Block: *b})
+				}
+				if m.forkPolicy.enabled && m.forkPolicy.contextRecovery {
+					s.webHistory.keep(*b)
 				}
 				s.closedBlocks[e.Index] = b.Type
 				completed[e.Index] = i

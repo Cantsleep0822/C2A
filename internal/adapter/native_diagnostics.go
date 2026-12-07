@@ -61,6 +61,16 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	trace.mu.Lock()
 	defer trace.mu.Unlock()
 	at := max(1, time.Since(trace.started).Milliseconds())
+	switch event.Stage {
+	case "buffered_tool_output":
+		trace.details.BufferedToolOutput = true
+		return
+	case "web_tool_observed":
+		trace.details.WebToolCalls++
+		return
+	case "recovery_blocked":
+		trace.details.RecoveryBlockedReason = event.Reason
+	}
 	if event.WebGeneration != nil {
 		trace.details.WebGeneration = event.WebGeneration
 		return

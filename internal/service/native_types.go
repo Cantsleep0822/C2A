@@ -146,6 +146,7 @@ type NativeObserver func(NativeObservation)
 
 type NativeObservation struct {
 	Stage            string
+	Reason           string
 	Attempt          int
 	RecoveryBytes    int
 	RecoveryTaskKind string
@@ -183,23 +184,25 @@ type NativeTurn struct {
 }
 
 type NativeError struct {
-	Status             int
-	Code, Message      string
-	RetryAfter         int
-	NoRetry            bool
-	QuotaPaused        bool
-	ContinuationPaused bool
-	CauseCode          string
-	CauseStatus        int
-	QuotaPhase         string
-	ContinuationPhase  string
-	QuotaRetryAt       time.Time
-	Details            map[string]int
-	upstreamLabel      string
-	previousTurn       *NativeTurn
-	quotaHints         []repository.AccountRateLimit
-	quotaUsage         *repository.AccountUsage
-	candidateReceipt   *nativeReceiptDelivery
+	RecoveryBlockedReason string
+	PreviousFailure       bool
+	Status                int
+	Code, Message         string
+	RetryAfter            int
+	NoRetry               bool
+	QuotaPaused           bool
+	ContinuationPaused    bool
+	CauseCode             string
+	CauseStatus           int
+	QuotaPhase            string
+	ContinuationPhase     string
+	QuotaRetryAt          time.Time
+	Details               map[string]int
+	upstreamLabel         string
+	previousTurn          *NativeTurn
+	quotaHints            []repository.AccountRateLimit
+	quotaUsage            *repository.AccountUsage
+	candidateReceipt      *nativeReceiptDelivery
 }
 
 func (e *NativeError) Error() string { return e.Message }

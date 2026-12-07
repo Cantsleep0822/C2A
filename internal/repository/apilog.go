@@ -60,20 +60,24 @@ type APILog struct {
 // NativeLogDiagnostics contains bounded metadata and excludes request content.
 // A nil value keeps logs written before these measurements distinguishable.
 type NativeLogDiagnostics struct {
-	RequestKind      string               `json:"request_kind,omitempty"`
-	Effort           string               `json:"effort,omitempty"`
-	EffortField      string               `json:"effort_field,omitempty"`
-	OutputLimit      *NativeOutputLimit   `json:"output_limit,omitempty"`
-	WebGeneration    *NativeWebGeneration `json:"web_generation,omitempty"`
-	FirstEventMs     int64                `json:"first_event_ms,omitempty"`
-	FirstClientMs    int64                `json:"first_client_ms,omitempty"`
-	BufferedOutput   bool                 `json:"buffered_output,omitempty"`
-	RecoveryBytes    int                  `json:"recovery_bytes,omitempty"`
-	RecoveryTaskKind string               `json:"recovery_task_kind,omitempty"`
-	Timeline         []NativeLogMilestone `json:"timeline,omitempty"`
-	TerminalTool     string               `json:"terminal_tool,omitempty"`
-	TerminalWaitMs   int64                `json:"terminal_wait_ms,omitempty"`
-	ReportedUsage    map[string]int64     `json:"reported_usage,omitempty"`
+	RequestKind           string               `json:"request_kind,omitempty"`
+	Effort                string               `json:"effort,omitempty"`
+	EffortField           string               `json:"effort_field,omitempty"`
+	OutputLimit           *NativeOutputLimit   `json:"output_limit,omitempty"`
+	WebGeneration         *NativeWebGeneration `json:"web_generation,omitempty"`
+	FirstEventMs          int64                `json:"first_event_ms,omitempty"`
+	FirstClientMs         int64                `json:"first_client_ms,omitempty"`
+	BufferedOutput        bool                 `json:"buffered_output,omitempty"`
+	BufferedToolOutput    bool                 `json:"buffered_tool_output,omitempty"`
+	WebToolCalls          int                  `json:"web_tool_calls,omitempty"`
+	RecoveryBlockedReason string               `json:"recovery_blocked_reason,omitempty"`
+	PreviousFailure       bool                 `json:"previous_failure,omitempty"`
+	RecoveryBytes         int                  `json:"recovery_bytes,omitempty"`
+	RecoveryTaskKind      string               `json:"recovery_task_kind,omitempty"`
+	Timeline              []NativeLogMilestone `json:"timeline,omitempty"`
+	TerminalTool          string               `json:"terminal_tool,omitempty"`
+	TerminalWaitMs        int64                `json:"terminal_wait_ms,omitempty"`
+	ReportedUsage         map[string]int64     `json:"reported_usage,omitempty"`
 }
 
 type NativeOutputLimit struct {
