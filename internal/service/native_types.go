@@ -148,6 +148,11 @@ type NativeObservation struct {
 	Stage              string
 	Reason             string
 	Attempt            int
+	Phase              string
+	Status             int
+	UpstreamError      string
+	Validation         []string
+	Page, Pages        int
 	RecoveryBytes      int
 	RecoveryMediaBytes int
 	RecoveryImages     int
@@ -203,6 +208,7 @@ type NativeError struct {
 	QuotaRetryAt          time.Time
 	Details               map[string]int
 	upstreamLabel         string
+	upstreamValidation    []string
 	previousTurn          *NativeTurn
 	quotaHints            []repository.AccountRateLimit
 	quotaUsage            *repository.AccountUsage

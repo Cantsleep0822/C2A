@@ -44,12 +44,17 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 	return snapshot, nil
 }
 
-// A 404 alone never authorizes resubmission. Match the exact original call and
-// the source's terminal synthetic timeout, with no subsequent tool or answer.
-func verifyNativeToolTimeout(snapshot *nativeForkSnapshot, parent string, call NativeBlock) bool {
-	branch, err := nativeForkBranch(snapshot, parent)
+// Verify the original receiver's timeout and any subsequent client calls that
+// never crossed this gateway. Stopping the completion can leave its last such
+// call unanswered. No real result, first-party action or final answer is safe
+// to discard. The caller's actual receipt remains the only executed result.
+func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, bool) {
+	if snapshot == nil {
+		return nil, false
+	}
+	branch, err := nativeForkBranch(snapshot, s.parent)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	last := branch[len(branch)-1]
 	var sender, stop string
@@ -57,25 +62,65 @@ func verifyNativeToolTimeout(snapshot *nativeForkSnapshot, parent string, call N
 	_ = json.Unmarshal(last.Fields["stop_reason"], &stop)
 	var content []NativeBlock
 	if sender != "assistant" || stop != "user_canceled" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
-		return false
+		return nil, false
 	}
-	result := content[len(content)-1]
-	meta, _ := result.Field("meta").(map[string]any)
-	if result.Type != "tool_result" || result.Field("tool_use_id") != call.ID || result.Field("is_error") != true || meta["error_type"] != "client_tool_timeout" {
-		return false
+	start := -1
+	known := map[string]bool{}
+	for _, id := range s.callIDs {
+		known[id] = true
 	}
-	matched := false
-	for _, block := range content[:len(content)-1] {
+	for id := range s.contextToolIDs {
+		known[id] = true
+	}
+	for i, block := range content {
+		if start < 0 && block.Type == "tool_use" && block.ID != call.ID && block.ID != "" {
+			known[block.ID] = true
+		}
 		if block.ID == call.ID {
-			if matched || block.Type != "tool_use" || block.Name != call.Name || !sameNativeRawJSON(block.Input, call.Input) {
-				return false
+			if start >= 0 || call.ID == "" || block.Type != "tool_use" || block.Name != call.Name ||
+				block.Field("tool_origin") == "first_party" || !sameNativeRawJSON(block.Input, call.Input) {
+				return nil, false
 			}
-			matched = true
-		} else if block.Field("tool_use_id") == call.ID || matched && (block.Type != "thinking" && block.Type != "redacted_thinking") {
-			return false
+			start = i
+		} else if start < 0 && block.Field("tool_use_id") == call.ID {
+			return nil, false
 		}
 	}
-	return matched
+	if start < 0 {
+		return nil, false
+	}
+	pending, originalTimedOut := call.ID, false
+	seen := map[string]bool{call.ID: true}
+	for _, block := range content[start+1:] {
+		switch block.Type {
+		case "tool_result":
+			meta, _ := block.Field("meta").(map[string]any)
+			if pending == "" || block.Field("tool_use_id") != pending || block.Field("is_error") != true ||
+				block.Field("tool_origin") == "first_party" || meta["error_type"] != "client_tool_timeout" {
+				return nil, false
+			}
+			originalTimedOut = originalTimedOut || pending == call.ID
+			pending = ""
+		case "tool_use":
+			if !originalTimedOut || pending != "" || block.ID == "" || known[block.ID] || seen[block.ID] ||
+				!s.acceptsQuotaContextTool(block) || validateNativeToolArguments(&block, s.freeform) != nil {
+				return nil, false
+			}
+			pending, seen[block.ID] = block.ID, true
+		case "text":
+			if pending != "" || !originalTimedOut {
+				return nil, false
+			}
+		case "thinking", "redacted_thinking":
+		default:
+			return nil, false
+		}
+	}
+	lastType := content[len(content)-1].Type
+	if !originalTimedOut || (lastType != "tool_result" && lastType != "tool_use") {
+		return nil, false
+	}
+	return content[start:], true
 }
 
 func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativeSession, r NativeRequest, original NativeTurn, failure *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
@@ -83,8 +128,36 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		return original, failure
 	}
 	id := r.Results[0].ID
+	if !s.pending[id] {
+		return original, failure
+	}
 	snapshot, err := readNativeRecoverySnapshot(ctx, s)
-	if err != nil || !verifyNativeToolTimeout(snapshot, s.parent, s.pendingCalls[id]) {
+	if err != nil {
+		blockQuotaContext(failure, r.Observe, err.Error())
+		return original, failure
+	}
+	tail, verified := s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+	// A closed SSE need not mean generation stopped. Once the original
+	// receiver's exact timeout is visible, stop the scoped completion and
+	// re-read its terminal snapshot, including any unobserved retry calls.
+	if aborter, ok := s.backend.(nativeCompletionAborter); ok && !verified && s.pendingReceiverTimedOut(snapshot) {
+		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		stopErr := aborter.Abort(stopCtx)
+		cancel()
+		if stopErr != nil {
+			blockQuotaContext(failure, r.Observe, "source_stop_unconfirmed")
+			return original, failure
+		}
+		s.closeStream()
+		s.closedPending = true
+		snapshot, err = readNativeRecoverySnapshot(ctx, s)
+		if err != nil {
+			blockQuotaContext(failure, r.Observe, err.Error())
+			return original, failure
+		}
+		tail, verified = s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+	}
+	if !verified {
 		blockQuotaContext(failure, r.Observe, "tool_timeout_unverified")
 		return original, failure
 	}
@@ -94,6 +167,15 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		return original, failure
 	}
 	s.receipts[last].Source.Delivery = nativeReceiptExpired
+	s.timeoutHistory = tail
+	if s.contextToolIDs == nil {
+		s.contextToolIDs = map[string]struct{}{}
+	}
+	for _, block := range tail {
+		if block.Type == "tool_use" {
+			s.contextToolIDs[block.ID] = struct{}{}
+		}
+	}
 	delete(s.pending, id)
 	delete(s.pendingCalls, id)
 	s.closeStream()

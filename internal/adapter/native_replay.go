@@ -1,0 +1,64 @@
+package adapter
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"claude2api/internal/service"
+	"github.com/gin-gonic/gin"
+)
+
+var replayNativePendingTurn = func(owner string, turn service.NativeTurn, deliver func()) bool {
+	return service.DefaultNativeManager().ReplayPendingTurn(owner, turn, deliver)
+}
+
+func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool, prior nativeRequestEntry, started time.Time) bool {
+	if len(prior.replay) == 0 || c.Request.Context().Err() != nil {
+		return false
+	}
+	var out service.NativeTurn
+	if json.Unmarshal(prior.replay, &out) != nil {
+		return false
+	}
+	// No request parsing/submission path runs here. This only redelivers the
+	// identical response, with the original tool IDs, under the session lock.
+	var deliveryErr error
+	replayed := replayNativePendingTurn(nativeOwner(c), out, func() {
+		c.Set("native_response_replayed", true)
+		c.Header("X-Native-Response-Replayed", "true")
+		c.Header("X-Tool-Protocol", "native-web")
+		c.Header("X-Usage-Source", "estimated")
+		usage := nativeUsage(service.NativeRequest{}, out)
+		if stream {
+			wire := newNativeOutput(c, endpoint, model, out.Metadata)
+			for i, block := range out.Blocks {
+				wire.event(service.NativeEvent{Type: "start", Index: i, Block: block})
+				wire.event(service.NativeEvent{Type: "stop", Index: i, Block: block})
+			}
+			wire.finish(out, usage, includeUsage)
+			if wire.sseWriter.err != nil {
+				deliveryErr = cancelledNativeStream()
+			}
+		} else {
+			controller := http.NewResponseController(c.Writer)
+			if controller.SetWriteDeadline(time.Now().Add(nativeStreamWriteTimeout)) == nil {
+				defer controller.SetWriteDeadline(time.Time{})
+			}
+			c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
+			if len(c.Errors) > 0 {
+				deliveryErr = cancelledNativeStream()
+			}
+		}
+	})
+	if replayed {
+		if c.Request.Context().Err() != nil {
+			deliveryErr = cancelledNativeStream()
+		}
+		timing := nativeStreamTiming{started: started, trace: &nativeCallTrace{started: started}}
+		timing.trace.observe(service.NativeObservation{Stage: "pending_read_response_replayed"})
+		c.Set("api_logged", true)
+		logNative(c, raw, endpoint, model, stream, service.NativeRequest{}, out, deliveryErr, timing)
+	}
+	return replayed
+}

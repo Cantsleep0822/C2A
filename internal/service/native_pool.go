@@ -219,6 +219,8 @@ type NativePoolStatus struct {
 	MaxPerAccount     int                   `json:"max_per_account"`
 	ActiveCompletions int                   `json:"active_completions"`
 	WaitingTools      int                   `json:"waiting_tools"`
+	WaitingReceipts   int                   `json:"waiting_receipts"`
+	StaleToolWaits    int                   `json:"stale_tool_waits"`
 	Accounts          []NativeAccountStatus `json:"accounts"`
 }
 
@@ -250,7 +252,14 @@ func (m *NativeManager) Status(accounts []repository.Account) NativePoolStatus {
 	for _, s := range sessions {
 		if s.mu.TryLock() {
 			if !s.closed && len(s.pending) > 0 {
-				out.WaitingTools++
+				if s.closedPending || s.quotaFailure != nil {
+					out.WaitingReceipts++
+				} else {
+					out.WaitingTools++
+					if now.Sub(s.last) >= nativePendingQuiesceAfter {
+						out.StaleToolWaits++
+					}
+				}
 			}
 			s.mu.Unlock()
 		}

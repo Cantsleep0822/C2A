@@ -2,8 +2,10 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"regexp"
+	"strings"
 )
 
 // These are observations of completed upstream tools, never executable client
@@ -78,7 +80,7 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		// A complete create_file contains all of its file bytes in the input.
 		// Other sandbox tools may depend on processes, files or opaque handles
 		// not represented in their results; do not infer portability from stop.
-		if nativeWebNoopRecord(call, *result) {
+		if nativeWebNoopRecord(call, *result) || nativeWebPathRejected(call, *result) {
 			paired[call.ID] = true
 			continue
 		}
@@ -108,6 +110,39 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		}
 	}
 	return ""
+}
+
+// This exact first-party validation happens before opening the file. An
+// arbitrary is_error result is not proof that a write had no side effects.
+func nativeWebPathRejected(call, result NativeBlock) bool {
+	if call.Name != "str_replace" || call.Field("tool_origin") != "first_party" ||
+		result.Field("tool_origin") != "first_party" || result.Field("is_error") != true ||
+		result.Field("tool_use_id") != call.ID {
+		return false
+	}
+	var args map[string]json.RawMessage
+	if json.Unmarshal(call.Input, &args) != nil {
+		return false
+	}
+	for key := range args {
+		if key != "path" && key != "old_str" && key != "new_str" && key != "description" {
+			return false
+		}
+	}
+	var path string
+	if json.Unmarshal(args["path"], &path) != nil || len(path) < 3 ||
+		!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) ||
+		path[1:3] != ":\\" || strings.ContainsAny(path, "\r\n'`\x00") {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(result.Extra["content"], &blocks) != nil || len(blocks) != 1 || blocks[0].Type != "text" {
+		return false
+	}
+	return blocks[0].Text == fmt.Sprintf("%s is not an absolute path. Run `realpath '%s'` to get the absolute path, then view that.", path, path)
 }
 
 // Only completed literal echo statements (optionally after a failed cd to the

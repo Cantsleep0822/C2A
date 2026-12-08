@@ -98,9 +98,16 @@ type NativeWebGeneration struct {
 }
 
 type NativeLogMilestone struct {
-	Stage   string `json:"stage"`
-	AtMs    int64  `json:"at_ms"`
-	Attempt int    `json:"attempt,omitempty"`
+	Stage         string   `json:"stage"`
+	AtMs          int64    `json:"at_ms"`
+	Attempt       int      `json:"attempt,omitempty"`
+	Phase         string   `json:"phase,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	Status        int      `json:"status,omitempty"`
+	UpstreamError string   `json:"upstream_error,omitempty"`
+	Validation    []string `json:"validation,omitempty"`
+	Page          int      `json:"page,omitempty"`
+	Pages         int      `json:"pages,omitempty"`
 }
 
 func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {

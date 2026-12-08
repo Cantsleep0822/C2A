@@ -247,6 +247,7 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 		out.OmittedTools = annotated.omittedNativeTools()
 	}
 	out, err := m.readTurn(ctx, candidate, out, buffer, false, r.Observe)
+	s.toolCorrections = max(s.toolCorrections, candidate.toolCorrections)
 	if err != nil || ctx.Err() != nil || !nativeHasAnswer(out.Blocks) {
 		if out.managedToolRan || len(candidate.webCalls) != 0 || len(candidate.serverCalls) != 0 {
 			// B may already have performed hosted work. Keep its evidence

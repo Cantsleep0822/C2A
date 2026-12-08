@@ -218,7 +218,7 @@ func webNativeResultContent(content any) any {
 		if name, ok := block["file_name"].(string); ok && name != "" {
 			continue
 		}
-		name := "tool-result-image"
+		name := fmt.Sprintf("tool-result-image-%d", i+1)
 		source, _ := block["source"].(map[string]any)
 		switch source["media_type"] {
 		case "image/png":

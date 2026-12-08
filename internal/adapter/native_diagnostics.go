@@ -88,10 +88,15 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		trace.details.RecoveryCause = event.RecoveryCause
 		trace.details.RecoveryTaskKind = event.RecoveryTaskKind
 	}
-	const maxMilestones = 64
+	const maxMilestones = 192
+	if len(trace.details.Timeline) >= maxMilestones && (event.Stage == "candidate_unverified" || event.Stage == "recovery_blocked") {
+		trace.details.Timeline = trace.details.Timeline[:maxMilestones-1]
+	}
 	if len(trace.details.Timeline) < maxMilestones {
 		trace.details.Timeline = append(trace.details.Timeline, repository.NativeLogMilestone{
 			Stage: event.Stage, AtMs: at, Attempt: event.Attempt,
+			Phase: event.Phase, Reason: event.Reason, Status: event.Status,
+			UpstreamError: event.UpstreamError, Validation: slices.Clone(event.Validation), Page: event.Page, Pages: event.Pages,
 		})
 	}
 }

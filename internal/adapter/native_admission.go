@@ -17,6 +17,8 @@ const (
 	nativeRequestLimit = 4096
 	nativeRequestTTL   = 15 * time.Minute
 	nativeRetryWindow  = 90 * time.Second
+	nativeReplayLimit  = 1 << 20
+	nativeReplayBudget = 32 << 20
 )
 
 var nativeRequests = nativeRequestRegistry{entries: make(map[nativeRequestKey]*nativeRequestEntry)}
@@ -31,13 +33,23 @@ type nativeRequestEntry struct {
 	requestID, sessionID, cause string
 	causeStatus                 int
 	terminal                    *service.NativeError
+	replay                      []byte
+	done                        chan struct{}
 	expires                     time.Time // Zero while the request owns the admission.
 }
 
 type nativeRequestRegistry struct {
-	mu        sync.Mutex
-	entries   map[nativeRequestKey]*nativeRequestEntry
-	nextSweep time.Time
+	mu          sync.Mutex
+	entries     map[nativeRequestKey]*nativeRequestEntry
+	nextSweep   time.Time
+	replayBytes int
+}
+
+func (r *nativeRequestRegistry) remove(key nativeRequestKey) {
+	if entry := r.entries[key]; entry != nil {
+		r.replayBytes -= len(entry.replay)
+		delete(r.entries, key)
+	}
 }
 
 type nativeRequestAdmission struct {
@@ -134,14 +146,14 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 	if !now.Before(r.nextSweep) || len(r.entries) >= nativeRequestLimit {
 		for k, entry := range r.entries {
 			if !entry.expires.IsZero() && !now.Before(entry.expires) {
-				delete(r.entries, k)
+				r.remove(k)
 			}
 		}
 		r.nextSweep = now.Add(time.Minute)
 	}
 	if prior := r.entries[key]; prior != nil {
 		if !prior.expires.IsZero() && !now.Before(prior.expires) {
-			delete(r.entries, key)
+			r.remove(key)
 		} else {
 			failure := &service.NativeError{
 				Status: http.StatusUnprocessableEntity, NoRetry: true,
@@ -179,7 +191,7 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 	if len(r.entries) >= nativeRequestLimit {
 		return nil, nativeRequestEntry{}, &service.NativeError{Status: http.StatusServiceUnavailable, Code: "native_request_tracking_full", Message: "Native request tracking is temporarily full", RetryAfter: 15}
 	}
-	entry := &nativeRequestEntry{digest: digest, requestID: requestID}
+	entry := &nativeRequestEntry{digest: digest, requestID: requestID, done: make(chan struct{})}
 	r.entries[key] = entry
 	return &nativeRequestAdmission{registry: r, key: key, entry: entry}, nativeRequestEntry{}, nil
 }
@@ -194,14 +206,26 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	r := a.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !a.entry.expires.IsZero() || r.entries[a.key] != a.entry {
+		return
+	}
+	defer close(a.entry.done)
 	terminalFailure := failure != nil && failure.NoRetry && (failure.IsUpstreamQuota() || failure.IsPaused())
 	uncertain := failure != nil && (failure.Status == 499 || failure.Code == "native_completion_unconfirmed" || failure.Code == "native_session_failed")
 	if !ran || (failure != nil && a.entry.sessionID == "" && !uncertain && !terminalFailure) {
-		delete(r.entries, a.key)
+		r.remove(a.key)
 		return
 	}
 	if out.SessionID != "" {
 		a.entry.sessionID = out.SessionID
+	}
+	if failure == nil && out.StopReason == "tool_use" && len(a.entry.replay) == 0 {
+		copy := out
+		copy.Blocks = service.PublicNativeBlocks(out.Blocks)
+		if data, err := json.Marshal(copy); err == nil && len(data) <= nativeReplayLimit && r.replayBytes+len(data) <= nativeReplayBudget {
+			a.entry.replay = data
+			r.replayBytes += len(data)
+		}
 	}
 	ttl := nativeRetryWindow
 	if a.key.explicitID != "" || failure != nil || out.StopReason == "tool_use" {

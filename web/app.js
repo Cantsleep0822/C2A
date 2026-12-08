@@ -404,7 +404,7 @@ async function loadAccounts() {
     rerender();
     const capacity = data.native;
     if (capacity) {
-      $("#account-capacity").textContent = `活动生成 / 工具流 ${capacity.active_completions} · 等待工具结果 ${capacity.waiting_tools} · 每账号最多 ${capacity.max_per_account} 路 · 会话 ${capacity.sessions}/${capacity.max_sessions}`;
+      $("#account-capacity").textContent = `活动生成 / 工具流 ${capacity.active_completions} · 等待工具结果 ${capacity.waiting_tools} · 连接已关闭、等待迟到回执 ${capacity.waiting_receipts || 0}${capacity.stale_tool_waits ? ` · 等待超过 5 分钟 ${capacity.stale_tool_waits}` : ""} · 每账号最多 ${capacity.max_per_account} 路 · 会话 ${capacity.sessions}/${capacity.max_sessions}`;
       if (!ACCOUNTS.length) $("#account-capacity").textContent += " · 请先导入账号";
       const issues = (capacity.accounts || []).filter((a) => a.reason !== "ready");
       if (issues.length) $("#account-capacity").textContent += " · " + issues.map((a) => `${a.email}：${a.message}`).join("；");
@@ -974,6 +974,8 @@ function fmtLogDuration(ms) {
 const handoffStageTitles = {
   opening: "正在连接接手账号",
   reading_record: "等待接手账号读取恢复记录",
+  submitting_record: "正在提交恢复记录分页",
+  recovery_page_accepted: "当前分页已接收，等待读取后续分页",
   waiting_for_output: "恢复记录已接收，等待新输出",
   candidate_thinking: "候选模型正在思考",
   candidate_content: "正在校验候选输出",
@@ -1000,6 +1002,10 @@ const logTimelineStages = {
   recovery_start: "恢复证据已整理",
   opening: "开始连接候选会话",
   reading_record: "上游生成已确认，等待读取记录",
+  submitting_record: "正在提交恢复记录分页",
+  recovery_page_accepted: "恢复记录分页已接收",
+  unavailable_tool_corrected: "已回报不可用工具，请求上游纠正",
+  pending_read_response_replayed: "已补发尚待回执的原读取工具响应",
   waiting_for_output: "上游已接收恢复回执",
   candidate_thinking: "开始收到候选思考块",
   candidate_content: "开始收到候选正文或工具块",
@@ -1011,6 +1017,7 @@ const logTimelineStages = {
 const logRecoveryReasons = {
   recovery_disabled: "部署配置未启用证据续接",
   request_cancelled: "请求已取消或超时",
+  source_stop_unconfirmed: "无法确认原上游生成已停止",
   receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
   receipts_unavailable: "缺少已确认的工具回执",
   client_tool_pending: "仍有客户端工具等待回执",
@@ -1091,7 +1098,7 @@ function logNativeTimeline(log) {
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
     <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>相对请求开始</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
-      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}</span>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
     </li>`).join("")}</ol>
   </section>`;

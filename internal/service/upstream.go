@@ -90,6 +90,7 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 		}
 		if status == 400 {
 			if issues := utils.UpstreamValidationIssues(data); len(issues) > 0 {
+				failure.upstreamValidation = issues
 				failure.Message += "; validation=" + strings.Join(issues, ",")
 			}
 		}

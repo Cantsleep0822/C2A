@@ -116,6 +116,10 @@ type nativeSession struct {
 	pendingForkTools                          nativePendingToolHistory
 	quotaFailure                              *NativeError
 	closedPending                             bool
+	timeoutHistory                            []NativeBlock
+	pendingStopInFlight                       bool
+	nextPendingProbe                          time.Time
+	toolCorrections                           int
 }
 type nativePacket struct {
 	event nativeWireEvent
@@ -229,6 +233,7 @@ func (m *NativeManager) expire(now time.Time) {
 			default:
 			}
 			idle := now.Sub(s.last)
+			m.stopStalePending(s, now)
 			terminal := s.terminalToolPending && idle >= NativeTerminalToolWait
 			ttl := m.ttl
 			if len(s.pending) > 0 || s.paused {
@@ -1046,6 +1051,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
 			s.webHistory = nativeWebToolHistory{}
 			s.recoveryHistory = nil
+			s.timeoutHistory, s.toolCorrections = nil, 0
 			s.recoveryTask = m.recoveryTask(r)
 		}
 		if s.nextTools != nil {
@@ -1158,7 +1164,14 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 	seen := map[int]bool{}
 	ignored := map[string]bool{}
 	turnBytes := 0
+	turnLimit := 8 << 20
+	if s.quotaContextReader != nil {
+		// The recovery record is echoed by the upstream as tool-result data.
+		// Its separately bounded pages must not consume the answer budget.
+		turnLimit += nativeQuotaContextLimit + nativeRecoveryMediaLimit + (1 << 20)
+	}
 	managedCalls := 0
+	toolCorrections := 0
 	out.Metadata = map[string]json.RawMessage{}
 	for key, value := range s.metadata {
 		out.Metadata[key] = value
@@ -1192,8 +1205,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				firstEvent = false
 			}
 			turnBytes += packet.size
-			if turnBytes > 8<<20 {
-				return out, nativeProtocolError("turn exceeded 8 MiB")
+			if turnBytes > turnLimit {
+				return out, nativeProtocolError("turn exceeded its bounded content limit")
 			}
 			switch e.Type {
 			case "error":
@@ -1246,7 +1259,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
-					if s.quotaContextActive && !s.acceptsQuotaContextTool(b) {
+					correction := s.unavailableTool(b)
+					if correction {
+						b.WebInternal = true
+					}
+					if s.quotaContextActive && !correction && !s.acceptsQuotaContextTool(b) {
 						return out.rejectTool(b, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools"))
 					}
 					if b.ID == "" {
@@ -1259,7 +1276,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if b.Name == "" {
 						return out.rejectTool(b, nativeProtocolError("tool call is missing its name"))
 					}
-					known, client := false, false
+					known, client := correction, false
 					for _, tool := range s.tools {
 						if tool["name"] == b.Name {
 							known = true
@@ -1385,6 +1402,20 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if len(b.Input) == 0 {
 						b.Input = json.RawMessage(`{}`)
 					}
+					if b.WebInternal && s.unavailableTool(*b) {
+						if len(indexes) != 1 || i != len(out.Blocks)-1 {
+							return out, nativeProtocolError("unavailable_tool overlapped another content block")
+						}
+						toolCorrections++
+						if err := s.correctUnavailableTool(ctx, *b, toolCorrections, observe); err != nil {
+							return out, err
+						}
+						out.Blocks = out.Blocks[:i]
+						delete(indexes, e.Index)
+						delete(partial, i)
+						s.closedBlocks[e.Index] = "tool_use"
+						continue
+					}
 					if err := validateNativeToolArguments(b, s.freeform); err != nil {
 						b.ToolBlocked = true
 						return out, err
@@ -1403,7 +1434,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 							return out, nativeProtocolError("tool call completed with unfinished content blocks")
 						}
 						s.pending[b.ID] = true
-						if m.forkPolicy.enabled && (m.forkPending != nil || m.forkBackend != nil) && len(b.Input) <= 1<<20 {
+						if len(b.Input) <= 1<<20 {
 							s.pendingCalls = map[string]NativeBlock{b.ID: *b}
 						}
 						s.terminalToolPending = nativeTerminalClientTool(b.Name, s.tools, s.system)
@@ -1429,7 +1460,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				delete(indexes, e.Index)
 				delete(partial, i)
 				if b.Type == "mcp_tool_use" {
-					managedCalls++
+					if b.InternalName != nativeQuotaContextTool || s.quotaContextReader == nil {
+						managedCalls++
+					}
 					if managedCalls > 16 {
 						return out, nativeError(502, "mcp_call_limit", "Remote MCP call limit reached for this turn")
 					}
@@ -1438,6 +1471,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					out.toolResultAccepted = false
 					content, isError, callErr := handler.Call(ctx, b.Input)
 					if callErr != nil {
+						if b.InternalName == nativeQuotaContextTool && s.quotaContextReader != nil {
+							return out, nativeProtocolError("recovery record cursor or page sequence invalid")
+						}
 						content = []map[string]any{{"type": "text", "text": "Remote MCP tool failed"}}
 						isError = true
 					}
@@ -1449,6 +1485,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						submitErr = s.backend.Submit(ctx, receipt)
 						if submitErr == nil && s.quotaContextReader.read {
 							s.quotaContextReader.report("waiting_for_output")
+						} else if submitErr == nil {
+							s.quotaContextReader.report("recovery_page_accepted")
 						}
 					} else {
 						submitErr = m.submitNativeReceipt(ctx, s, receipt, *b)

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,6 +27,8 @@ type nativeQuotaContextReader struct {
 	evidence        []byte
 	media           []map[string]any
 	calls           int
+	pages           [][]map[string]any
+	phase           string
 	read            bool
 	progress        func(string)
 	observe         NativeObserver
@@ -36,10 +39,11 @@ type nativeQuotaContextReader struct {
 }
 
 func (t *nativeQuotaContextReader) report(stage string) {
+	t.phase = stage
 	if stage == "waiting_for_output" {
 		t.receiptAccepted = true
 	}
-	t.observe.record(NativeObservation{Stage: stage, Attempt: t.attempt})
+	t.observe.record(NativeObservation{Stage: stage, Attempt: t.attempt, Page: t.calls, Pages: len(t.pages)})
 	if t.progress != nil {
 		t.progress(stage)
 	}
@@ -69,13 +73,20 @@ func (t *nativeQuotaContextReader) ToolName() string   { return nativeQuotaConte
 func (t *nativeQuotaContextReader) Call(ctx context.Context, input json.RawMessage) (any, bool, error) {
 	t.calls++
 	var args map[string]json.RawMessage
-	if ctx.Err() != nil || t.calls != 1 || json.Unmarshal(input, &args) != nil || args == nil || len(args) != 0 {
+	if t.pages == nil {
+		t.pages = nativeRecoveryPages(t.evidence, t.media)
+	}
+	if ctx.Err() != nil || t.calls > len(t.pages) || json.Unmarshal(input, &args) != nil || args == nil {
 		return nil, true, errors.New("invalid recovery record read")
 	}
-	t.read = true
-	content := make([]map[string]any, 0, 1+len(t.media))
-	content = append(content, map[string]any{"type": "text", "text": string(t.evidence)})
-	return append(content, t.media...), false, nil
+	var cursor string
+	if t.calls == 1 && len(args) != 0 || t.calls > 1 &&
+		(len(args) != 1 || json.Unmarshal(args["cursor"], &cursor) != nil || cursor != strconv.Itoa(t.calls)) {
+		return nil, true, errors.New("invalid recovery record cursor")
+	}
+	t.read = t.calls == len(t.pages)
+	t.report("submitting_record")
+	return t.pages[t.calls-1], false, nil
 }
 
 // Pass the current authenticated request's available history as data. Do not
@@ -170,8 +181,9 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 		"verified_source_messages": s.recoveryHistory,
 		"receipts":                 receipts, "automatically_replayable": false,
 		"source_web_tools": s.webHistory.Records, "source_web_sandbox_transferred": false,
-		"observed_output_blocks_may_be_incomplete": original.Blocks,
-		"unfinished_output_indexes":                original.unfinishedOutput, "resume_text_anchor": anchor,
+		"expired_receiver_tail_never_delivered_to_client": s.timeoutHistory,
+		"observed_output_blocks_may_be_incomplete":        original.Blocks,
+		"unfinished_output_indexes":                       original.unfinishedOutput, "resume_text_anchor": anchor,
 	})
 	if err != nil {
 		return nil, nil, err.Error()
@@ -290,8 +302,8 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		return original, false
 	}
 	tools := []map[string]any{{
-		"name": nativeQuotaContextTool, "description": "Read the original task and the receipts for tools that have already run.",
-		"input_schema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+		"name": nativeQuotaContextTool, "description": "Read the original task and completed tool receipts. First call with an empty object; follow each returned cursor until all pages are read before using other tools.",
+		"input_schema": map[string]any{"type": "object", "properties": map[string]any{"cursor": map[string]any{"type": "string"}}, "additionalProperties": false},
 	}}
 	var omitted []string
 	for _, tool := range s.tools {
@@ -407,6 +419,9 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			Text:   nativeQuotaContextPrompt, Tools: tools,
 			Managed: candidate.managed, Freeform: s.freeform, Thinking: s.thinking, Observe: observe}
 		turn, err := m.readQuotaContextCandidate(ctx, candidate, request, reader, anchor)
+		// Failed candidates consumed correction attempts too. Switching the
+		// account must not reset this logical completion's bounded budget.
+		s.toolCorrections = max(s.toolCorrections, candidate.toolCorrections)
 		if err == nil && ctx.Err() == nil {
 			turn.HandoffMs = max(1, time.Since(started).Milliseconds())
 			turn.QuotaSourceAccount, turn.QuotaSourceConversationID, turn.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
@@ -432,15 +447,19 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			emitNativeQuotaContext(turn, original, emit)
 			return turn, true
 		}
-		observe.record(NativeObservation{Stage: "candidate_unverified", Attempt: attempts})
 		var failure *NativeError
 		reason = "candidate_unconfirmed"
+		diagnostic := NativeObservation{Stage: "candidate_unverified", Attempt: attempts, Phase: reader.phase, Page: reader.calls, Pages: len(reader.pages)}
 		if errors.As(err, &failure) {
 			reason = failure.Code
+			diagnostic.Status, diagnostic.UpstreamError = failure.Status, failure.upstreamLabel
+			diagnostic.Validation = failure.upstreamValidation
 			if failure.IsUpstreamQuota() {
 				m.cooldownAfter(candidate, failure)
 			}
 		}
+		diagnostic.Reason = reason
+		observe.record(diagnostic)
 		m.drop(candidate)
 	}
 	if ctx.Err() != nil {
@@ -470,7 +489,7 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	if err != nil {
 		return turn, err
 	}
-	if !reader.read || reader.calls != 1 || !turn.toolResultAccepted || !s.parentKnown || nativeHasContainer(turn.Metadata["container"]) {
+	if !reader.read || !reader.receiptAccepted || reader.calls != len(reader.pages) || !turn.toolResultAccepted || !s.parentKnown || nativeHasContainer(turn.Metadata["container"]) {
 		return turn, nativeProtocolError("recovery account did not complete a turn after acknowledging the record")
 	}
 	if turn.StopReason != "tool_use" && turn.StopReason != "end_turn" {
@@ -478,9 +497,11 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	}
 	var answers []NativeBlock
 	afterRead := false
+	readResults := 0
 	for _, block := range turn.Blocks {
 		if block.Type == "mcp_tool_result" {
-			afterRead = true
+			readResults++
+			afterRead = readResults == reader.calls
 		}
 		if !afterRead || block.WebInternal {
 			continue

@@ -124,6 +124,23 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	// stream. Only streams and explicit idempotency keys create entries.
 	lookupOnly := !stream && key.explicitID == ""
 	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started, lookupOnly)
+	var admissionFailure *service.NativeError
+	if errors.As(err, &admissionFailure) && admissionFailure.Code == "native_request_in_progress" && original.done != nil {
+		// A proxy can retry a broken socket before the original response has
+		// finished. Join its outcome briefly; never open a second generation.
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case <-original.done:
+			_, original, err = nativeRequests.admit(key, digest, c.GetString("request_id"), time.Now(), true)
+			if err == nil {
+				err = admissionFailure
+			}
+		case <-c.Request.Context().Done():
+			err = cancelledNativeStream()
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
 	if err != nil {
 		if original.requestID != "" {
 			c.Set("native_original_request_id", original.requestID)
@@ -131,6 +148,11 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 		if original.sessionID != "" {
 			c.Header("X-Native-Session-ID", original.sessionID)
+		}
+		var priorFailure *service.NativeError
+		if errors.As(err, &priorFailure) && priorFailure.Code == "native_request_already_processed" &&
+			serveNativeReplay(c, raw, endpoint, model, stream, includeUsage, original, started) {
+			return
 		}
 		nativeAPIError(c, err)
 		return
@@ -284,13 +306,23 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	ran = true
 	if stream {
 		out, err = runNativeWithHeartbeat(ctx, r, emit, func() {
+			if wire == nil && endpoint == "chat/completions" {
+				startOutput()
+			}
 			if wire != nil {
 				heartbeat = wire.sseWriter
 			} else if heartbeat == nil {
 				heartbeat = newSSE(c)
 				heartbeat.writeTimeout = nativeStreamWriteTimeout
 			}
-			heartbeat.frame(": ping\n\n")
+			switch endpoint {
+			case "messages":
+				heartbeat.event("ping", gin.H{"type": "ping"})
+			case "chat/completions":
+				wire.chat.send(gin.H{}, nil)
+			default:
+				heartbeat.frame(": ping\n\n")
+			}
 			if heartbeat.err != nil {
 				cancel()
 			}
@@ -485,6 +517,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.FirstSummaryMs, entry.LastSummaryMs, entry.SummaryUpdates = progress.FirstSummaryMs, progress.LastSummaryMs, progress.SummaryUpdates
 	}
 	entry.RequestID = requestID
+	entry.OriginalRequestID = c.GetString("native_original_request_id")
 	entry.NativeSessionID, entry.ConversationID, entry.StopReason = out.SessionID, out.ConversationID, out.StopReason
 	entry.ContinuationMode = out.ContinuationMode
 	entry.ContinuationPhase = out.ContinuationPhase
@@ -559,6 +592,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
 	repository.InsertAPILog(entry)
+	if c.GetBool("native_response_replayed") {
+		return
+	}
 	if saveErr := repository.InsertUsage(repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u}); saveErr != nil {
 		slog.Error("[用量统计] 数据库写入失败", "request_id", c.GetString("request_id"))
 	}

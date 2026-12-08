@@ -50,6 +50,9 @@ func AdminAuth() gin.HandlerFunc {
 			credential = RequestCredential(c.Request)
 		}
 		if AdminCredentialValid(credential) {
+			if bearerToken(c.GetHeader("Authorization")) != "" {
+				SetAuthCookie(c, credential)
+			}
 			c.Next()
 			return
 		}
