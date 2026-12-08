@@ -19,6 +19,7 @@ type NativeRequest struct {
 	OriginalRequest                                 json.RawMessage               `json:"-"`
 	Observe                                         NativeObserver                `json:"-"`
 	OutputLimit                                     *repository.NativeOutputLimit `json:"-"`
+	RequestKind                                     string                        `json:"-"`
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool

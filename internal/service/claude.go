@@ -72,6 +72,12 @@ func newClaudeAI(sessionKey, proxy, identity string, timeoutSeconds int, orgUUID
 }
 
 func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp.Request, error) {
+	return claudeAI.requestWithContext(claudeAI.requestContext, method, target, body)
+}
+
+// Explicit-context reads may run alongside a completion upload. They must not
+// read requestContext, which belongs to the session's foreground setup path.
+func (claudeAI *ClaudeAI) requestWithContext(ctx context.Context, method, target string, body io.Reader) (*fhttp.Request, error) {
 	if claudeAI.initErr != nil {
 		return nil, fmt.Errorf("invalid upstream client/proxy configuration")
 	}
@@ -82,8 +88,8 @@ func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp
 	for key, value := range claudeAI.headers {
 		req.Header.Set(key, value)
 	}
-	if claudeAI.requestContext != nil {
-		req = req.WithContext(claudeAI.requestContext)
+	if ctx != nil {
+		req = req.WithContext(ctx)
 	}
 	return req, nil
 }

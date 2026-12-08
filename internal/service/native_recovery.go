@@ -151,10 +151,11 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	} else if phase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
 		delivery = "not_applicable"
 	}
+	requestJSON, requestErr := s.recoveryRequestJSON()
 	evidence := map[string]any{
 		"receipts": s.receipts, "receipts_truncated": s.receiptsTruncated,
 		"source_web_tools": s.webHistory, "source_web_sandbox_transferred": false,
-		"original_request": s.recoveryRequest, "original_request_omitted": s.recoveryRequestOmitted,
+		"original_request": requestJSON, "original_request_omitted": requestErr != nil,
 		"verified_source_messages":                        s.recoveryHistory,
 		"expired_receiver_tail_never_delivered_to_client": s.timeoutHistory,
 		"recovery_blocked_reason":                         cause.RecoveryBlockedReason,
@@ -223,6 +224,8 @@ func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError)
 	}
 	copy.webHistory = s.webHistory
 	copy.recoveryHistory = s.recoveryHistory
+	copy.recoveryRequestPacked = s.recoveryRequestPacked
+	copy.timeoutHistory = append([]NativeBlock(nil), s.timeoutHistory...)
 	copy.webHistory.Records = append([]nativeWebToolRecord(nil), s.webHistory.Records...)
 	for id, value := range s.pendingCalls {
 		copy.pendingCalls[id] = value

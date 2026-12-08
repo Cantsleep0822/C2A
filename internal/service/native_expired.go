@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strconv"
 	"time"
 
 	"claude2api/internal/repository"
@@ -46,8 +47,9 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 
 // Verify the original receiver's timeout and any subsequent client calls that
 // never crossed this gateway. Stopping the completion can leave its last such
-// call unanswered. No real result, first-party action or final answer is safe
-// to discard. The caller's actual receipt remains the only executed result.
+// call unanswered. No real result or first-party action is safe to discard.
+// Keep timeout commentary and final text in the record too; neither is the
+// missing client receipt. The caller's receipt is the only executed result.
 func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, bool) {
 	if snapshot == nil {
 		return nil, false
@@ -61,7 +63,8 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 	_ = json.Unmarshal(last.Fields["sender"], &sender)
 	_ = json.Unmarshal(last.Fields["stop_reason"], &stop)
 	var content []NativeBlock
-	if sender != "assistant" || stop != "user_canceled" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
+	terminal := stop == "user_canceled" || stop == "end_turn" || stop == "tool_use_limit" || stop == "usage_limit"
+	if sender != "assistant" || !terminal || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
 		return nil, false
 	}
 	start := -1
@@ -116,8 +119,10 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 			return nil, false
 		}
 	}
-	lastType := content[len(content)-1].Type
-	if !originalTimedOut || (lastType != "tool_result" && lastType != "tool_use") {
+	// A scoped stop can land while the model is explaining its timeout, before
+	// it starts its next call. Keep that text in the evidence rather than
+	// rejecting a verified expired receiver just because text is the last block.
+	if !originalTimedOut {
 		return nil, false
 	}
 	return content[start:], true
@@ -249,14 +254,15 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 			case "text", "thinking", "redacted_thinking":
 			case "tool_use":
 				web := block.Field("tool_origin") == "first_party"
-				if role != "assistant" || (!web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
+				internalRead := s.historicalRecoveryRead(*block)
+				if role != "assistant" || (!web && !internalRead && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
 					return errors.New("source_state_not_portable")
 				}
 				if _, duplicate := seen[block.ID]; duplicate {
 					return errors.New("source_history_incomplete")
 				}
 				seen[block.ID], pending[block.ID] = struct{}{}, *block
-				if !web {
+				if !web && !internalRead {
 					_ = checker.admitToolAction(&actions, *block, false)
 				}
 			case "tool_result":
@@ -302,4 +308,26 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	}
 	maps.Copy(s.contextToolIDs, seen)
 	return nil
+}
+
+// Only gateway-recorded, acknowledged read IDs qualify. A model choosing the
+// same tool name, or a caller supplying a lookalike, grants no such provenance.
+func (s *nativeSession) historicalRecoveryRead(block NativeBlock) bool {
+	if _, known := s.recoveryReadIDs[block.ID]; !known || block.Name != nativeQuotaContextTool ||
+		block.Type != "tool_use" || block.Field("tool_origin") == "first_party" {
+		return false
+	}
+	var args map[string]json.RawMessage
+	if json.Unmarshal(block.Input, &args) != nil || args == nil {
+		return false
+	}
+	if len(args) == 0 {
+		return true
+	}
+	var cursor string
+	if len(args) != 1 || json.Unmarshal(args["cursor"], &cursor) != nil {
+		return false
+	}
+	n, err := strconv.Atoi(cursor)
+	return err == nil && n >= 2 && n <= 128 && strconv.Itoa(n) == cursor
 }

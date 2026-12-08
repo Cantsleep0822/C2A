@@ -23,6 +23,9 @@ type NativeContinuation struct {
 	HasTools            bool
 	HasSystem           bool
 	ProtectedAfterQuota bool
+	// IDs of this gateway's acknowledged internal record reads, not executable
+	// client tools. Persist provenance so a later quota migration can verify it.
+	RecoveryReadIDs []string `gorm:"type:text;serializer:json"`
 }
 
 func LoadNativeContinuation(parent context.Context, owner, sessionID, callID string) (*NativeContinuation, error) {

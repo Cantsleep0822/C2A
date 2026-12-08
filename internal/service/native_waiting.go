@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"time"
 )
 
@@ -30,20 +31,30 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 	}
 	s.pendingStopInFlight = true
 	s.nextPendingProbe = now.Add(time.Minute)
+	// The snapshot is read-only and can be slow. Don't hold the live session's
+	// lock across that GET: a real receipt may arrive while it is in progress.
+	probe := &nativeSession{backend: s.backend, parent: s.parent, parentKnown: s.parentKnown,
+		pending: maps.Clone(s.pending), pendingCalls: maps.Clone(s.pendingCalls)}
+	last := s.last
 	m.cleanup.Add(1)
 	go func() {
 		defer m.cleanup.Done()
+		// Read-only evidence and the stop each have their own bounded budget.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		snapshot, snapshotErr := readNativeRecoverySnapshot(ctx, probe)
+		cancel()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		defer func() { s.pendingStopInFlight = false }()
-		if s.closed || s.closedPending || len(s.pending) == 0 || time.Since(s.last) < nativePendingQuiesceAfter {
+		if s.closed || s.closedPending || s.backend != probe.backend || s.parent != probe.parent ||
+			!s.last.Equal(last) || len(s.pending) == 0 || time.Since(s.last) < nativePendingQuiesceAfter {
 			return
 		}
-		// Read-only evidence and the stop each have their own bounded budget.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		snapshot, snapshotErr := readNativeRecoverySnapshot(ctx, s)
-		cancel()
-		if snapshotErr != nil || !s.pendingReceiverTimedOut(snapshot) {
+		if snapshotErr != nil {
+			slog.Warn("[native] stale receiver snapshot unconfirmed", "session", s.id, "reason", snapshotErr.Error())
+			return
+		}
+		if !probe.pendingReceiverTimedOut(snapshot) {
 			return
 		}
 		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
@@ -139,7 +150,7 @@ func (s *nativeSession) transportReplayRead(block NativeBlock) bool {
 		for _, key := range []string{"-A", "-B", "-C", "context", "head_limit", "offset"} {
 			allowed[key] = "number"
 		}
-		for _, key := range []string{"-n", "-i", "multiline"} {
+		for _, key := range []string{"-n", "-i", "-o", "multiline"} {
 			allowed[key] = "boolean"
 		}
 	}
@@ -148,6 +159,9 @@ func (s *nativeSession) transportReplayRead(block NativeBlock) bool {
 			continue
 		}
 		schema, _ := tool["input_schema"].(map[string]any)
+		if descriptor, ok := tool["custom"].(map[string]any); schema == nil && ok {
+			schema, _ = descriptor["input_schema"].(map[string]any)
+		}
 		if schema["type"] != "object" || schema["additionalProperties"] != false || !sameJSON(schema["required"], []string{"pattern"}) {
 			return false
 		}

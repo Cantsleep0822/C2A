@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +13,7 @@ func nativeCandidate(source *nativeSession, account string) *nativeSession {
 		id: uuid.NewString(), owner: source.owner, account: account, model: source.model,
 		reserved: true, pending: map[string]bool{}, closedBlocks: map[int]string{}, serverCalls: map[string]string{},
 		toolCorrections: source.toolCorrections,
+		recoveryReadIDs: maps.Clone(source.recoveryReadIDs),
 	}
 }
 
@@ -79,6 +81,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending
 	s.pendingForkTools, s.quotaContextActive = candidate.pendingForkTools, candidate.quotaContextActive
 	s.contextToolIDs = candidate.contextToolIDs
+	s.recoveryReadIDs = candidate.recoveryReadIDs
 	s.toolCorrections = max(s.toolCorrections, candidate.toolCorrections)
 	if candidate.lastClientCall != "" {
 		s.lastClientCall = candidate.lastClientCall

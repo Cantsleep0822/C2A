@@ -105,12 +105,14 @@ type nativeSession struct {
 	receiptToolBytes                          int
 	receiptsTruncated                         bool
 	recoveryRequest                           json.RawMessage
+	recoveryRequestPacked                     []byte
 	recoveryRequestOmitted                    bool
 	recoveryTask                              string
 	recoveryHistory                           []json.RawMessage
 	quotaContextActive                        bool
 	quotaContextReader                        *nativeQuotaContextReader
 	contextToolIDs                            map[string]struct{}
+	recoveryReadIDs                           map[string]struct{}
 	recoveryConversation                      string
 	pendingCalls                              map[string]NativeBlock
 	pendingForkTools                          nativePendingToolHistory
@@ -698,12 +700,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	submissionAttempted := false
 	readingTurn := false
 	if m.forkBackend != nil && m.forkPolicy.enabled {
-		s.recoveryRequestOmitted = len(r.OriginalRequest) > nativeRecoveryRequestLimit
-		if !s.recoveryRequestOmitted {
-			s.recoveryRequest = r.OriginalRequest
-		} else {
-			s.recoveryRequest = nil
-		}
+		s.keepRecoveryRequest(r.OriginalRequest)
 	}
 	defer func() {
 		s.last = time.Now()
@@ -1097,6 +1094,7 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 		m.drop(s)
 	} else if s.events == nil && len(s.pending) == 0 {
 		s.receipts, s.recoveryRequest, s.pendingCalls = nil, nil, nil
+		s.recoveryRequestPacked = nil
 		s.receiptBytes, s.receiptToolBytes = 0, 0
 		s.recoveryTask = ""
 		s.recoveryHistory = nil
@@ -1148,18 +1146,26 @@ func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, erro
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool, observe NativeObserver) (out NativeTurn, err error) {
 	out = initial
 	indexes := map[int]int{}
+	partial := map[int]*strings.Builder{}
 	defer func() {
 		var failure *NativeError
-		if len(indexes) == 0 || !errors.As(err, &failure) || !failure.IsUpstreamQuota() {
+		if len(indexes) == 0 || !errors.As(err, &failure) || (!failure.IsUpstreamQuota() && failure.Code != "native_output_exhausted") {
 			return
 		}
 		for _, index := range indexes {
 			out.unfinishedOutput = append(out.unfinishedOutput, index)
+			block := &out.Blocks[index]
+			if failure.Code == "native_output_exhausted" && block.Type == "tool_use" && !block.WebInternal {
+				fragment := string(block.Input)
+				if input := partial[index]; input != nil && input.Len() > 0 {
+					fragment = input.String()
+				}
+				markNativePartialTool(block, fragment)
+			}
 		}
 		slices.Sort(out.unfinishedOutput)
 	}()
 	completed := map[int]int{}
-	partial := map[int]*strings.Builder{}
 	skipped := map[int]bool{}
 	seen := map[int]bool{}
 	ignored := map[string]bool{}
@@ -1402,6 +1408,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if len(b.Input) == 0 {
 						b.Input = json.RawMessage(`{}`)
 					}
+					if b.Type == "tool_use" && !b.WebInternal && b.Field("input_incomplete") == true {
+						// Await the explicit terminal reason; this is never a call
+						// that can be validated, dispatched or given a receipt.
+						continue
+					}
 					if b.WebInternal && s.unavailableTool(*b) {
 						if len(indexes) != 1 || i != len(out.Blocks)-1 {
 							return out, nativeProtocolError("unavailable_tool overlapped another content block")
@@ -1488,6 +1499,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						} else if submitErr == nil {
 							s.quotaContextReader.report("recovery_page_accepted")
 						}
+						if submitErr == nil {
+							if s.recoveryReadIDs == nil {
+								s.recoveryReadIDs = map[string]struct{}{}
+							}
+							s.recoveryReadIDs[b.ID] = struct{}{}
+						}
 					} else {
 						submitErr = m.submitNativeReceipt(ctx, s, receipt, *b)
 					}
@@ -1538,6 +1555,16 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, limit
 				}
 				if len(indexes) > 0 {
+					if out.StopReason != "max_tokens" {
+						// Some web streams omit the actual termination reason. Only
+						// this exceptional path reads the saved source message.
+						if saved, _ := s.savedStopReason(ctx); saved == "max_tokens" {
+							out.StopReason = saved
+						}
+					}
+					if out.StopReason == "max_tokens" {
+						return out, nativeOutputExhausted()
+					}
 					return out, nativeProtocolError("message stopped with unfinished blocks")
 				}
 				if out.StopReason == "" {
@@ -1552,8 +1579,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				s.closeStream()
 				emptyAnswer := !nativeHasAnswer(out.Blocks)
 				if out.StopReason == "max_tokens" && emptyAnswer {
-					return out, &NativeError{Status: 424, Code: "native_output_exhausted", NoRetry: true,
-						Message: "Claude.ai exhausted this completion's output budget without returning new answer text or a client tool. Reducing the API max_tokens value cannot extend the website completion"}
+					return out, nativeOutputExhausted()
 				}
 				missingSequence := out.StopSequence == nil || *out.StopSequence == ""
 				if (out.StopReason == "end_turn" && emptyAnswer) || (out.StopReason == "stop_sequence" && (emptyAnswer || missingSequence)) {
@@ -1592,7 +1618,7 @@ func (s *nativeSession) savedStopReason(ctx context.Context) (string, json.RawMe
 
 func nativeHasAnswer(blocks []NativeBlock) bool {
 	for _, b := range blocks {
-		if b.WebInternal {
+		if b.WebInternal || b.ToolBlocked {
 			continue
 		}
 		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {

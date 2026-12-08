@@ -986,6 +986,7 @@ const logRequestKinds = {
   permission_check: "Auto Mode 权限审查",
   session_title: "会话标题",
   workflow_agent: "Workflow 子代理",
+  activity_label: "子代理活动描述",
 };
 
 const logContinuationModes = {
@@ -996,7 +997,7 @@ const logContinuationModes = {
 
 const logTimelineStages = {
   quota_observed: "已观察到上游限额",
-  output_limit_observed: "上游输出上限耗尽且未返回内容",
+  output_limit_observed: "上游输出上限耗尽，开始核验续接",
   tool_timeout_verified: "已核实上游工具回执等待超时",
   native_fork_denied: "原生分叉权限不足，核验原会话证据",
   recovery_start: "恢复证据已整理",
@@ -1031,7 +1032,7 @@ const logRecoveryReasons = {
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
   recovery_task_unavailable: "缺少原任务内容",
-  recovery_request_limit: "原请求超过 8 MiB 保留上限",
+  recovery_request_limit: "原请求超过 16 MiB 或无损压缩后超过 8 MiB",
   recovery_receipts_limit: "工具回执超过 8 MiB 或 128 条保留上限",
   recovery_request_invalid: "原请求无法完整解析",
   recovery_tool_call_unavailable: "缺少完整工具调用参数",

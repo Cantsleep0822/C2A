@@ -45,11 +45,7 @@ func (m *NativeManager) PauseRejectedResults(r NativeRequest, cause *NativeError
 	failure := pauseNativeToolResult(cause)
 	out := NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: "tool_result_paused"}
 	preserveNativeSource(s.backend)
-	s.recoveryRequestOmitted = len(r.OriginalRequest) > nativeRecoveryRequestLimit
-	s.recoveryRequest = nil
-	if !s.recoveryRequestOmitted {
-		s.recoveryRequest = r.OriginalRequest
-	}
+	s.keepRecoveryRequest(r.OriginalRequest)
 	seen := make(map[string]bool, len(r.Results))
 	for _, result := range r.Results {
 		if !seen[result.ID] {

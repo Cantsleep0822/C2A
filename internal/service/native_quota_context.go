@@ -95,8 +95,9 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 	if s.recoveryTask == "" {
 		return nil, nil, "recovery_task_unavailable"
 	}
-	if s.recoveryRequestOmitted {
-		return nil, nil, "recovery_request_limit"
+	requestJSON, requestErr := s.recoveryRequestJSON()
+	if requestErr != nil {
+		return nil, nil, requestErr.Error()
 	}
 	if s.receiptsTruncated {
 		return nil, nil, "recovery_receipts_limit"
@@ -108,7 +109,7 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 		Messages json.RawMessage
 		Input    json.RawMessage
 	}
-	if len(s.recoveryRequest) != 0 && json.Unmarshal(s.recoveryRequest, &request) != nil {
+	if len(requestJSON) != 0 && json.Unmarshal(requestJSON, &request) != nil {
 		return nil, nil, "recovery_request_invalid"
 	}
 	type receipt struct {
@@ -138,7 +139,7 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 	}
 	for _, index := range original.unfinishedOutput {
 		block := original.Blocks[index]
-		if block.Type != "text" && block.Type != "thinking" {
+		if block.Type != "text" && block.Type != "thinking" && !nativeUndeliveredPartialTool(block) {
 			return nil, nil, "unfinished_tool_output"
 		}
 	}
@@ -161,6 +162,10 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 		}
 		switch block.Type {
 		case "text", "thinking", "redacted_thinking":
+		case "tool_use":
+			if !nativeUndeliveredPartialTool(block) {
+				return nil, nil, "unfinished_tool_output"
+			}
 		case "mcp_tool_use":
 			if !acceptedTools[block.ID] {
 				return nil, nil, "receipt_delivery_unconfirmed"
@@ -401,12 +406,24 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		}
 		reader.report("opening")
 		candidate := nativeCandidate(s, account)
+		candidate.recoveryReadIDs = nil // This candidate has a new conversation.
 		candidate.quotaContextActive, candidate.quotaContextReader = true, reader
 		candidate.system, candidate.tools, candidate.freeform = s.system, tools, s.freeform
 		candidate.managed = map[string]ManagedNativeTool{nativeQuotaContextTool: reader}
 		candidate.pendingForkTools = history
 		candidate.pendingForkTools.actions = maps.Clone(history.actions)
 		candidate.contextToolIDs = maps.Clone(s.contextToolIDs)
+		// Truncated calls were registered but never delivered. Reserve their
+		// identities in the candidate too; only a fresh, complete call is usable.
+		for _, index := range original.unfinishedOutput {
+			block := original.Blocks[index]
+			if nativeUndeliveredPartialTool(block) && block.ID != "" {
+				if candidate.contextToolIDs == nil {
+					candidate.contextToolIDs = map[string]struct{}{}
+				}
+				candidate.contextToolIDs[block.ID] = struct{}{}
+			}
+		}
 		copied := nativeCopiedToolIDs(s.backend)
 		if len(copied) != 0 {
 			if candidate.contextToolIDs == nil {
@@ -428,8 +445,8 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			turn.ContinuationPhase = cause.ContinuationPhase
 			turn.UpstreamQuotaObserved = original.UpstreamQuotaObserved
 			turn.OmittedTools = omitted
-			// The internal reader never becomes part of the caller's tool
-			// configuration or the public checkpoint. Its ID stays reserved.
+			// The reader never becomes an executable client tool. Only its
+			// acknowledged IDs are retained as private checkpoint provenance.
 			clear(candidate.serverCalls)
 			candidate.lastServerCall = ""
 			m.adoptNativeCandidate(s, candidate)
@@ -541,7 +558,9 @@ func emitNativeQuotaContext(turn, original NativeTurn, emit func(NativeEvent)) {
 	emit(NativeEvent{Type: "ready", SessionID: turn.SessionID, Account: turn.Account, ConversationID: turn.ConversationID,
 		OmittedTools: turn.OmittedTools, ContinuationMode: turn.ContinuationMode})
 	for _, index := range original.unfinishedOutput {
-		emit(NativeEvent{Type: "stop", Index: index, Block: turn.Blocks[index]})
+		if !turn.Blocks[index].ToolBlocked {
+			emit(NativeEvent{Type: "stop", Index: index, Block: turn.Blocks[index]})
+		}
 	}
 	for index := len(original.Blocks); index < len(turn.Blocks); index++ {
 		block := turn.Blocks[index]

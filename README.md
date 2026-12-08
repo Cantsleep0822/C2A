@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 `v1.3.20-native.22`。本次逐条复核 Ultracode 的 425 次调用，修复图片证据超限、空 `max_tokens`、上游工具等待超时和主会话分叉被拒后的续接缺口。恢复记录将图片去重后作为真实图片块提交；候选读取记录、通过工具防重与输出校验后才切换会话。普通成功请求不增加历史查询。已确认的工具回执不会重新提交，无法验证的状态明确暂停。源码已经完成本地回归；线上行为仍需重新部署验证。详见 [本次 425 条调用调查与修复](docs/FIXES_2026-12-07_ULTRACODE_425.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。容器内隧道配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
+当前版本为 `v1.3.22-native.24`。本次复核 Ultracode 的 846 条调用，修复活动描述请求误占工具会话、未交付工具被输出上限截断后的续接、Windows 路径校验变体、晚到回执和主会话再次换号时的恢复读取器识别。大请求无损压缩保存，原图和文字完整保留；普通请求不增加历史查询，模型和思考档位保持原配置。详见 [本次调查与修复](docs/FIXES_2026-12-08_ULTRACODE_846.md)、[更新记录](CHANGELOG.md) 和 [工具兼容范围](docs/NATIVE_TOOLS.md)。源码已经完成本地回归，线上需要重新部署验证。容器内隧道配置见 [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)。
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -35,7 +35,7 @@
 
 部署后导入账号并创建网关 API 密钥。使用 `/v1/models` 返回的模型 ID，在 API 客户端验证普通生成、结构化工具结果回传和 SSE 结束事件。[部署验收步骤](docs/DEPLOY_RENDER.md#7-先验证入口再验证模型和工具闭环)
 
-同一逻辑请求的每次提交可以沿用同一个 `Idempotency-Key`，新操作使用新键。重复命中返回 HTTP 422 和 `X-Native-Original-Request-ID`，可用时一并返回原生会话 ID。单进程在请求运行期间保留记录，结束后显式键、失败和工具交付保留 15 分钟，普通自动去重匹配保留 90 秒。Claude Code 流式请求可自动匹配同密钥、同端点和同请求内容，转发器保留会话头时也按该头隔离。
+同一逻辑请求的每次提交可以沿用同一个 `Idempotency-Key`，新操作使用新键。重复命中返回 HTTP 422 和 `X-Native-Original-Request-ID`，可用时一并返回原生会话 ID。单进程在请求运行期间保留记录，结束后显式键、失败和工具交付保留 15 分钟，普通自动去重匹配保留 90 秒。符合契约的 Read/Glob/Grep 原响应可在仍待首份回执时补发，缓存最多保留 60 分钟，单条 1 MiB、总量 32 MiB；已消费回执、写入与命令不会补发。Claude Code 流式请求可自动匹配同密钥、同端点和同请求内容，转发器保留会话头时也按该头隔离。
 
 ## 能力边界
 
@@ -49,8 +49,9 @@
 - 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
 - 每次 API 生成最多 20 分钟，待回执/暂停会话空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，并受上游自身等待期限约束。识别出的 Claude Code 结束工具在 45 秒无回执后由清理器停止生成。已完成回合释放生成名额；开启保留网页会话时，SQLite/Turso 保存续接位置。冷恢复时重新发送已使用的工具定义和 system 指令。主动 DELETE 会话会撤销续接绑定。
 - 生成前的额度或容量限制返回 429 和 `Retry-After`。不可恢复的工具/额度/空输出续接返回 424，已开始的 SSE 发送错误事件，均保留原始原因和 `retryable:false`。Claude Code 自动降级请求沿用原终止状态；显式幂等键重提保持 422。
-- 空 `max_tokens` 会尝试有证据的续接；已有部分答案的 `max_tokens` 保留截断语义。网页自身输出上限不会因客户端降低 `max_tokens` 而延长。
-- 图片恢复最多 32 张、8 MiB Base64 数据，去重后文本最多 4 MiB；原请求和当前完成轮次的回执分别最多 8 MiB。超限明确诊断，不静默删图或截断回执。`NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 禁用全部此类恢复。
+- 空 `max_tokens` 或尚未交付的客户端工具参数被 `max_tokens` 截断时，尝试有证据的续接；完整部分正文的 `max_tokens` 保留截断语义。残缺参数只作为历史诊断，候选必须生成新的完整调用。网页自身输出上限不会因客户端降低 `max_tokens` 而延长。
+- 图片恢复最多 32 张、8 MiB Base64 数据，去重后文本最多 4 MiB；原请求保留预算为 8 MiB，较大请求可无损压缩保存，解压上限 16 MiB。当前完成轮次的回执最多 8 MiB。超限明确诊断，不静默删图或截断回执。`NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 禁用全部此类恢复。
+- 精确识别的 Claude Code 子代理活动描述请求使用独立的无工具会话，保留原历史和图片作为只读上下文，不消费父会话回执。普通主请求、Workflow 工具定义、模型、思考档位及生成期限保持原配置。
 - Token 数是本地估算；图片按尺寸或有界默认值计数，不把 Base64 当文本。未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
 - `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 
