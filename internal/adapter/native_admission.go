@@ -14,12 +14,11 @@ import (
 )
 
 const (
-	nativeRequestLimit     = 4096
-	nativeRequestTTL       = 15 * time.Minute
-	nativeRetryWindow      = 90 * time.Second
-	nativeReplayLimit      = 1 << 20
-	nativeReplayBudget     = 32 << 20
-	nativePendingReplayTTL = 60 * time.Minute
+	nativeRequestLimit = 4096
+	nativeRequestTTL   = 15 * time.Minute
+	nativeRetryWindow  = 90 * time.Second
+	nativeReplayLimit  = 1 << 20
+	nativeReplayBudget = 32 << 20
 )
 
 var nativeRequests = nativeRequestRegistry{entries: make(map[nativeRequestKey]*nativeRequestEntry)}
@@ -220,7 +219,7 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	if out.SessionID != "" {
 		a.entry.sessionID = out.SessionID
 	}
-	if failure == nil && out.StopReason == "tool_use" && len(a.entry.replay) == 0 && nativeReadReplayCandidate(out) {
+	if failure == nil && out.StopReason == "tool_use" && len(a.entry.replay) == 0 {
 		copy := out
 		copy.Blocks = service.PublicNativeBlocks(out.Blocks)
 		if data, err := json.Marshal(copy); err == nil && len(data) <= nativeReplayLimit && r.replayBytes+len(data) <= nativeReplayBudget {
@@ -231,12 +230,6 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	ttl := nativeRetryWindow
 	if a.key.explicitID != "" || failure != nil || out.StopReason == "tool_use" {
 		ttl = nativeRequestTTL
-	}
-	if len(a.entry.replay) > 0 {
-		// A network outage may exceed 15 minutes. Keep the bounded read-only
-		// response for the pending session's lifetime; every delivery still
-		// verifies that its original calls have not received a receipt.
-		ttl = nativePendingReplayTTL
 	}
 	if failure != nil {
 		a.entry.cause, a.entry.causeStatus = failure.Code, failure.Status
@@ -253,18 +246,4 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 		}
 	}
 	a.entry.expires = now.Add(ttl)
-}
-
-func nativeReadReplayCandidate(out service.NativeTurn) bool {
-	found := false
-	for _, block := range out.Blocks {
-		if block.Type != "tool_use" || block.WebInternal || block.ToolBlocked {
-			continue
-		}
-		if block.Freeform || (block.Name != "Read" && block.Name != "Glob" && block.Name != "Grep") {
-			return false
-		}
-		found = true
-	}
-	return found
 }

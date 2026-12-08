@@ -239,10 +239,6 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		}
 	}
 	messages = conversation
-	if nativeActivityRequest(messages, claudeCode) {
-		err = prepareNativeActivity(&r, messages, images)
-		return r, err
-	}
 	if id := serverHistoryID(body, endpoint); id != "" && r.HistoryID == "" {
 		r.HistoryID = id
 		r.HasToolHistory = true

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"slices"
 	"time"
 
 	"claude2api/internal/config"
@@ -47,12 +46,6 @@ func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (
 		id: saved.SessionID, owner: saved.Owner, account: saved.Account, model: saved.Model, parent: saved.ParentID,
 		lastClientCall: saved.ClientCallID, lastServerCall: saved.ServerCallID,
 		pending: map[string]bool{}, serverCalls: map[string]string{}, completed: saved, restored: true, parentKnown: true, last: time.Now(),
-	}
-	if len(saved.RecoveryReadIDs) > 0 && len(saved.RecoveryReadIDs) <= 128 {
-		s.recoveryReadIDs = make(map[string]struct{}, len(saved.RecoveryReadIDs))
-		for _, id := range saved.RecoveryReadIDs {
-			s.recoveryReadIDs[id] = struct{}{}
-		}
 	}
 	if saved.ContainerID != "" {
 		container, _ := json.Marshal(map[string]string{"id": saved.ContainerID})
@@ -98,10 +91,6 @@ func (m *NativeManager) saveCompleted(ctx context.Context, s *nativeSession) {
 		HasTools: len(tools) > 0, HasSystem: s.system != "", EnabledSettings: settings, ContainerID: container.ID,
 		ProtectedAfterQuota: s.forkHeld,
 	}
-	for id := range s.recoveryReadIDs {
-		s.completed.RecoveryReadIDs = append(s.completed.RecoveryReadIDs, id)
-	}
-	slices.Sort(s.completed.RecoveryReadIDs)
 	if err := repository.SaveNativeContinuation(context.WithoutCancel(ctx), s.completed); err != nil {
 		slog.Warn("[native] completed continuation could not be saved", "session", s.id)
 	}

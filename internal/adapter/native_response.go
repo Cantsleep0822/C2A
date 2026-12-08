@@ -500,9 +500,6 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	}
 	diagnostics := timing.trace.snapshot()
 	diagnostics.RequestKind = nativeRequestKind(r.System)
-	if r.RequestKind != "" {
-		diagnostics.RequestKind = r.RequestKind
-	}
 	diagnostics.Effort, diagnostics.EffortField = r.Thinking.Effort, r.Thinking.EffortField
 	diagnostics.OutputLimit = r.OutputLimit
 	diagnostics.FirstClientMs = timing.firstClient

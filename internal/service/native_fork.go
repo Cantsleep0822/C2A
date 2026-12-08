@@ -254,7 +254,6 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 			// available and do not advertise the original turn for replay.
 			preserveNativeSource(candidate.backend)
 			candidate.recoveryRequest, candidate.recoveryRequestOmitted = s.recoveryRequest, s.recoveryRequestOmitted
-			candidate.recoveryRequestPacked = s.recoveryRequestPacked
 			evidenceCause := *cause
 			evidenceCause.QuotaPhase = nativeQuotaToolResultUnconfirmed
 			if out.toolResultAccepted {

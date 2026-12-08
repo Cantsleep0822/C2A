@@ -177,7 +177,7 @@ func nativeTerminalClientTool(name string, tools []map[string]any, system string
 func PublicNativeBlocks(blocks []NativeBlock) []NativeBlock {
 	out := make([]NativeBlock, 0, len(blocks))
 	for _, b := range blocks {
-		if !b.WebInternal && !b.ToolBlocked {
+		if !b.WebInternal {
 			if b.Extra != nil {
 				fields := make(map[string]json.RawMessage, len(b.Extra))
 				for key, value := range b.Extra {

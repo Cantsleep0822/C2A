@@ -1,7 +1,5 @@
 # 本地验证记录
 
-`native.24` 的 846 条调用调查、活动请求隔离、输出截断续接、完整回执恢复、无损大请求与检查点验证见 [本次记录](FIXES_2026-12-08_ULTRACODE_846.md)。
-
 `native.11` 的 Cloudflare Tunnel 进程、入口诊断、Windows/Linux 实际进程、竞态检测及构建验证见 [本次记录](FIXES_NATIVE_11.md)。
 
 `native.10` 的上游显示增量、完整工具交付、停止生成和入口 WAF 调查见 [修复记录](FIXES_NATIVE_10.md)。

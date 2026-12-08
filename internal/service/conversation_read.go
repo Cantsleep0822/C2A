@@ -47,7 +47,7 @@ func (client *ClaudeAI) fetchConversation(ctx context.Context, base, conversatio
 		base = claudeAIBaseURL
 	}
 	target := base + "/api/organizations/" + url.PathEscape(client.orgUUID) + "/chat_conversations/" + url.PathEscape(conversation) + "?tree=True&rendering_mode=messages&render_all_tools=true"
-	req, err := client.requestWithContext(ctx, fhttp.MethodGet, target, nil)
+	req, err := client.request(fhttp.MethodGet, target, nil)
 	if err != nil {
 		return err
 	}

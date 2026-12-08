@@ -132,7 +132,7 @@ func nativeWebPathRejected(call, result NativeBlock) bool {
 	var path string
 	if json.Unmarshal(args["path"], &path) != nil || len(path) < 3 ||
 		!((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) ||
-		path[1] != ':' || (path[2] != '\\' && path[2] != '/') || strings.ContainsAny(path, "\r\n'`\x00") {
+		path[1:3] != ":\\" || strings.ContainsAny(path, "\r\n'`\x00") {
 		return false
 	}
 	var blocks []struct {
@@ -142,17 +142,8 @@ func nativeWebPathRejected(call, result NativeBlock) bool {
 	if json.Unmarshal(result.Extra["content"], &blocks) != nil || len(blocks) != 1 || blocks[0].Type != "text" {
 		return false
 	}
-	quoted := "'" + path + "'"
-	if blocks[0].Text == fmt.Sprintf("%s is not an absolute path. Run `realpath %s` to get the absolute path, then view that.", path, quoted) {
-		return true
-	}
-	// The web validator shell-quotes backslashes/spaces, but leaves a plain
-	// forward-slash Windows path unquoted. Both failures precede any file I/O.
-	return nativeWebUnquotedPath.MatchString(path) && blocks[0].Text ==
-		fmt.Sprintf("%s is not an absolute path. Run `realpath %s` to get the absolute path, then view that.", path, path)
+	return blocks[0].Text == fmt.Sprintf("%s is not an absolute path. Run `realpath '%s'` to get the absolute path, then view that.", path, path)
 }
-
-var nativeWebUnquotedPath = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
 // Only completed literal echo statements (optionally after a failed cd to the
 // non-directory /dev/null) have no sandbox state. Substitutions and writes are
