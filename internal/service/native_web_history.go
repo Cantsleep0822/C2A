@@ -16,6 +16,22 @@ type nativeWebToolRecord struct {
 	Result *NativeBlock `json:"result,omitempty"`
 }
 
+// Retain the argument and result data without sending web display metadata
+// such as timestamps, progress updates or presentation fields to the model.
+func (r nativeWebToolRecord) evidence() nativeWebToolRecord {
+	call := NativeBlock{Type: r.Call.Type, ID: r.Call.ID, Name: r.Call.Name, Input: r.Call.Input}
+	if origin := r.Call.Extra["tool_origin"]; len(origin) > 0 {
+		call.Extra = map[string]json.RawMessage{"tool_origin": origin}
+	}
+	result := NativeBlock{Type: r.Result.Type, Name: r.Result.Name, Extra: make(map[string]json.RawMessage, 4)}
+	for _, key := range [...]string{"tool_use_id", "content", "is_error", "tool_origin"} {
+		if raw := r.Result.Extra[key]; len(raw) > 0 {
+			result.Extra[key] = raw
+		}
+	}
+	return nativeWebToolRecord{Call: call, Result: &result}
+}
+
 type nativeWebToolHistory struct {
 	Records   []nativeWebToolRecord `json:"records,omitempty"`
 	Truncated bool                  `json:"truncated,omitempty"`
@@ -74,33 +90,12 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 	paired := make(map[string]bool, len(h.Records))
 	for _, record := range h.Records {
 		call, result := record.Call, record.Result
-		if call.ID == "" || result == nil || call.ToolBlocked || result.Field("tool_use_id") != call.ID {
+		if call.ID == "" || result == nil || result.Field("tool_use_id") != call.ID ||
+			(result.Name != "" && result.Name != call.Name) || nativeWebIncomplete(call) || nativeWebIncomplete(*result) {
 			return "web_history_incomplete"
 		}
-		// A complete create_file contains all of its file bytes in the input.
-		// Other sandbox tools may depend on processes, files or opaque handles
-		// not represented in their results; do not infer portability from stop.
-		if nativeWebNoopRecord(call, *result) || nativeWebPathRejected(call, *result) {
-			paired[call.ID] = true
-			continue
-		}
-		var input map[string]json.RawMessage
-		if call.Name != "create_file" || json.Unmarshal(call.Input, &input) != nil || input == nil {
-			return "web_tool_state_not_portable"
-		}
-		for key := range input {
-			if key != "path" && key != "file_text" && key != "description" {
-				return "web_tool_state_not_portable"
-			}
-		}
-		var path string
-		var content *string
-		if json.Unmarshal(input["path"], &path) != nil || path == "" ||
-			json.Unmarshal(input["file_text"], &content) != nil || content == nil {
-			return "web_history_incomplete"
-		}
-		if !nativeWebTextResult(*result) {
-			return "web_tool_result_not_text"
+		if reason := nativeWebRecordReason(call, *result); reason != "" {
+			return reason
 		}
 		paired[call.ID] = true
 	}
@@ -108,6 +103,50 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		if !paired[id] {
 			return "web_history_incomplete"
 		}
+	}
+	return ""
+}
+
+func nativeWebIncomplete(block NativeBlock) bool {
+	return block.ToolBlocked || block.Field("cut_off") == true || block.Field("truncated") == true
+}
+
+var nativePublicSkillTextPath = regexp.MustCompile(`^/mnt/skills/public/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:md|txt)$`)
+
+func nativeWebRecordReason(call, result NativeBlock) string {
+	if nativeWebNoopRecord(call, result) || nativeWebPathRejected(call, result) {
+		return ""
+	}
+	// A complete create_file contains its text in the input. A view of a
+	// bundled public skill contributes only its captured read-only text.
+	var input map[string]json.RawMessage
+	if (call.Name != "create_file" && call.Name != "view") || json.Unmarshal(call.Input, &input) != nil || input == nil {
+		return "web_tool_state_not_portable"
+	}
+	for key := range input {
+		if key != "path" && key != "description" && (call.Name != "create_file" || key != "file_text") {
+			return "web_tool_state_not_portable"
+		}
+	}
+	var path string
+	if json.Unmarshal(input["path"], &path) != nil || path == "" {
+		return "web_history_incomplete"
+	}
+	if call.Name == "view" {
+		if call.Field("tool_origin") != "first_party" || result.Field("tool_origin") != "first_party" || !nativePublicSkillTextPath.MatchString(path) {
+			return "web_tool_state_not_portable"
+		}
+		if result.Field("is_error") != false {
+			return "web_history_incomplete"
+		}
+	} else {
+		var content *string
+		if json.Unmarshal(input["file_text"], &content) != nil || content == nil {
+			return "web_history_incomplete"
+		}
+	}
+	if !nativeWebTextResult(result) {
+		return "web_tool_result_not_text"
 	}
 	return ""
 }

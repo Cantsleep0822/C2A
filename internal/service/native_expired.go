@@ -301,12 +301,11 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 					return errors.New("source_history_incomplete")
 				}
 				seen[block.ID], pending[block.ID] = struct{}{}, *block
-				if pageRead {
+				if pageRead || web {
+					// Recovery pages and paired web records have their own evidence fields.
 					continue
 				}
-				if !web {
-					_ = checker.admitToolAction(&actions, *block, false)
-				}
+				_ = checker.admitToolAction(&actions, *block, false)
 			case "tool_result":
 				id, _ := block.Field("tool_use_id").(string)
 				call, exists := pending[id]
@@ -326,7 +325,9 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 					webHistory.keep(call)
 					webHistory.keep(*block)
 					webCalls[id] = true
-				} else if err := media.result(ctx, block); err != nil {
+					continue
+				}
+				if err := media.result(ctx, block); err != nil {
 					return err
 				}
 			default:

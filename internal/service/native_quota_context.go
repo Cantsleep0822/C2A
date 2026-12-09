@@ -30,6 +30,7 @@ type nativeQuotaContextReader struct {
 	pages           [][]map[string]any
 	phase           string
 	read            bool
+	answerStart     int
 	progress        func(string)
 	observe         NativeObserver
 	attempt         int
@@ -106,6 +107,12 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 	if reason := s.quotaWebHistoryReason(); reason != "" {
 		return nil, nil, reason
 	}
+	var webTools []nativeWebToolRecord
+	webIDs := make(map[string]bool, len(s.webHistory.Records))
+	for _, record := range s.webHistory.Records {
+		webIDs[record.Call.ID] = true
+		webTools = append(webTools, record.evidence())
+	}
 	var request nativeRecoveryConversation
 	if len(ingress) != 0 && json.Unmarshal(ingress, &request) != nil {
 		return nil, nil, "recovery_request_invalid"
@@ -135,25 +142,25 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 		receipts = append(receipts, receipt{NativeResult: r.NativeResult, ToolCall: r.ToolCall, Delivery: delivery.Delivery})
 		acceptedTools[r.ID] = true
 	}
-	for _, index := range original.unfinishedOutput {
-		block := original.Blocks[index]
-		if block.Type != "text" && block.Type != "thinking" {
-			return nil, nil, "unfinished_tool_output"
+	// Web results already live in source_web_tools. Keep their text once and
+	// update the unfinished indexes to refer to the filtered output.
+	observed := make([]NativeBlock, 0, len(original.Blocks))
+	var unfinished []int
+	remaining := original.unfinishedOutput
+	for index, block := range original.Blocks {
+		if len(remaining) > 0 && remaining[0] == index {
+			if block.Type != "text" && block.Type != "thinking" {
+				return nil, nil, "unfinished_tool_output"
+			}
+			unfinished = append(unfinished, len(observed))
+			remaining = remaining[1:]
 		}
-	}
-	for _, block := range original.Blocks {
 		if block.WebInternal {
-			// All web calls must have a complete captured pair. An unfinished
-			// web block was rejected above, even if it has a familiar name.
 			id := block.ID
 			if block.Type == "tool_result" {
 				id, _ = block.Field("tool_use_id").(string)
 			}
-			found := false
-			for _, record := range s.webHistory.Records {
-				found = found || record.Call.ID == id
-			}
-			if !found {
+			if !webIDs[id] {
 				return nil, nil, "web_history_incomplete"
 			}
 			continue
@@ -172,17 +179,19 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 		default:
 			return nil, nil, "unsupported_recovery_output"
 		}
+		observed = append(observed, block)
 	}
 	media := &nativeRecoveryMedia{}
+	// The candidate receives the active system instructions when it opens.
 	record, err := media.extract(map[string]any{
-		"task": s.recoveryTask, "instructions": s.system,
+		"task":     s.recoveryTask,
 		"messages": request.Messages, "input": request.Input,
 		"verified_source_messages": s.recoveryHistory,
 		"receipts":                 receipts, "automatically_replayable": false,
-		"source_web_tools": s.webHistory.Records, "source_web_sandbox_transferred": false,
+		"source_web_tools": webTools, "source_web_sandbox_transferred": false,
 		"expired_receiver_tail_never_delivered_to_client": s.timeoutHistory,
-		"observed_output_blocks_may_be_incomplete":        original.Blocks,
-		"unfinished_output_indexes":                       original.unfinishedOutput, "resume_text_anchor": anchor,
+		"observed_output_blocks_may_be_incomplete":        observed,
+		"unfinished_output_indexes":                       unfinished, "resume_text_anchor": anchor,
 	})
 	if err != nil {
 		return nil, nil, err.Error()
@@ -277,9 +286,6 @@ func (m *NativeManager) quotaContextBlockReason(ctx context.Context, s *nativeSe
 		return "server_tool_pending"
 	case nativeHasContainer(s.metadata["container"]):
 		return "container_not_transferable"
-	}
-	if reason := s.quotaWebHistoryReason(); reason != "" {
-		return reason
 	}
 	for id, name := range s.serverCalls {
 		if !s.webCalls[id] && s.managed[name] == nil {
@@ -489,14 +495,8 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 		return turn, nativeProtocolError("recovery account did not finish a usable turn")
 	}
 	var answers []NativeBlock
-	afterRead := false
-	readResults := 0
-	for _, block := range turn.Blocks {
-		if block.Type == "mcp_tool_result" {
-			readResults++
-			afterRead = readResults == reader.calls
-		}
-		if !afterRead || block.WebInternal {
+	for _, block := range turn.Blocks[reader.answerStart:] {
+		if block.WebInternal {
 			continue
 		}
 		if block.Type == "tool_use" {

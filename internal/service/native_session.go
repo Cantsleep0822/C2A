@@ -1292,6 +1292,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					s.closeStream()
 					return out, limit
 				}
+				if (!ok || errors.Is(packet.err, io.ErrUnexpectedEOF)) &&
+					(out.generationStarted || out.toolResultAccepted) && !s.nativeTurnHasAnswer(out.Blocks) {
+					if _, limit := m.checkNativeSavedStop(ctx, s, &out); limit != nil {
+						return out, limit
+					}
+				}
 			}
 			if !ok {
 				return out, nativeProtocolError("stream ended before message_stop")
@@ -1589,6 +1595,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						// result must never become a receipt from the user's tools.
 						submitErr = s.backend.Submit(ctx, receipt)
 						if submitErr == nil && s.quotaContextReader.read {
+							// The receipt itself is gateway context, not candidate output.
+							s.quotaContextReader.answerStart = len(out.Blocks) + 1
 							s.quotaContextReader.report("waiting_for_output")
 						} else if submitErr == nil {
 							s.quotaContextReader.report("recovery_page_accepted")
@@ -1642,11 +1650,26 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					s.closeStream()
 					return out, limit
 				}
-				if len(indexes) > 0 {
-					return out, nativeProtocolError("message stopped with unfinished blocks")
-				}
 				if out.StopReason == "" {
 					out.StopReason = "end_turn"
+				}
+				emptyAnswer := !s.nativeTurnHasAnswer(out.Blocks)
+				missingSequence := out.StopSequence == nil || *out.StopSequence == ""
+				unfinished := len(indexes) > 0 || len(s.serverPending) > 0
+				var saved string
+				if (out.StopReason == "end_turn" && (emptyAnswer || unfinished)) ||
+					(out.StopReason == "stop_sequence" && (emptyAnswer || unfinished || missingSequence)) ||
+					(out.StopReason == "max_tokens" && emptyAnswer) {
+					// These stops can obscure a recorded usage limit, including
+					// when the upstream never closed its last thinking block.
+					var limit *NativeError
+					saved, limit = m.checkNativeSavedStop(ctx, s, &out)
+					if limit != nil {
+						return out, limit
+					}
+				}
+				if len(indexes) > 0 {
+					return out, nativeProtocolError("message stopped with unfinished blocks")
 				}
 				if len(s.serverPending) > 0 && out.StopReason != "pause_turn" {
 					return out, nativeProtocolError("server tool completed without a result")
@@ -1655,26 +1678,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("upstream closed instead of waiting for a tool result")
 				}
 				s.closeStream()
-				emptyAnswer := !nativeHasAnswer(out.Blocks)
 				if out.StopReason == "max_tokens" && emptyAnswer {
 					return out, &NativeError{Status: 424, Code: "native_output_exhausted", NoRetry: true,
 						Message: "Claude.ai exhausted this completion's output budget without returning new answer text or a client tool. Reducing the API max_tokens value cannot extend the website completion"}
 				}
-				missingSequence := out.StopSequence == nil || *out.StopSequence == ""
-				if (out.StopReason == "end_turn" && emptyAnswer) || (out.StopReason == "stop_sequence" && (emptyAnswer || missingSequence)) {
-					// The web stream can report stop_sequence while the saved
-					// assistant message records the real reason, such as usage_limit.
-					saved, messageLimit := s.savedStopReason(ctx)
-					if len(messageLimit) > 0 {
-						m.quotas.observeMessageLimit(s.account, s.model, messageLimit, time.Now().UTC())
-					}
-					if limit := nativeStopError(saved); limit != nil {
-						out.StopReason = saved
-						return out, limit
-					}
-					if emptyAnswer && (out.StopReason != "stop_sequence" || missingSequence || (afterToolResult && saved != "stop_sequence")) {
-						return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content. Check the upstream conversation for details.")
-					}
+				if emptyAnswer && (out.StopReason == "end_turn" || out.StopReason == "stop_sequence" &&
+					(missingSequence || afterToolResult && saved != "stop_sequence")) {
+					return out, nativeError(502, "native_empty_response", "Claude.ai ended the turn without answer text or public tool content. Check the upstream conversation for details.")
 				}
 				s.paused = out.StopReason == "pause_turn"
 				return out, nil
@@ -1683,16 +1693,32 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 	}
 }
 
-func (s *nativeSession) savedStopReason(ctx context.Context) (string, json.RawMessage) {
+func (m *NativeManager) checkNativeSavedStop(ctx context.Context, s *nativeSession, out *NativeTurn) (string, *NativeError) {
 	reader, ok := s.backend.(interface {
 		savedStopReason(context.Context, string) (string, json.RawMessage)
 	})
-	if !ok || !s.parentKnown {
+	if !ok || !s.parentKnown || s.parent == "" || ctx.Err() != nil {
 		return "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	return reader.savedStopReason(ctx, s.parent)
+	saved, messageLimit := reader.savedStopReason(ctx, s.parent)
+	if len(messageLimit) > 0 {
+		m.quotas.observeMessageLimit(s.account, s.model, messageLimit, time.Now().UTC())
+	}
+	limit := nativeStopError(saved)
+	if limit != nil {
+		out.StopReason, out.StopSequence = saved, nil
+		s.closeStream()
+	}
+	return saved, limit
+}
+
+func (s *nativeSession) nativeTurnHasAnswer(blocks []NativeBlock) bool {
+	if reader := s.quotaContextReader; reader != nil {
+		return reader.receiptAccepted && nativeHasAnswer(blocks[reader.answerStart:])
+	}
+	return nativeHasAnswer(blocks)
 }
 
 func nativeHasAnswer(blocks []NativeBlock) bool {
@@ -1768,7 +1794,6 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 				return true
 			}
 			if bytes.Equal(trimmed, []byte("[DONE]")) {
-				send(nativePacket{err: nativeProtocolError("upstream stream ended before message_stop")})
 				return false
 			}
 			var event nativeWireEvent
