@@ -49,7 +49,7 @@ type AccountModel struct {
 	ContextWindow int    `json:"context_window"`
 }
 
-// AccountUsage 保存最近一次对话返回的额度窗口。
+// AccountUsage 保存每个额度窗口最近收到的数据。
 type AccountUsage struct {
 	Type         string                 `json:"type,omitempty"`
 	OverageInUse bool                   `json:"overageInUse,omitempty"`
@@ -57,9 +57,11 @@ type AccountUsage struct {
 }
 
 type UsageWindow struct {
-	Status      string  `json:"status"`
-	ResetsAt    int64   `json:"resets_at"`
-	Utilization float64 `json:"utilization"`
+	Status        string     `json:"status"`
+	ResetsAt      int64      `json:"resets_at,omitempty"`
+	Utilization   *float64   `json:"utilization,omitempty"`
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`
+	UtilizationAt *time.Time `json:"utilization_at,omitempty"`
 }
 
 // LoadAccounts 读取全部账号。

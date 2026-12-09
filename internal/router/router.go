@@ -59,6 +59,8 @@ func NewMainEngine() *gin.Engine {
 	admin.POST("/logout", handler.AdminLogout)
 
 	admin.GET("/accounts", handler.AdminAccounts)
+	admin.GET("/accounts/live-usage", handler.AdminLiveUsage)
+	admin.POST("/accounts/usage", handler.AdminQueryAccountUsage)
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.GET("/config", handler.AdminGetConfig)

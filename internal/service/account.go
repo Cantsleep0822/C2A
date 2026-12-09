@@ -185,6 +185,40 @@ func AccountSupportsModel(account *repository.Account, model string) bool {
 	return false
 }
 
+// AccountSelectionLimit returns when any listed model becomes available if the
+// mirror user has not picked one yet. Actual generations check their own model.
+func AccountSelectionLimit(account *repository.Account, model string) time.Time {
+	if account == nil {
+		return time.Time{}
+	}
+	if model != "" {
+		return AccountRateLimitUntil(account, model)
+	}
+	models := AccountModels(account)
+	if len(models) == 0 {
+		return AccountRateLimitUntil(account, "")
+	}
+	now := time.Now()
+	accountQuotas.hydrate(*account)
+	limits := accountQuotas.limits(*account, "", now)
+	var earliest time.Time
+	for _, candidate := range models {
+		var until time.Time
+		for _, limit := range limits {
+			if quotaApplies(limit.Scope, candidate.ID) && limit.Until.After(until) {
+				until = limit.Until
+			}
+		}
+		if until.IsZero() {
+			return time.Time{}
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest
+}
+
 func checkAccountStatuses() {
 	for _, account := range repository.LoadAccounts() {
 		if SessionKey(&account) == "" {

@@ -391,6 +391,8 @@ func (m *NativeManager) notifyCapacity() {
 	m.changed = make(chan struct{})
 }
 
+// locate returns a locked session. A new session must be locked before it is
+// published so a status read cannot strand its reserved completion slot.
 func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSession, error) {
 	// Database access must not hold the global session lock: tool continuations
 	// and cancellation must remain available while Turso is slow.
@@ -483,7 +485,7 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 			}
 			return nil, nativeError(409, "native_session_lost", "Native session is unavailable; start a new conversation")
 		}
-		return s, nil
+		return lockNativeSession(s)
 	}
 	if r.HasToolHistory {
 		return nil, nativeError(409, "native_session_lost", "Tool history cannot be replayed as text; send X-Native-Session-ID to continue the original conversation")
@@ -496,9 +498,17 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 		return nil, err
 	}
 	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
+	s.mu.Lock()
 	m.sessions[s.id] = s
 	m.busy[chosen]++
 	s.reserved = true
+	return s, nil
+}
+
+func lockNativeSession(s *nativeSession) (*nativeSession, error) {
+	if !s.mu.TryLock() {
+		return nil, nativeError(409, "native_session_busy", "Another request is already consuming this session")
+	}
 	return s, nil
 }
 
@@ -601,9 +611,6 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			out = *ne.previousTurn
 		}
 		return out, err
-	}
-	if !s.mu.TryLock() {
-		return out, nativeError(409, "native_session_busy", "Another request is already consuming this session")
 	}
 	defer s.mu.Unlock()
 	// New sessions reserve a slot before validation. Invalid container/continue

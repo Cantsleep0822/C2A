@@ -37,7 +37,7 @@ func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (
 	default:
 	}
 	if s := m.sessions[saved.SessionID]; s != nil {
-		return s, nil // A concurrent request restored it after the initial lookup.
+		return lockNativeSession(s) // A concurrent request restored it after the initial lookup.
 	}
 	if len(m.sessions) >= m.maxSessions {
 		return nil, &NativeError{Status: 429, Code: "native_capacity", Message: "Native session capacity reached; retry after existing sessions finish", RetryAfter: 2}
@@ -63,6 +63,7 @@ func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (
 	for _, id := range s.callIDs {
 		m.calls[s.owner+"\x00"+id] = s.id
 	}
+	s.mu.Lock()
 	m.sessions[s.id] = s
 	return s, nil
 }

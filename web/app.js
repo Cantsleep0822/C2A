@@ -7,18 +7,35 @@ function esc(s) {
   );
 }
 
-function usageWindowText(account, key) {
+const usagePercent = new Intl.NumberFormat("zh-CN", {
+  style: "percent", maximumFractionDigits: 1,
+});
+
+function usageWindowView(account, key) {
   const window = account.usage?.windows?.[key];
-  if (!window) return "暂无记录";
-  const percent = new Intl.NumberFormat("zh-CN", {
-    style: "percent",
-    maximumFractionDigits: 1,
-  }).format(window.utilization);
-  const reset = new Date(window.resets_at * 1000);
-  const time = reset.toLocaleString("zh-CN", {
-    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
-  });
-  return `已用 ${percent}\n${time} 重置${Date.now() >= reset.getTime() ? "\n已到重置时间，待更新" : ""}`;
+  if (!window) return null;
+  const ratio = window.utilization;
+  const legacyMissing = !window.observed_at && window.status === "exceeded_limit" && ratio === 0;
+  const hasRatio = Number.isFinite(ratio) && ratio >= 0 && !legacyMissing;
+  const reset = window.resets_at > 0 ? new Date(window.resets_at * 1000) : null;
+  const pending = reset && Date.now() >= reset.getTime();
+  return {
+    ratio: hasRatio ? ratio : null,
+    percent: hasRatio ? usagePercent.format(ratio) : "未返回比例",
+    reset: reset ? `${fmtTime(reset).slice(5, 16)} 重置` : "重置时间未提供",
+    recorded: fmtTime(window.utilization_at || window.observed_at || account.usage_updated_at),
+    pending,
+  };
+}
+
+function usageWindowText(account, key) {
+  const view = usageWindowView(account, key);
+  if (!view) return "暂无记录";
+  return [
+    view.ratio === null ? view.percent : `已用 ${view.percent}`,
+    view.pending ? `${view.reset}，已到期，待更新` : view.reset,
+    view.recorded ? `记录于 ${view.recorded}` : "",
+  ].filter(Boolean).join("\n");
 }
 
 function accountPlanText(plan) {
@@ -27,16 +44,14 @@ function accountPlanText(plan) {
 }
 
 function renderAccountUsage(account, key) {
-  const window = account.usage?.windows?.[key];
-  if (!window) return '<span class="account-usage-empty">暂无记录</span>';
-  const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(window.utilization);
-  const reset = new Date(window.resets_at * 1000);
-  const pending = Date.now() >= reset.getTime();
-  const tone = pending ? "pending" : window.utilization >= 1 ? "full" : window.utilization >= 0.8 ? "high" : "normal";
-  const time = reset.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const view = usageWindowView(account, key);
+  if (!view) return '<span class="account-usage-empty">暂无记录</span>';
+  const { ratio, percent, reset, recorded, pending } = view;
+  const tone = pending || ratio === null ? "pending" : ratio >= 1 ? "full" : ratio >= 0.8 ? "high" : "normal";
   return `<div class="account-usage ${tone}">
-    <div class="account-usage-head"><strong>${esc(percent)}</strong><time datetime="${reset.toISOString()}" title="${esc(`${time} 重置${pending ? "，已到重置时间，等待新对话更新用量" : ""}`)}">${pending ? "待更新" : `${esc(time)}重置`}</time></div>
-    <progress max="1" value="${window.utilization}" aria-label="${key === "5h" ? "5 小时" : "7 天"}已用 ${esc(percent)}${pending ? "，已到重置时间，待更新" : ""}"></progress>
+    <div class="account-usage-head"><strong>${esc(percent)}</strong><span title="${esc(reset)}">${pending ? "已到期，待更新" : esc(reset)}</span></div>
+    ${ratio === null ? "" : `<progress max="1" value="${ratio}" aria-label="${key === "5h" ? "5 小时" : "7 天"}已用 ${esc(percent)}"></progress>`}
+    ${recorded ? `<div class="account-usage-recorded" title="${esc(recorded)}">记录于 ${esc(recorded.slice(5))}</div>` : ""}
   </div>`;
 }
 
@@ -130,6 +145,13 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
   }
 
   let ACCOUNTS = [];
+  let liveUsage = new Map();
+  let liveUsageSignature = "";
+  let liveUsageVersion = 0;
+  let liveUsageLoading = false;
+  const manualUsageQueries = new Set();
+  let detailAccount = "";
+  let detailRequest = 0;
 
 let filterStatus = "all";
 let searchKw = "";
@@ -254,6 +276,7 @@ function statusCounts() {
     if (c[st] === undefined) c.unknown++;
     else if (st !== "all") c[st]++;
   }
+  c.running = ACCOUNTS.filter((a) => liveUsage.get(a.email)?.active_calls > 0).length;
   return c;
 }
 
@@ -266,7 +289,7 @@ function renderStats() {
     `<span>失效 <b>${c.expired}</b></span>` +
     `<span>错误 <b>${c.error}</b></span>`;
 
-  for (const k of ["all", "active", "limited", "expired", "error", "unknown"]) {
+  for (const k of ["all", "running", "active", "limited", "expired", "error", "unknown"]) {
     const el = $("#cnt-" + k);
     if (el) el.textContent = c[k];
   }
@@ -303,13 +326,44 @@ function fmtSurvived(t) {
 function filteredAccounts() {
   const kw = searchKw.trim().toLowerCase();
   return ACCOUNTS.filter((a) => {
-    if (filterStatus !== "all" && statusOf(a) !== filterStatus) return false;
+    if (filterStatus === "running") {
+      if (!(liveUsage.get(a.email)?.active_calls > 0)) return false;
+    } else if (filterStatus !== "all" && statusOf(a) !== filterStatus) return false;
     if (kw) {
       const hay = String(a.email || "").toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;
   });
+}
+
+function withLiveUsage(account) {
+  const live = liveUsage.get(account.email);
+  if (!live) return account;
+  const liveIsNewer = live.usage && Date.parse(live.usage_updated_at) >= (Date.parse(account.usage_updated_at) || 0);
+  return {
+    ...account,
+    ...live,
+    usage: liveIsNewer ? live.usage : account.usage,
+    usage_updated_at: liveIsNewer ? live.usage_updated_at : account.usage_updated_at,
+  };
+}
+
+function usageQueryText(account) {
+  const status = {
+    querying: "正在向 Claude 查询",
+    updated: "Claude 已返回比例",
+    no_data: "Claude 未返回比例",
+    limited: "用量查询暂时受限",
+    unavailable: "账号用量暂不可查",
+    failed: "本次用量查询失败",
+    busy: "查询繁忙，请稍后再试",
+  }[account.query_status];
+  const when = account.queried_at && account.query_status !== "querying" && account.query_status !== "busy"
+    ? ` · ${fmtTime(account.queried_at)}` : "";
+  const retry = account.query_status === "limited" && Date.parse(account.next_query_at) > Date.now()
+    ? ` · ${fmtTime(account.next_query_at)} 后可查` : "";
+  return status ? status + when + retry : "";
 }
 
 function renderTable() {
@@ -330,21 +384,25 @@ function renderTable() {
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
   if (curPage > totalPages) curPage = totalPages;
   const start = (curPage - 1) * pageSize;
-  const pageRows = rows.slice(start, start + pageSize);
+  const pageRows = rows.slice(start, start + pageSize).map(withLiveUsage);
 
   body.innerHTML = pageRows
     .map((a, i) => `<tr data-email="${esc(a.email)}">
       <td>${start + i + 1}</td>
-      <td class="mono">${esc(a.email)}</td>
+      <td class="mono">${esc(a.email)}
+        ${a.active_calls > 0 ? `<div class="account-call-count">调用中 ${esc(a.active_calls)} 路</div>` : ""}
+        ${usageQueryText(a) ? `<div class="account-usage-recorded">${esc(usageQueryText(a))}</div>` : ""}
+      </td>
       <td>${accountStatusBadge(a)}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
-      <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "5h")}</td>
-      <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "7d")}</td>
+      <td class="account-usage-cell">${renderAccountUsage(a, "5h")}</td>
+      <td class="account-usage-cell">${renderAccountUsage(a, "7d")}</td>
       <td class="mono">${esc(fmtTime(a.created_at) || "—")}</td>
       <td>${esc(fmtSurvived(a.created_at))}</td>
       <td class="mono">${esc(fmtTime(a.updated_at) || "—")}</td>
       <td>
         <button class="btn-sm act-refresh">刷新</button>
+        <button class="btn-sm act-usage"${manualUsageQueries.has(a.email) || !a.has_session || a.credential_status === "expired" ? " disabled" : ""}>${manualUsageQueries.has(a.email) ? "查询中…" : "查用量"}</button>
         <button class="btn-sm act-detail">详情</button>
         <button class="btn-sm btn-danger act-del">删除</button>
       </td>
@@ -389,6 +447,7 @@ function renderPager(total, totalPages) {
 function rerender() {
   renderStats();
   renderTable();
+  updateDetailUsage();
 }
 
 let accountsLoading = false;
@@ -418,8 +477,49 @@ async function loadAccounts() {
   }
 }
 
-// Recompute expiry locally. Refresh only the visible admin page, never as part
-// of API generation; avoid overlapping a slow dashboard request.
+async function loadLiveUsage() {
+  if (liveUsageLoading || document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
+  liveUsageLoading = true;
+  const version = liveUsageVersion;
+  try {
+    const data = await api("/api/accounts/live-usage");
+    $("#account-live-error").classList.add("hidden");
+    if (version !== liveUsageVersion) return;
+    const signature = JSON.stringify(data.accounts || {});
+    if (signature === liveUsageSignature) return;
+    liveUsageSignature = signature;
+    liveUsage = new Map(Object.entries(data.accounts || {}));
+    rerender();
+  } catch {
+    $("#account-live-error").classList.remove("hidden");
+  } finally {
+    liveUsageLoading = false;
+  }
+}
+
+async function queryAccountUsage(email) {
+  if (manualUsageQueries.has(email)) return;
+  manualUsageQueries.add(email);
+  rerender();
+  try {
+    const { usage } = await api("/api/accounts/usage", "POST", { email });
+    if (usage.query_status !== "busy") {
+      liveUsage.set(email, usage);
+      liveUsageVersion++;
+      liveUsageSignature = "";
+    }
+    showMsg(usageQueryText(usage) || "用量记录已读取", usage.query_status === "updated" ? "ok" : "err");
+  } catch (e) {
+    showMsg(`查询用量失败：${e.message}`, "err");
+  } finally {
+    manualUsageQueries.delete(email);
+    rerender();
+  }
+}
+
+// Visible pages read in-memory observations more often than account records.
+setInterval(loadLiveUsage, 2000);
+document.addEventListener("visibilitychange", loadLiveUsage);
 setInterval(async () => {
   if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
   await loadAccounts();
@@ -583,8 +683,10 @@ async function deleteExpired() {
 }
 
 async function openDetail(email) {
-  const a = ACCOUNTS.find((x) => x.email === email);
-  if (!a) return;
+  const account = ACCOUNTS.find((x) => x.email === email);
+  if (!account) return;
+  const request = ++detailRequest;
+  const a = withLiveUsage(account);
   const rows = [
     ["邮箱", a.email],
     [
@@ -595,9 +697,6 @@ async function openDetail(email) {
     ["套餐", accountPlanText(a.subscription_plan)],
     ["套餐可用模型", a.models?.length ? a.models.map((model) => model.id).join("、") : "请刷新账号"],
     ["模型记录时间", a.models_updated_at ? fmtTime(a.models_updated_at) : "暂无记录"],
-    ["5 小时用量", usageWindowText(a, "5h")],
-    ["7 天用量", usageWindowText(a, "7d")],
-    ["用量记录时间", a.usage_updated_at ? fmtTime(a.usage_updated_at) : "暂无记录"],
     ["调用限额", rateLimitText(a) || "未记录有效限额"],
     ["创建时间", fmtTime(a.created_at) || "—"],
     ["已存活", fmtSurvived(a.created_at)],
@@ -611,6 +710,7 @@ async function openDetail(email) {
   } catch (error) {
     rows.push(["累计用量", `读取失败：${error.message}`]);
   }
+  if (detailRequest !== request) return;
 
   const info = rows
     .map(
@@ -620,11 +720,41 @@ async function openDetail(email) {
     .join("");
 
   $("#detail-title").textContent = "账号详情";
-  $("#detail-body").innerHTML = `<div class="detail-info">${info}</div>`;
+  detailAccount = email;
+  $("#detail-body").innerHTML = `
+    <div class="account-detail-usage">
+      <div><strong>5 小时用量</strong><div class="usage-window" data-usage-window="5h"></div></div>
+      <div><strong>7 天用量</strong><div class="usage-window" data-usage-window="7d"></div></div>
+      <div class="account-detail-usage-action">
+        <button class="btn-sm act-usage">查用量</button>
+        <span class="account-usage-recorded" data-usage-status role="status"></span>
+      </div>
+    </div>
+    <div class="detail-info">${info}</div>`;
+  updateDetailUsage();
   $("#detail-mask").classList.remove("hidden");
 }
 
+function updateDetailUsage() {
+  if (!detailAccount) return;
+  const account = ACCOUNTS.find((a) => a.email === detailAccount);
+  if (!account) return;
+  const a = withLiveUsage(account);
+  const detail = $("#detail-body");
+  for (const node of detail.querySelectorAll("[data-usage-window]")) {
+    node.textContent = usageWindowText(a, node.dataset.usageWindow);
+  }
+  const running = a.active_calls > 0 ? `调用中 ${a.active_calls} 路` : "";
+  detail.querySelector("[data-usage-status]").textContent = [running, usageQueryText(a)].filter(Boolean).join(" · ");
+  const button = detail.querySelector(".act-usage");
+  const loading = manualUsageQueries.has(detailAccount);
+  button.disabled = loading || !a.has_session || a.credential_status === "expired";
+  button.textContent = loading ? "查询中…" : "查用量";
+}
+
 function closeDetail() {
+  detailAccount = "";
+  detailRequest++;
   $("#detail-mask").classList.add("hidden");
 }
 
@@ -890,7 +1020,10 @@ function switchPage(name) {
     .forEach((p) => p.classList.toggle("hidden", p.id !== "page-" + name));
   if (name === "api") $("#api-base").textContent = window.location.origin;
   if (name === "chat") loadChatModels();
-  if (name === "accounts") refreshAccountsPage();
+  if (name === "accounts") {
+    refreshAccountsPage();
+    loadLiveUsage();
+  }
   if (name === "overview") overview.load();
   if (name === "pool") pool.load();
   if (name === "system") loadConfig();
@@ -1560,6 +1693,7 @@ $("#keys-body").addEventListener("click", (e) => {
 $("#detail-close").addEventListener("click", closeDetail);
 $("#detail-mask").addEventListener("click", (e) => {
   if (e.target === $("#detail-mask")) closeDetail();
+  else if (e.target.classList.contains("act-usage") && detailAccount) queryAccountUsage(detailAccount);
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#detail-mask").classList.contains("hidden"))
@@ -1609,6 +1743,7 @@ $("#acc-body").addEventListener("click", (e) => {
   const email = tr.dataset.email;
   if (e.target.classList.contains("act-refresh"))
     refreshAccount(email, e.target);
+  else if (e.target.classList.contains("act-usage")) queryAccountUsage(email);
   else if (e.target.classList.contains("act-detail")) openDetail(email);
   else if (e.target.classList.contains("act-del")) deleteOne(email);
 });
@@ -1715,7 +1850,6 @@ function initPool(poolRoot) {
               <div><span class="pool-usage-label">5 小时用量</span>${renderAccountUsage(a, "5h")}</div>
               <div><span class="pool-usage-label">7 天用量</span>${renderAccountUsage(a, "7d")}</div>
             </div>
-            ${a.usage_updated_at ? `<div class="meta">记录于 ${esc(new Date(a.usage_updated_at).toLocaleString("zh-CN", { hour12: false }))}</div>` : ""}
             ${rateLimitText(a) ? `<div class="meta">${esc(rateLimitText(a))}</div>` : ""}
           </div>
           <div class="pool-card-foot">

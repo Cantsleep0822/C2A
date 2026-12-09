@@ -57,16 +57,19 @@ func PoolSelect(c *gin.Context) {
 		}
 		var candidates []string
 		var earliest time.Time
+		model := c.Query("model")
 		for i := range accounts {
-			if service.AccountUsable(&accounts[i]) {
-				if until := service.AccountRateLimitUntil(&accounts[i], c.Query("model")); !until.IsZero() {
-					if earliest.IsZero() || until.Before(earliest) {
-						earliest = until
-					}
-					continue
-				}
-				candidates = append(candidates, accounts[i].Email)
+			account := &accounts[i]
+			if !service.AccountUsable(account) || (model != "" && !service.AccountSupportsModel(account, model)) {
+				continue
 			}
+			if until := service.AccountSelectionLimit(account, model); !until.IsZero() {
+				if earliest.IsZero() || until.Before(earliest) {
+					earliest = until
+				}
+				continue
+			}
+			candidates = append(candidates, account.Email)
 		}
 		if len(candidates) == 0 {
 			if !earliest.IsZero() {

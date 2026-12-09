@@ -638,6 +638,8 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 			pc.inputTokens += utils.EstimateTokens(style.Prompt)
 		}
 		pc.usage = &repository.UsageRecord{Account: email, Model: message.Model, Endpoint: "mirror", CreatedAt: time.Now().UTC()}
+		finish := service.TrackAccountGeneration(email)
+		defer finish()
 		if trace := middleware.MirrorAuditFrom(r); trace != nil {
 			trace.Model = message.Model
 		}

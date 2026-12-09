@@ -428,6 +428,8 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	req.Header.Set("cache-control", "no-cache")
 	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
 
+	finish := TrackAccountGeneration(email)
+	defer finish()
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return 500, nil, fmt.Errorf("发送消息失败: %w", err)

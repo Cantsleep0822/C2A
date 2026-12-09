@@ -103,9 +103,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			stream = candidate.Listen(streamCtx)
 			openedAccount, openedModel := accountID, s.model
 			events = readNativeEventsObserved(streamCtx, stream, nil, func(event nativeWireEvent) {
-				if event.Type == "message_limit" {
-					m.quotas.observeMessageLimit(openedAccount, openedModel, event.MessageLimit, time.Now().UTC())
-				}
+				m.observeNativeQuota(openedAccount, openedModel, event)
 			})
 			prefix, probeErr = m.awaitNativePendingOutput(probeCtx, s, candidate, parent, events)
 			if probeErr == nil {

@@ -22,6 +22,7 @@ import (
 type claudeNativeBackend struct {
 	baseURL       string
 	client        *ClaudeAI
+	account       string
 	conversation  string
 	deleteChat    bool
 	toolSettings  map[string]any
@@ -176,7 +177,13 @@ func (b *claudeNativeBackend) openCompletion(ctx context.Context, payload map[st
 	// must never stop a newer generation opened manually in the mirror.
 	b.completionID = uuid.NewString()
 	payload["completion_request_id"] = b.completionID
+	finish := TrackAccountGeneration(b.account)
 	body, err := b.post(ctx, "completion", payload, true)
+	if err != nil || body == nil {
+		finish()
+	} else {
+		body = &trackedGeneration{ReadCloser: body, finish: finish}
+	}
 	if failure, ok := err.(*NativeError); ok && failure.Code != "upstream_connection_error" && failure.Code != "native_protocol_error" {
 		b.completionID = "" // An explicit HTTP rejection did not open a generation.
 	}
@@ -354,7 +361,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 			return nil, nativeSetupError(err, "organization lookup")
 		}
 	}
-	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
+	backend := &claudeNativeBackend{client: client, account: account.Email, deleteChat: cfg.ChatDelete}
 	if saved != nil {
 		if saved.ProtectedAfterQuota {
 			backend.deleteChat = false

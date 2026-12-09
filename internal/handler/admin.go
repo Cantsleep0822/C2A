@@ -33,6 +33,37 @@ func AdminAccounts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"accounts": public, "native": capacity, "web_revision": web.Revision})
 }
 
+func AdminLiveUsage(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"accounts": service.AccountLiveUsage()})
+}
+
+func AdminQueryAccountUsage(c *gin.Context) {
+	var body struct {
+		Email string `json:"email"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.Email) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定要查询用量的账号"})
+		return
+	}
+	ctx := c.Request.Context()
+	account, err := service.AccountByEmailContext(ctx, strings.TrimSpace(body.Email))
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "读取账号失败，请稍后再查"})
+		return
+	}
+	if account == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "账号不存在或登录已失效"})
+		return
+	}
+	state, err := service.QueryAccountUsage(ctx, account)
+	if err != nil {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"usage": state})
+}
+
 // AdminImportAccounts 批量导入账号。
 func AdminImportAccounts(c *gin.Context) {
 	var body struct {
