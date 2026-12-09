@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"claude2api/internal/config"
 	"claude2api/internal/repository"
 	fhttp "github.com/bogdanfinn/fhttp"
 )
@@ -22,11 +23,6 @@ type quotaEntry struct {
 	dirty, refresh bool
 	lastRefresh    time.Time
 	lastModel      string
-	activeCalls    int
-	query          *usageQuery
-	queryStatus    string
-	queriedAt      time.Time
-	nextQueryAt    time.Time
 }
 
 // The request path only updates metadata under a short lock. Separate workers
@@ -37,11 +33,8 @@ type accountQuotaTracker struct {
 	entries   map[string]*quotaEntry
 	wake      chan struct{}
 	probeWake chan struct{}
-	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
-	queries   sync.WaitGroup
-	inFlight  int
 }
 
 func newAccountQuotaTracker() *accountQuotaTracker {
@@ -64,10 +57,6 @@ func (q *accountQuotaTracker) signal() {
 	case q.wake <- struct{}{}:
 	default:
 	}
-	q.wakeProbe()
-}
-
-func (q *accountQuotaTracker) wakeProbe() {
 	select {
 	case q.probeWake <- struct{}{}:
 	default:
@@ -410,7 +399,7 @@ func StartAccountQuotaMonitor() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	q.ctx, q.cancel, q.done = ctx, cancel, make(chan struct{})
+	q.cancel, q.done = cancel, make(chan struct{})
 	q.mu.Unlock()
 	go q.run(ctx)
 	// An official deadline needs no probe. Retry only unresolved backoff records.
@@ -451,7 +440,6 @@ func (q *accountQuotaTracker) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			<-probesDone
-			q.queries.Wait()
 			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			q.flush(flushCtx)
 			cancel()
@@ -498,31 +486,75 @@ func (q *accountQuotaTracker) flush(ctx context.Context) {
 	}
 }
 
-func (c *ClaudeAI) fetchAccountUsage(base string) (*repository.AccountUsage, time.Time, error) {
+func (q *accountQuotaTracker) probe(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-q.probeWake:
+		}
+		q.mu.Lock()
+		var emails []string
+		for email, e := range q.entries {
+			if e.refresh {
+				emails = append(emails, email)
+				e.refresh = false
+			}
+		}
+		q.mu.Unlock()
+		for _, email := range emails {
+			if ctx.Err() != nil {
+				return
+			}
+			q.mu.Lock()
+			e := q.entry(email)
+			now := time.Now()
+			backoff := e.limits["all"]
+			due := backoff.Source == "fallback" && now.Before(backoff.Until) && now.Sub(e.lastRefresh) >= time.Minute
+			if due {
+				e.lastRefresh = now
+			}
+			q.mu.Unlock()
+			if due {
+				q.refreshUsage(ctx, email)
+			}
+		}
+	}
+}
+
+func (q *accountQuotaTracker) refreshUsage(parent context.Context, email string) {
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	defer cancel()
+	account, err := repository.AccountByEmailContext(ctx, email)
+	if err != nil || !AccountUsable(account) || account.OrgUUID == "" {
+		return
+	}
+	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, account.OrgUUID)
+	defer client.client.CloseIdleConnections()
+	client.requestContext = ctx
+	observed := time.Now().UTC()
+	usage, err := client.fetchAccountUsage(claudeAIBaseURL)
+	if err == nil && usage != nil {
+		q.observeUsage(email, usage, observed)
+	}
+}
+
+func (c *ClaudeAI) fetchAccountUsage(base string) (*repository.AccountUsage, error) {
 	req, err := c.request(fhttp.MethodGet, fmt.Sprintf("%s/api/organizations/%s/usage", base, c.orgUUID), nil)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
-	req.Header.Set("cache-control", "no-cache")
 	resp, err := doUpstream(c.client, req)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == fhttp.StatusTooManyRequests {
-		now := time.Now().UTC()
-		retryAt := retryAfterTime(resp.Header.Get("Retry-After"), now)
-		if retryAt.IsZero() {
-			retryAt = now.Add(time.Minute)
-		}
-		return nil, retryAt, fmt.Errorf("usage read HTTP %d", resp.StatusCode)
-	}
 	if resp.StatusCode != 200 {
-		return nil, time.Time{}, fmt.Errorf("usage read HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("usage read HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
-	return parseAccountUsage(data, time.Now()), time.Time{}, nil
+	return parseAccountUsage(data, time.Now()), nil
 }

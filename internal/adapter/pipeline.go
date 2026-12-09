@@ -28,6 +28,7 @@ type Message struct {
 	Content    string
 	ToolCalls  []ToolCall
 	ToolCallID string
+	images     []string
 }
 
 type Runner interface {
@@ -44,6 +45,15 @@ func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
 		err = json.Unmarshal(raw, out)
 	}
 	return raw, err
+}
+
+func apiBindError(c *gin.Context, err error) {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		apiError(c, http.StatusRequestEntityTooLarge, "请求体超过允许大小")
+		return
+	}
+	apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
 }
 
 func modelOrDefault(model string) string {
@@ -275,17 +285,20 @@ func (s *sseWriter) write(prefix string, payload any) {
 		s.err = err
 		return
 	}
-	s.frame(prefix + string(b) + "\n\n")
+	frame := make([]byte, 0, len(prefix)+len(b)+2)
+	frame = append(frame, prefix...)
+	frame = append(frame, b...)
+	s.frame(append(frame, '\n', '\n'))
 }
 
-func (s *sseWriter) frame(frame string) {
+func (s *sseWriter) frame(frame []byte) {
 	if s.err != nil {
 		return
 	}
 	if s.writeTimeout != 0 && s.controller.SetWriteDeadline(time.Now().Add(s.writeTimeout)) == nil {
 		defer s.controller.SetWriteDeadline(time.Time{})
 	}
-	_, s.err = s.w.WriteString(frame)
+	_, s.err = s.w.Write(frame)
 	if s.err == nil {
 		s.err = s.controller.Flush()
 		if errors.Is(s.err, http.ErrNotSupported) {
@@ -304,7 +317,7 @@ func (s *sseWriter) event(name string, payload any) {
 }
 
 func (s *sseWriter) done() {
-	s.frame("data: [DONE]\n\n")
+	s.frame([]byte("data: [DONE]\n\n"))
 }
 
 func apiError(c *gin.Context, code int, msg string) {

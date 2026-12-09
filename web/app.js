@@ -145,11 +145,6 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
   }
 
   let ACCOUNTS = [];
-  let liveUsage = new Map();
-  let liveUsageSignature = "";
-  let liveUsageVersion = 0;
-  let liveUsageLoading = false;
-  const manualUsageQueries = new Set();
   let detailAccount = "";
   let detailRequest = 0;
 
@@ -276,7 +271,6 @@ function statusCounts() {
     if (c[st] === undefined) c.unknown++;
     else if (st !== "all") c[st]++;
   }
-  c.running = ACCOUNTS.filter((a) => liveUsage.get(a.email)?.active_calls > 0).length;
   return c;
 }
 
@@ -289,7 +283,7 @@ function renderStats() {
     `<span>失效 <b>${c.expired}</b></span>` +
     `<span>错误 <b>${c.error}</b></span>`;
 
-  for (const k of ["all", "running", "active", "limited", "expired", "error", "unknown"]) {
+  for (const k of ["all", "active", "limited", "expired", "error", "unknown"]) {
     const el = $("#cnt-" + k);
     if (el) el.textContent = c[k];
   }
@@ -326,44 +320,13 @@ function fmtSurvived(t) {
 function filteredAccounts() {
   const kw = searchKw.trim().toLowerCase();
   return ACCOUNTS.filter((a) => {
-    if (filterStatus === "running") {
-      if (!(liveUsage.get(a.email)?.active_calls > 0)) return false;
-    } else if (filterStatus !== "all" && statusOf(a) !== filterStatus) return false;
+    if (filterStatus !== "all" && statusOf(a) !== filterStatus) return false;
     if (kw) {
       const hay = String(a.email || "").toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;
   });
-}
-
-function withLiveUsage(account) {
-  const live = liveUsage.get(account.email);
-  if (!live) return account;
-  const liveIsNewer = live.usage && Date.parse(live.usage_updated_at) >= (Date.parse(account.usage_updated_at) || 0);
-  return {
-    ...account,
-    ...live,
-    usage: liveIsNewer ? live.usage : account.usage,
-    usage_updated_at: liveIsNewer ? live.usage_updated_at : account.usage_updated_at,
-  };
-}
-
-function usageQueryText(account) {
-  const status = {
-    querying: "正在向 Claude 查询",
-    updated: "Claude 已返回比例",
-    no_data: "Claude 未返回比例",
-    limited: "用量查询暂时受限",
-    unavailable: "账号用量暂不可查",
-    failed: "本次用量查询失败",
-    busy: "查询繁忙，请稍后再试",
-  }[account.query_status];
-  const when = account.queried_at && account.query_status !== "querying" && account.query_status !== "busy"
-    ? ` · ${fmtTime(account.queried_at)}` : "";
-  const retry = account.query_status === "limited" && Date.parse(account.next_query_at) > Date.now()
-    ? ` · ${fmtTime(account.next_query_at)} 后可查` : "";
-  return status ? status + when + retry : "";
 }
 
 function renderTable() {
@@ -384,15 +347,12 @@ function renderTable() {
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
   if (curPage > totalPages) curPage = totalPages;
   const start = (curPage - 1) * pageSize;
-  const pageRows = rows.slice(start, start + pageSize).map(withLiveUsage);
+  const pageRows = rows.slice(start, start + pageSize);
 
   body.innerHTML = pageRows
     .map((a, i) => `<tr data-email="${esc(a.email)}">
       <td>${start + i + 1}</td>
-      <td class="mono">${esc(a.email)}
-        ${a.active_calls > 0 ? `<div class="account-call-count">调用中 ${esc(a.active_calls)} 路</div>` : ""}
-        ${usageQueryText(a) ? `<div class="account-usage-recorded">${esc(usageQueryText(a))}</div>` : ""}
-      </td>
+      <td class="mono">${esc(a.email)}</td>
       <td>${accountStatusBadge(a)}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
       <td class="account-usage-cell">${renderAccountUsage(a, "5h")}</td>
@@ -402,7 +362,6 @@ function renderTable() {
       <td class="mono">${esc(fmtTime(a.updated_at) || "—")}</td>
       <td>
         <button class="btn-sm act-refresh">刷新</button>
-        <button class="btn-sm act-usage"${manualUsageQueries.has(a.email) || !a.has_session || a.credential_status === "expired" ? " disabled" : ""}>${manualUsageQueries.has(a.email) ? "查询中…" : "查用量"}</button>
         <button class="btn-sm act-detail">详情</button>
         <button class="btn-sm btn-danger act-del">删除</button>
       </td>
@@ -477,49 +436,7 @@ async function loadAccounts() {
   }
 }
 
-async function loadLiveUsage() {
-  if (liveUsageLoading || document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
-  liveUsageLoading = true;
-  const version = liveUsageVersion;
-  try {
-    const data = await api("/api/accounts/live-usage");
-    $("#account-live-error").classList.add("hidden");
-    if (version !== liveUsageVersion) return;
-    const signature = JSON.stringify(data.accounts || {});
-    if (signature === liveUsageSignature) return;
-    liveUsageSignature = signature;
-    liveUsage = new Map(Object.entries(data.accounts || {}));
-    rerender();
-  } catch {
-    $("#account-live-error").classList.remove("hidden");
-  } finally {
-    liveUsageLoading = false;
-  }
-}
-
-async function queryAccountUsage(email) {
-  if (manualUsageQueries.has(email)) return;
-  manualUsageQueries.add(email);
-  rerender();
-  try {
-    const { usage } = await api("/api/accounts/usage", "POST", { email });
-    if (usage.query_status !== "busy") {
-      liveUsage.set(email, usage);
-      liveUsageVersion++;
-      liveUsageSignature = "";
-    }
-    showMsg(usageQueryText(usage) || "用量记录已读取", usage.query_status === "updated" ? "ok" : "err");
-  } catch (e) {
-    showMsg(`查询用量失败：${e.message}`, "err");
-  } finally {
-    manualUsageQueries.delete(email);
-    rerender();
-  }
-}
-
-// Visible pages read in-memory observations more often than account records.
-setInterval(loadLiveUsage, 2000);
-document.addEventListener("visibilitychange", loadLiveUsage);
+// Visible account pages reload the most recent stored observations.
 setInterval(async () => {
   if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
   await loadAccounts();
@@ -683,10 +600,9 @@ async function deleteExpired() {
 }
 
 async function openDetail(email) {
-  const account = ACCOUNTS.find((x) => x.email === email);
-  if (!account) return;
+  const a = ACCOUNTS.find((x) => x.email === email);
+  if (!a) return;
   const request = ++detailRequest;
-  const a = withLiveUsage(account);
   const rows = [
     ["邮箱", a.email],
     [
@@ -725,10 +641,6 @@ async function openDetail(email) {
     <div class="account-detail-usage">
       <div><strong>5 小时用量</strong><div class="usage-window" data-usage-window="5h"></div></div>
       <div><strong>7 天用量</strong><div class="usage-window" data-usage-window="7d"></div></div>
-      <div class="account-detail-usage-action">
-        <button class="btn-sm act-usage">查用量</button>
-        <span class="account-usage-recorded" data-usage-status role="status"></span>
-      </div>
     </div>
     <div class="detail-info">${info}</div>`;
   updateDetailUsage();
@@ -737,19 +649,11 @@ async function openDetail(email) {
 
 function updateDetailUsage() {
   if (!detailAccount) return;
-  const account = ACCOUNTS.find((a) => a.email === detailAccount);
-  if (!account) return;
-  const a = withLiveUsage(account);
-  const detail = $("#detail-body");
-  for (const node of detail.querySelectorAll("[data-usage-window]")) {
+  const a = ACCOUNTS.find((account) => account.email === detailAccount);
+  if (!a) return;
+  for (const node of $("#detail-body").querySelectorAll("[data-usage-window]")) {
     node.textContent = usageWindowText(a, node.dataset.usageWindow);
   }
-  const running = a.active_calls > 0 ? `调用中 ${a.active_calls} 路` : "";
-  detail.querySelector("[data-usage-status]").textContent = [running, usageQueryText(a)].filter(Boolean).join(" · ");
-  const button = detail.querySelector(".act-usage");
-  const loading = manualUsageQueries.has(detailAccount);
-  button.disabled = loading || !a.has_session || a.credential_status === "expired";
-  button.textContent = loading ? "查询中…" : "查用量";
 }
 
 function closeDetail() {
@@ -1020,10 +924,7 @@ function switchPage(name) {
     .forEach((p) => p.classList.toggle("hidden", p.id !== "page-" + name));
   if (name === "api") $("#api-base").textContent = window.location.origin;
   if (name === "chat") loadChatModels();
-  if (name === "accounts") {
-    refreshAccountsPage();
-    loadLiveUsage();
-  }
+  if (name === "accounts") refreshAccountsPage();
   if (name === "overview") overview.load();
   if (name === "pool") pool.load();
   if (name === "system") loadConfig();
@@ -1164,8 +1065,8 @@ const logRecoveryReasons = {
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
   recovery_task_unavailable: "缺少原任务内容",
-  recovery_request_limit: "原请求超过 8 MiB 保留上限",
-  recovery_receipts_limit: "工具回执超过 8 MiB 或 128 条保留上限",
+  recovery_request_limit: "原请求超过保留上限且恢复时原文已不可用",
+  recovery_receipts_limit: "工具回执超过保留大小或 128 条上限",
   recovery_request_invalid: "原请求无法完整解析",
   recovery_tool_call_unavailable: "缺少完整工具调用参数",
   receipt_source_mismatch: "最后回执与当前账号或会话不匹配",
@@ -1174,12 +1075,13 @@ const logRecoveryReasons = {
   recovery_record_invalid: "恢复记录无法完整解析",
   recovery_record_too_deep: "恢复记录嵌套过深",
   recovery_text_limit: "去除图片重复数据后，恢复文本仍超过 4 MiB",
-  recovery_media_limit: "恢复图片超过 8 MiB 或 32 张上限",
+  recovery_media_limit: "去重后的原始图片超过 8 MiB 或 32 张上限",
   recovery_media_unavailable: "缺少可迁移的原始图片内容",
   tool_timeout_unverified: "404 未能与原工具的上游超时记录匹配",
   source_snapshot_unavailable: "无法读取并验证原会话快照",
   source_branch_advanced: "原会话分支已推进，拒绝恢复旧状态",
   source_history_incomplete: "原会话历史或工具配对不完整",
+  source_recovery_record_invalid: "先前的恢复记录分页、回执或调用无法完整验证",
   source_state_not_portable: "原会话依赖无法验证的上游状态",
   source_media_not_portable: "原会话包含无法验证的附件或内容",
   source_media_unavailable: "原会话图片读取失败或超时",
@@ -1693,7 +1595,6 @@ $("#keys-body").addEventListener("click", (e) => {
 $("#detail-close").addEventListener("click", closeDetail);
 $("#detail-mask").addEventListener("click", (e) => {
   if (e.target === $("#detail-mask")) closeDetail();
-  else if (e.target.classList.contains("act-usage") && detailAccount) queryAccountUsage(detailAccount);
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("#detail-mask").classList.contains("hidden"))
@@ -1743,7 +1644,6 @@ $("#acc-body").addEventListener("click", (e) => {
   const email = tr.dataset.email;
   if (e.target.classList.contains("act-refresh"))
     refreshAccount(email, e.target);
-  else if (e.target.classList.contains("act-usage")) queryAccountUsage(email);
   else if (e.target.classList.contains("act-detail")) openDetail(email);
   else if (e.target.classList.contains("act-del")) deleteOne(email);
 });

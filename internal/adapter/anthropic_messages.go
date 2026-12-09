@@ -34,7 +34,7 @@ func AnthropicMessages(c *gin.Context) {
 	var req anthropicRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiBindError(c, err)
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -42,13 +42,13 @@ func AnthropicMessages(c *gin.Context) {
 		return
 	}
 	model := modelOrDefault(req.Model)
-	if useNative(c, raw) {
-		serveNative(c, raw, "messages", model, req.Stream, false)
+	if useNative() {
+		serveNative(c, raw, "messages", model, req.Stream, false, &req)
 		return
 	}
 
 	tools := parseTools(req.Tools)
-	msgs, images := normalizeAnthropicMessages(req.Messages)
+	msgs, images := normalizeAnthropicMessages(req.Messages, false)
 	if sysText, _ := flattenContent(req.System); sysText != "" {
 		for _, text := range []string{
 			"You are Claude Code, Anthropic's official CLI for Claude.",
@@ -95,7 +95,7 @@ func AnthropicMessages(c *gin.Context) {
 
 // normalizeAnthropicMessages 归一化 Anthropic 消息，识别 tool_use / tool_result。
 // 含 tool_result 的 user 消息会被拆成 tool 角色。
-func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
+func normalizeAnthropicMessages(msgs []anthropicMessage, native bool) ([]Message, []string) {
 	out := make([]Message, 0, len(msgs))
 	var images []string
 	for _, m := range msgs {
@@ -111,6 +111,7 @@ func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
 		}
 
 		var textParts []string
+		var imgs []string
 		var toolCalls []ToolCall
 		var toolResults []Message
 		for _, b := range blocks {
@@ -120,7 +121,7 @@ func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
 					textParts = append(textParts, t)
 				}
 			case "thinking":
-				if t, ok := b["thinking"].(string); ok && t != "" {
+				if t, ok := b["thinking"].(string); ok && t != "" && (!native || m.Role != "assistant") {
 					textParts = append(textParts, t)
 				}
 			case "image":
@@ -131,36 +132,42 @@ func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
 						source, _ = src["url"].(string)
 					}
 					if source = normalizeImageSource(source, media); source != "" {
-						images = append(images, source)
+						imgs = append(imgs, source)
 					}
 				}
-			case "tool_use":
+			case "tool_use", "server_tool_use", "mcp_tool_use":
+				if !native && b["type"] != "tool_use" {
+					continue
+				}
 				id, _ := b["id"].(string)
 				name, _ := b["name"].(string)
 				var args string
-				if input, ok := b["input"].(map[string]any); ok {
-					args = argsJSON(input)
-				} else {
-					args = "{}"
+				if !native {
+					if input, ok := b["input"].(map[string]any); ok {
+						args = argsJSON(input)
+					} else {
+						args = "{}"
+					}
 				}
 				toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
 			case "tool_result":
 				id, _ := b["tool_use_id"].(string)
-				toolResults = append(toolResults, Message{
-					Role:       "tool",
-					Content:    anthropicToolResultText(b["content"]),
-					ToolCallID: id,
-				})
+				result := Message{Role: "tool", ToolCallID: id}
+				if !native {
+					result.Content = anthropicToolResultText(b["content"])
+				}
+				toolResults = append(toolResults, result)
 			}
 		}
 
 		text := strings.Join(textParts, "\n\n")
+		images = append(images, imgs...)
 		if m.Role == "assistant" {
-			out = append(out, Message{Role: "assistant", Content: text, ToolCalls: toolCalls})
+			out = append(out, Message{Role: "assistant", Content: text, ToolCalls: toolCalls, images: imgs})
 		} else if m.Role == "user" {
 			// user：先追加文本（若有），再追加 tool 结果。
-			if text != "" {
-				out = append(out, Message{Role: "user", Content: text})
+			if text != "" || (native && len(imgs) != 0) {
+				out = append(out, Message{Role: "user", Content: text, images: imgs})
 			}
 			out = append(out, toolResults...)
 		} else if text != "" {

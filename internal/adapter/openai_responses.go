@@ -28,10 +28,15 @@ func OpenAIResponses(c *gin.Context) {
 	var req responsesRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiBindError(c, err)
 		return
 	}
-	msgs, images := normalizeResponseInput(req.Input)
+	model := modelOrDefault(req.Model)
+	if useNative() {
+		serveNative(c, raw, "responses", model, req.Stream, false, &req)
+		return
+	}
+	msgs, images := normalizeResponseInput(req.Input, false)
 	if req.Instructions != "" {
 		msgs = append([]Message{{Role: "system", Content: req.Instructions}}, msgs...)
 	}
@@ -39,12 +44,6 @@ func OpenAIResponses(c *gin.Context) {
 		apiError(c, http.StatusBadRequest, "input 不能为空")
 		return
 	}
-	model := modelOrDefault(req.Model)
-	if useNative(c, raw) {
-		serveNative(c, raw, "responses", model, req.Stream, false)
-		return
-	}
-
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, true, req.ToolChoice)
 	if err != nil {
@@ -74,7 +73,7 @@ func OpenAIResponses(c *gin.Context) {
 	}
 }
 
-func normalizeResponseInput(raw json.RawMessage) ([]Message, []string) {
+func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []string) {
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		return []Message{{Role: "user", Content: text}}, nil
@@ -90,6 +89,15 @@ func normalizeResponseInput(raw json.RawMessage) ([]Message, []string) {
 		_ = json.Unmarshal(item["type"], &itemType)
 
 		switch itemType {
+		case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
+			if native {
+				var id string
+				_ = json.Unmarshal(item["id"], &id)
+				if id != "" {
+					msgs = append(msgs, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: id}}})
+				}
+				continue
+			}
 		case "function_call", "custom_tool_call":
 			// assistant 发起的工具调用历史。
 			var name, callID, arguments string
@@ -120,7 +128,7 @@ func normalizeResponseInput(raw json.RawMessage) ([]Message, []string) {
 		content, imgs := flattenResponseContent(item["content"])
 		images = append(images, imgs...)
 		if content != "" || len(imgs) > 0 {
-			msgs = append(msgs, Message{Role: role, Content: content})
+			msgs = append(msgs, Message{Role: role, Content: content, images: imgs})
 		}
 	}
 	return msgs, images
@@ -160,13 +168,18 @@ func flattenResponseContent(raw json.RawMessage) (string, []string) {
 }
 
 func responseObject(id, model, status, text string, created int64) gin.H {
+	response := responseEnvelope(id, model, status, text, created)
+	response["output"] = []gin.H{{
+		"id": "msg_" + shortID(), "type": "message", "status": status,
+		"role": "assistant", "content": []gin.H{{"type": "output_text", "text": text, "annotations": []any{}}},
+	}}
+	return response
+}
+
+func responseEnvelope(id, model, status, text string, created int64) gin.H {
 	return gin.H{
 		"id": id, "object": "response", "created_at": created, "status": status,
 		"model": model, "error": nil, "incomplete_details": nil,
-		"output": []gin.H{{
-			"id": "msg_" + shortID(), "type": "message", "status": status,
-			"role": "assistant", "content": []gin.H{{"type": "output_text", "text": text, "annotations": []any{}}},
-		}},
 		"output_text":         text,
 		"parallel_tool_calls": true,
 		"tool_choice":         "auto", "tools": []any{},

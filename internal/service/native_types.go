@@ -22,8 +22,9 @@ type NativeRequest struct {
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
+	QuotedConversation                              bool
 	Owner, Model, ResumeID, HistoryID, Text, System string
-	Images                                          []string
+	Images                                          [][]byte
 	Tools                                           []map[string]any
 	ToolsProvided, SystemProvided                   bool
 	Results                                         []NativeResult
@@ -82,29 +83,42 @@ func (b *NativeBlock) UnmarshalJSON(data []byte) error {
 	for _, key := range []string{"type", "text", "id", "name", "input", "thinking", "signature"} {
 		delete(b.Extra, key)
 	}
+	if len(b.Extra) == 0 {
+		b.Extra = nil
+	}
 	return nil
 }
 
 func (b NativeBlock) MarshalJSON() ([]byte, error) {
-	type plain NativeBlock
-	data, err := json.Marshal(plain(b))
-	if err != nil {
-		return nil, err
-	}
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(data, &fields)
+	return json.Marshal(b.JSONFields())
+}
+
+// JSONFields retains undecoded values for tool inputs and optional metadata.
+func (b NativeBlock) JSONFields() map[string]any {
+	fields := make(map[string]any, len(b.Extra)+2)
 	for key, value := range b.Extra {
-		if _, exists := fields[key]; !exists {
-			fields[key] = value
-		}
+		fields[key] = value
 	}
-	if b.Type == "text" {
-		fields["text"], _ = json.Marshal(b.Text)
+	fields["type"] = b.Type
+	if b.Text != "" || b.Type == "text" {
+		fields["text"] = b.Text
 	}
-	if b.Type == "thinking" {
-		fields["thinking"], _ = json.Marshal(b.Thinking)
+	if b.ID != "" {
+		fields["id"] = b.ID
 	}
-	return json.Marshal(fields)
+	if b.Name != "" {
+		fields["name"] = b.Name
+	}
+	if len(b.Input) != 0 {
+		fields["input"] = b.Input
+	}
+	if b.Thinking != "" || b.Type == "thinking" {
+		fields["thinking"] = b.Thinking
+	}
+	if b.Signature != "" {
+		fields["signature"] = b.Signature
+	}
+	return fields
 }
 
 func (b *NativeBlock) Set(key string, value any) {

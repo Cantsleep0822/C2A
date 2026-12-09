@@ -15,19 +15,31 @@ import (
 )
 
 const (
-	nativeRecoveryRequestLimit = 8 << 20
-	nativeRecoveryReceiptLimit = 8 << 20
-	nativeRecoveryMediaLimit   = 8 << 20
-	nativeRecoveryMediaCount   = 32
+	nativeRecoveryRequestLimit      = 8 << 20 // Raw request retention between HTTP turns.
+	nativeRecoveryMediaLimit        = 8 << 20 // Unique decoded image bytes.
+	nativeRecoveryEncodedMediaLimit = (nativeRecoveryMediaLimit + 2) / 3 * 4
+	nativeRecoveryReceiptLimit      = nativeQuotaContextLimit + nativeRecoveryEncodedMediaLimit
+	nativeRecoveryMediaCount        = 32
 )
 
 // Images are supplied as actual image blocks in the recovery tool result, not
 // base64 text inside JSON. Identical images in the transcript and receipts share
 // one labeled block. Nothing is silently dropped when a bound is reached.
 type nativeRecoveryMedia struct {
-	blocks []map[string]any
-	seen   map[string]bool
-	bytes  int
+	blocks       []map[string]any
+	seen         map[string]bool
+	decodedBytes int
+	encodedBytes int
+}
+
+type nativeRecoveryConversation struct {
+	Messages json.RawMessage `json:"messages,omitempty"`
+	Input    json.RawMessage `json:"input,omitempty"`
+}
+
+func nativeRecoveryImageID(mime, data string) string {
+	hash := sha256.Sum256([]byte(mime + "\x00" + data))
+	return "image_" + hex.EncodeToString(hash[:])
 }
 
 func (media *nativeRecoveryMedia) extract(value any) (any, error) {
@@ -56,20 +68,26 @@ func (media *nativeRecoveryMedia) visit(value any, depth int) (any, error) {
 			if source["type"] != "base64" || data == "" || (mime != "image/png" && mime != "image/jpeg" && mime != "image/gif" && mime != "image/webp") {
 				return nil, errors.New("recovery_media_unavailable")
 			}
-			hash := sha256.Sum256([]byte(mime + "\x00" + data))
-			id := "image_" + hex.EncodeToString(hash[:])
+			id := nativeRecoveryImageID(mime, data)
 			if !media.seen[id] {
-				if media.bytes+len(data) > nativeRecoveryMediaLimit || len(media.seen) >= nativeRecoveryMediaCount {
+				if len(media.seen) >= nativeRecoveryMediaCount {
 					return nil, errors.New("recovery_media_limit")
 				}
-				if _, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(data))); err != nil {
+				remaining := nativeRecoveryMediaLimit - media.decodedBytes
+				decoded := base64.NewDecoder(base64.StdEncoding, strings.NewReader(data))
+				size, err := io.Copy(io.Discard, io.LimitReader(decoded, int64(remaining)+1))
+				if err != nil {
 					return nil, errors.New("recovery_media_unavailable")
+				}
+				if size > int64(remaining) {
+					return nil, errors.New("recovery_media_limit")
 				}
 				if media.seen == nil {
 					media.seen = map[string]bool{}
 				}
 				media.seen[id] = true
-				media.bytes += len(data)
+				media.decodedBytes += int(size)
+				media.encodedBytes += len(data)
 				media.blocks = append(media.blocks,
 					map[string]any{"type": "text", "text": "Recovery image reference: " + id},
 					map[string]any{"type": "image", "source": maps.Clone(source)})

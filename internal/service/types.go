@@ -72,7 +72,8 @@ type SseEvent struct {
 type Prompt struct {
 	Thinking    ThinkingOptions
 	Text        string
-	Images      []string
+	Images      [][]byte
+	TaggedTools bool
 	RawRequest  json.RawMessage
 	ForceInline bool
 	MaxTokens   int

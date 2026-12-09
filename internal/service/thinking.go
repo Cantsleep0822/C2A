@@ -20,11 +20,15 @@ func CanonicalModel(model string) string {
 }
 
 func ParseThinking(raw json.RawMessage, model string) (ThinkingOptions, error) {
-	out := ThinkingOptions{Type: "adaptive", Effort: "high"}
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return out, fmt.Errorf("invalid request body")
+		return ThinkingOptions{}, fmt.Errorf("invalid request body")
 	}
+	return ParseThinkingOptions(body, model)
+}
+
+func ParseThinkingOptions(body map[string]json.RawMessage, model string) (ThinkingOptions, error) {
+	out := ThinkingOptions{Type: "adaptive", Effort: "high"}
 	var effort string
 	setEffort := func(field string, value json.RawMessage) error {
 		if len(value) == 0 || string(value) == "null" {

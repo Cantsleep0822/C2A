@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -58,7 +59,7 @@ type nativeRequestAdmission struct {
 	entry    *nativeRequestEntry
 }
 
-func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (nativeRequestKey, [32]byte, error) {
+func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoint string, input any) (nativeRequestKey, [32]byte, error) {
 	var digest [32]byte
 	var key nativeRequestKey
 	claudeClient := isClaudeCodeClient(c)
@@ -69,19 +70,14 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (n
 			return key, digest, &service.NativeError{Status: http.StatusBadRequest, Code: "invalid_idempotency_key", Message: "Idempotency-Key must be a single value of 1 to 128 printable ASCII characters", NoRetry: true}
 		}
 		key.explicitID = id
-	} else if !claudeClient && (endpoint != "chat/completions" || !service.IsClaudeCodeInstructions(string(raw))) {
-		return key, digest, nil
-	}
-
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		// The normal request parser supplies the validation error.
-		return nativeRequestKey{}, digest, nil
-	}
-	if key.explicitID == "" {
-		if !claudeClient && !containsClaudeCodeSystemMessage(body["messages"]) {
+	} else if !claudeClient {
+		chat, ok := input.(*openAIChatRequest)
+		if !ok || !containsClaudeCodeSystemMessage(chat.Messages) {
 			return key, digest, nil
 		}
+	}
+	if key.explicitID == "" {
+		body = maps.Clone(body)
 		// Claude Code can change delivery and maximum length during fallback.
 		// These fields do not change the native generation.
 		delete(body, "stream")
@@ -120,14 +116,7 @@ func isClaudeCodeClient(c *gin.Context) bool {
 	return strings.HasPrefix(c.Request.UserAgent(), "claude-cli/") || c.GetHeader("X-Claude-Code-Session-ID") != ""
 }
 
-func containsClaudeCodeSystemMessage(raw json.RawMessage) bool {
-	var messages []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(raw, &messages) != nil {
-		return false
-	}
+func containsClaudeCodeSystemMessage(messages []openAIMessage) bool {
 	// The Messages-to-Chat translation can omit Claude Code's session headers.
 	for _, message := range messages {
 		if (message.Role == "system" || message.Role == "developer") && service.IsClaudeCodeInstructions(string(message.Content)) {

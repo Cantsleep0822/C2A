@@ -5,10 +5,51 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
 )
+
+var nativeLogWrites = struct {
+	sync.Mutex
+	slots   chan struct{}
+	pending sync.WaitGroup
+	closing bool
+}{slots: make(chan struct{}, 4)}
+
+// Keep normal API responses independent of audit I/O. When the bounded
+// background capacity is full, keep the same backpressure as a direct write.
+func RecordNativeCall(entry APILog, usage *UsageRecord) {
+	nativeLogWrites.Lock()
+	if db == nil || nativeLogWrites.closing {
+		nativeLogWrites.Unlock()
+		return
+	}
+	nativeLogWrites.pending.Add(1)
+	nativeLogWrites.Unlock()
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = nowUTC()
+	}
+	write := func() {
+		defer nativeLogWrites.pending.Done()
+		InsertAPILog(entry)
+		if usage != nil {
+			if err := InsertUsage(*usage); err != nil {
+				slog.Error("[用量统计] 数据库写入失败", "request_id", entry.RequestID)
+			}
+		}
+	}
+	select {
+	case nativeLogWrites.slots <- struct{}{}:
+		go func() {
+			defer func() { <-nativeLogWrites.slots }()
+			write()
+		}()
+	default:
+		write()
+	}
+}
 
 // APILog 是 2api 调用日志。
 type APILog struct {
@@ -159,7 +200,7 @@ func InsertAPILog(l APILog) {
 	defer cancel()
 	if err := db.WithContext(ctx).Create(&l).Error; err != nil {
 		// Do not log a database URL/token or the raw request body.
-		slog.Error("[调用日志] 数据库写入失败", "endpoint", l.Endpoint, "status", l.StatusCode)
+		slog.Error("[调用日志] 数据库写入失败", "request_id", l.RequestID, "endpoint", l.Endpoint, "status", l.StatusCode)
 	}
 }
 

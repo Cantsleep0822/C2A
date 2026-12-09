@@ -120,6 +120,9 @@ func prepareMCPTools(ctx context.Context, raw json.RawMessage, definitions []map
 	if len(configs) > 8 {
 		return nil, nil, fmt.Errorf("at most 8 remote MCP servers are supported")
 	}
+	if len(configs) == 0 {
+		return nil, nil, nil
+	}
 	tools := []map[string]any{}
 	managed := map[string]service.ManagedNativeTool{}
 	names := map[string]bool{}

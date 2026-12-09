@@ -11,7 +11,7 @@
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
 | `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
-| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具，默认请求 `extended` | Claude.ai 决定每次调用的实际模式。程序化参数留在原描述符中 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | Claude.ai 决定每次调用的模式。程序化参数留在原描述符中 |
 | `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
 | `code_execution_YYYYMMDD` | 描述符透传；同名、同配置的多个版本选较新版本 | Claude 云端，支持代码、Bash、文本编辑、文件引用和容器结果 |
 | `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
@@ -75,7 +75,7 @@ ultracode 插在消息序列中的 system/developer 内容单独作为指令处�
 
 服务端调用不应要求客户端提交结果。网关会等待同一上游连接上的结果和最终回答。若上游返回 `pause_turn`，将返回的 assistant 内容追加到历史，并携带 `X-Native-Session-ID` 再请求；网关只允许真实暂停中的会话如此续接。上游返回的容器 ID 可以随同会话回传，不能跨会话使用。
 
-Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。OpenAI Responses 将可映射的搜索、打开网页、代码执行和 MCP 活动转成相应 output item，并保留 `native_content`。Chat Completions 使用同一扩展记录云端活动。
+Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。Responses 的搜索、打开网页、代码执行和 MCP 活动在对应的 output item 上提供 `native_content`。Chat Completions 通过 `native_content` 提供原始服务端活动和引用块，普通文字与客户端调用通过标准字段返回。
 
 网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
 
@@ -91,7 +91,7 @@ DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取�
 
 ### 网页搜索模式与思考强度
 
-`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。线上 #2100 在同一轮分别执行过 `standard` 和 `extended`。实测把 `mode` 加进网页工具声明会得到 400。#2106 通过既有指令通道设置偏好，实际执行了 `extended` 并抓取了对应的官方文档页。新版对直接浏览默认施加同一偏好。客户端可在 `web_search` 工具上给网关传 `"mode": "standard"` 进行覆盖，实际执行模式仍以每次调用日志中的 `input.mode` 为准。
+`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。客户端在 `web_search` 工具上显式传 `"mode": "standard"` 或 `"mode": "extended"` 时，网关只为该请求添加模式偏好。省略该字段时由 Claude.ai 自行选择。实际模式见调用日志中的 `input.mode`。
 
 搜索与抓取的定义和回包都保留结构化工具协议。模式偏好只影响模型选用工具时的参数，推理强度仍由 `reasoning.effort` 或 `output_config.effort` 控制。官方 Claude API 的程序化动态过滤有单独的 `allowed_callers` 契约，当前 Render 账号实测拒绝默认使用程序化调用的 `web_search_20260209` 声明。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
 

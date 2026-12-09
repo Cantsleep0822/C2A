@@ -764,7 +764,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				preserveNativeSource(s.backend)
 				if !r.CloseAfterTurn {
 					var resumed bool
-					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r.Observe)
+					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r)
 					if resumed {
 						err = nil
 						m.finishNativeTurn(ctx, s, false)
@@ -779,7 +779,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				preserveNativeSource(s.backend)
 				if !r.CloseAfterTurn {
 					var resumed bool
-					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r.Observe)
+					out, resumed = m.recoverQuotaContext(ctx, s, out, ne, emit, r)
 					if resumed {
 						err = nil
 						m.finishNativeTurn(ctx, s, false)
@@ -971,7 +971,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 					previousManaged, previousFreeform := s.managed, s.freeform
 					s.system, s.tools, s.thinking, s.managed, s.freeform = r.System, r.Tools, r.Thinking, r.Managed, r.Freeform
 					var resumed bool
-					turn, resumed = m.recoverQuotaContext(ctx, s, NativeTurn{SessionID: s.id, Account: s.account, UpstreamQuotaObserved: turn.UpstreamQuotaObserved}, cause, emit, r.Observe)
+					turn, resumed = m.recoverQuotaContext(ctx, s, NativeTurn{SessionID: s.id, Account: s.account, UpstreamQuotaObserved: turn.UpstreamQuotaObserved}, cause, emit, r)
 					if resumed {
 						s.managed, s.freeform, s.nextTools = r.Managed, r.Freeform, nil
 						return turn, nil
@@ -1155,7 +1155,11 @@ func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, erro
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool, observe NativeObserver) (out NativeTurn, err error) {
 	out = initial
 	indexes := map[int]int{}
+	partial := map[int]*nativeBlockDeltas{}
 	defer func() {
+		for index, state := range partial {
+			state.finish(&out.Blocks[index])
+		}
 		var failure *NativeError
 		if len(indexes) == 0 || !errors.As(err, &failure) || !failure.IsUpstreamQuota() {
 			return
@@ -1166,7 +1170,6 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 		slices.Sort(out.unfinishedOutput)
 	}()
 	completed := map[int]int{}
-	partial := map[int]*strings.Builder{}
 	skipped := map[int]bool{}
 	seen := map[int]bool{}
 	ignored := map[string]bool{}
@@ -1175,7 +1178,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 	if s.quotaContextReader != nil {
 		// The recovery record is echoed by the upstream as tool-result data.
 		// Its separately bounded pages must not consume the answer budget.
-		turnLimit += nativeQuotaContextLimit + nativeRecoveryMediaLimit + (1 << 20)
+		turnLimit += nativeQuotaContextLimit + nativeRecoveryEncodedMediaLimit + (1 << 20)
 	}
 	managedCalls := 0
 	toolCorrections := 0
@@ -1344,7 +1347,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					s.quotaContextReader.observeBlock(b)
 				}
 				indexes[e.Index] = len(out.Blocks)
-				partial[len(out.Blocks)] = &strings.Builder{}
+				partial[len(out.Blocks)] = &nativeBlockDeltas{}
 				out.Blocks = append(out.Blocks, b)
 				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
@@ -1398,13 +1401,16 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("stop without content block")
 				}
 				b := &out.Blocks[i]
+				state := partial[i]
+				state.finish(b)
+				delete(partial, i)
 				if ServerResultType(b.Type) || b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
 					delete(s.serverPending, id)
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
-					if partial[i].Len() > 0 {
-						b.Input = json.RawMessage(partial[i].String())
+					if state.input.Len() > 0 {
+						b.Input = json.RawMessage(state.input.String())
 					}
 					if len(b.Input) == 0 {
 						b.Input = json.RawMessage(`{}`)
@@ -1419,7 +1425,6 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						}
 						out.Blocks = out.Blocks[:i]
 						delete(indexes, e.Index)
-						delete(partial, i)
 						s.closedBlocks[e.Index] = "tool_use"
 						continue
 					}
@@ -1465,7 +1470,6 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				s.closedBlocks[e.Index] = b.Type
 				completed[e.Index] = i
 				delete(indexes, e.Index)
-				delete(partial, i)
 				if b.Type == "mcp_tool_use" {
 					if b.InternalName != nativeQuotaContextTool || s.quotaContextReader == nil {
 						managedCalls++
@@ -1654,27 +1658,27 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 		}
 		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 4096), 1<<20)
-		var lines []string
+		var data []byte
+		hasData := false
 		eventName := ""
-		eventBytes := 0
 		flush := func() bool {
 			name := eventName
 			eventName = ""
-			if len(lines) == 0 {
+			if !hasData {
 				return true
 			}
-			data := strings.Join(lines, "\n")
-			lines = nil
-			eventBytes = 0
-			if strings.TrimSpace(data) == "" {
+			payload := data
+			data, hasData = data[:0], false
+			trimmed := bytes.TrimSpace(payload)
+			if len(trimmed) == 0 {
 				return true
 			}
-			if strings.TrimSpace(data) == "[DONE]" {
+			if bytes.Equal(trimmed, []byte("[DONE]")) {
 				send(nativePacket{err: nativeProtocolError("upstream stream ended before message_stop")})
 				return false
 			}
 			var event nativeWireEvent
-			if err := json.Unmarshal([]byte(data), &event); err != nil {
+			if err := json.Unmarshal(payload, &event); err != nil {
 				send(nativePacket{err: nativeProtocolError("invalid JSON in upstream SSE event")})
 				return false
 			}
@@ -1682,8 +1686,9 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 				event.Type = name
 			}
 			if event.Type == "error" || nativeStopError(event.stopReason()) != nil {
-				event.quotaHints = responseQuotaHints("", []byte(data), time.Now().UTC())
-				event.quotaUsage = responseAccountUsage([]byte(data), time.Now().UTC())
+				now := time.Now().UTC()
+				event.quotaHints = responseQuotaHints("", payload, now)
+				event.quotaUsage = responseAccountUsage(payload, now)
 			}
 			if event.Type == "" {
 				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})
@@ -1698,35 +1703,35 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 			if event.Type == "message_limit" && observe != nil {
 				return true
 			}
-			return send(nativePacket{event: event, size: len(data)})
+			return send(nativePacket{event: event, size: len(payload)})
 		}
 		firstLine := true
 		for scanner.Scan() {
-			line := scanner.Text()
+			line := scanner.Bytes()
 			if firstLine {
-				line = strings.TrimPrefix(line, "\uFEFF")
+				line = bytes.TrimPrefix(line, []byte("\uFEFF"))
 				firstLine = false
 			}
-			if line == "" {
+			if len(line) == 0 {
 				if !flush() {
 					return
 				}
-			} else if name, ok := strings.CutPrefix(line, "event:"); ok {
-				eventName = strings.TrimSpace(name)
-			} else if line == "data" {
-				lines = append(lines, "")
-				eventBytes++
-				if eventBytes > 1<<20 {
+				continue
+			}
+			field, value, _ := bytes.Cut(line, []byte(":"))
+			switch string(field) {
+			case "event":
+				eventName = string(bytes.TrimSpace(value))
+			case "data":
+				if len(data)+len(value)+1 > 1<<20 {
 					send(nativePacket{err: nativeProtocolError("SSE event exceeded 1 MiB")})
 					return
 				}
-			} else if data, ok := strings.CutPrefix(line, "data:"); ok {
-				eventBytes += len(data) + 1
-				if eventBytes > 1<<20 {
-					send(nativePacket{err: errors.New("SSE event exceeded 1 MiB")})
-					return
+				if hasData {
+					data = append(data, '\n')
 				}
-				lines = append(lines, strings.TrimPrefix(data, " "))
+				data = append(data, bytes.TrimPrefix(value, []byte(" "))...)
+				hasData = true
 			}
 		}
 		if !flush() {

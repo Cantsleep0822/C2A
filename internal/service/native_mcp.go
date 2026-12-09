@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"claude2api"
 )
 
 // MCPConfig is supplied by the authenticated API caller. Credentials are only
@@ -137,7 +139,7 @@ func discoverMCP(ctx context.Context, cfg MCPConfig, client *http.Client) ([]map
 	var initialized struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": "1.3.0"}}, &initialized); err != nil {
+	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": strings.TrimPrefix(strings.TrimSpace(claude2api.Version), "v")}}, &initialized); err != nil {
 		return nil, nil, err
 	}
 	if initialized.ProtocolVersion != "" {

@@ -56,9 +56,13 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 	hasSearch, sharedFetch, clientSearch, directBrowsing := false, false, false, false
 	canDropOptional := true
 	for _, tool := range tools {
-		wire := maps.Clone(tool)
+		wire := tool
 		typ, _ := tool["type"].(string)
 		family, server := BuiltinToolKind(typ)
+		override, overridden := overrides[family]
+		if server && (family == "web_search" || overridden) {
+			wire = maps.Clone(tool)
+		}
 		if tool["defer_loading"] == true || (tool["allowed_callers"] != nil && !directCallers(tool)) {
 			canDropOptional = false
 		}
@@ -70,7 +74,6 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 		} else if !server && tool["name"] == "web_search" {
 			clientSearch = true
 		}
-		override, overridden := overrides[family]
 		if overridden && server {
 			wire["type"] = override.Type
 			maps.Copy(plan.settings, override.Settings)
@@ -101,9 +104,6 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 		plan.fallbackTools = append(plan.fallbackTools, web)
 		plan.settings["enabled_web_search"] = true
 		directBrowsing = true
-	}
-	if directBrowsing && plan.searchMode == "" {
-		plan.searchMode = "extended"
 	}
 	if !directBrowsing || !canDropOptional {
 		plan.fallbackTools, plan.fallbackOmissions = nil, nil

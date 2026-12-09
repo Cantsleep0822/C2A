@@ -28,7 +28,7 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 	}
 	obj := nativeBlockObject(b)
 	if b.Type == "tool_result" {
-		translateWebToolResult(obj, b.InternalName)
+		translateWebToolResult(obj, b)
 	}
 	for _, key := range []string{"start_timestamp", "stop_timestamp", "flags", "cut_off", "truncated", "summaries", "web_tool_updates",
 		"approval_key", "approval_key_legacy", "approval_options", "context", "display_content", "hidden_in_chat", "icon_name",
@@ -36,7 +36,7 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 		delete(obj, key)
 	}
 	if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
-		if obj["input"] == nil {
+		if obj["input"] == nil || string(b.Input) == "null" {
 			obj["input"] = gin.H{}
 		}
 	}
@@ -47,16 +47,17 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 // Messages consumers such as DEEIX associate server results by the block type
 // and tool_use_id. Keep available source metadata even if the website returned
 // no API document or encrypted result.
-func translateWebToolResult(obj gin.H, name string) {
+func translateWebToolResult(obj gin.H, b service.NativeBlock) {
+	name := b.InternalName
 	if name != "web_search" && name != "web_fetch" {
 		return
 	}
 	obj["type"] = name + "_tool_result"
-	items, ok := obj["content"].([]any)
+	items, ok := b.Field("content").([]any)
 	if !ok {
 		return
 	}
-	if obj["is_error"] == true {
+	if b.Field("is_error") == true {
 		obj["content"] = gin.H{"type": name + "_tool_result_error", "native_content": items}
 		return
 	}
@@ -76,6 +77,7 @@ func translateWebToolResult(obj gin.H, name string) {
 			source["type"] = "web_search_result"
 		}
 	}
+	obj["content"] = items
 }
 
 func anthropicNativeContent(blocks []service.NativeBlock) []gin.H {

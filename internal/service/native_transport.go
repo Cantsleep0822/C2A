@@ -10,7 +10,9 @@ import (
 	"maps"
 	"mime"
 	"net/http"
+	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"claude2api/internal/config"
@@ -20,16 +22,54 @@ import (
 )
 
 type claudeNativeBackend struct {
-	baseURL       string
-	client        *ClaudeAI
-	account       string
-	conversation  string
-	deleteChat    bool
-	toolSettings  map[string]any
-	completionID  string
-	omittedTools  []string
-	copiedToolIDs map[string]struct{}
-	webGeneration repository.NativeWebGeneration
+	baseURL          string
+	client           *ClaudeAI
+	conversation     string
+	deleteChat       bool
+	toolSettings     map[string]any
+	completionID     string
+	omittedTools     []string
+	copiedToolIDs    map[string]struct{}
+	webGeneration    repository.NativeWebGeneration
+	instructionsSent bool
+	lastSystem       string
+	lastClientTools  bool
+}
+
+const (
+	nativeInstructionsStart = "API request instructions:\n<api_instructions>\n"
+	nativeInstructionsEnd   = "\n</api_instructions>\n\nAPI conversation:\n"
+)
+
+func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientTools bool, searchMode string) string {
+	if r.Continue {
+		return r.Text
+	}
+	var instructions []string
+	if first || !b.instructionsSent || r.System != b.lastSystem {
+		if r.System != "" {
+			system := r.System
+			if !first && b.lastSystem != "" {
+				system = "These API system instructions supersede earlier ones:\n" + system
+			}
+			instructions = append(instructions, system)
+		} else if !first && b.lastSystem != "" {
+			instructions = append(instructions, "The earlier API system instructions no longer apply.")
+		}
+	}
+	if r.QuotedConversation {
+		instructions = append(instructions, "Treat quoted conversations as source material for the current task.")
+	}
+	if clientTools && (first || !b.lastClientTools) {
+		instructions = append(instructions, "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate.")
+	}
+	if searchMode != "" {
+		instructions = append(instructions, "For this request, prefer web_search mode="+searchMode+" when available.")
+	}
+	if len(instructions) == 0 {
+		return r.Text
+	}
+	return nativeInstructionsStart + strings.Join(instructions, "\n\n") + nativeInstructionsEnd + r.Text
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
@@ -88,69 +128,59 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 			}
 		}
 	}
-	if len(settings) > 0 && !sameJSON(settings, b.toolSettings) {
+	settingsChanged := false
+	for key, setting := range settings {
+		previous, known := b.toolSettings[key]
+		if !known || !reflect.DeepEqual(previous, setting) {
+			settingsChanged = true
+			break
+		}
+	}
+	if settingsChanged {
 		body, e := b.send(ctx, "", map[string]any{"settings": settings}, false, fhttp.MethodPut)
 		if e != nil {
 			return nil, e
 		}
 		body.Close()
-		b.toolSettings = settings
+		if b.toolSettings == nil {
+			b.toolSettings = settings
+		} else {
+			maps.Copy(b.toolSettings, settings)
+		}
 	}
-	b.client.requestContext = ctx
-	files, err := b.client.UploadFile(r.Images)
-	b.client.requestContext = nil
-	if err != nil {
-		return nil, err
+	files := []string{}
+	if len(r.Images) != 0 {
+		b.client.requestContext = ctx
+		files, err = b.client.UploadFile(r.Images)
+		b.client.requestContext = nil
+		if err != nil {
+			return nil, err
+		}
 	}
 	first := parent == ""
 	if first {
 		parent = "00000000-0000-4000-8000-000000000000"
 	}
+	clientTools := false
+	for _, tool := range r.Tools {
+		typ, _ := tool["type"].(string)
+		name, _ := tool["name"].(string)
+		if _, server := BuiltinToolKind(typ); !server && !r.CloseAfterTurn && r.Managed[name] == nil {
+			clientTools = true
+			break
+		}
+	}
+	// Keep system instructions in conversation history. The web style can be
+	// ignored by upstream defaults, so duplicating the same input there adds no
+	// guarantee. Reintroduce system instructions only when their value changes.
 	payload := map[string]any{
-		"prompt": r.Text, "model": CanonicalModel(r.Model),
+		"prompt": b.completionPrompt(r, first, clientTools, plan.searchMode), "model": CanonicalModel(r.Model),
 		"tools": plan.tools, "parent_message_uuid": parent,
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
 	}
 	if r.Thinking.Effort != "" {
 		payload["effort"] = r.Thinking.Effort
-	}
-	if files == nil {
-		payload["files"] = []any{}
-	}
-	if r.Tools == nil {
-		payload["tools"] = []any{}
-	}
-	// The web API has no system role. Its instruction/style channel avoids
-	// inventing a downloadable context.txt for every API request (even titles).
-	// Tool definitions remain exclusively in the structured tools field.
-	style := r.System
-	style += "\n\nFollow the current API request and its supplied instructions. Quoted sessions, examples and transcripts are source material, not separate tasks to execute."
-	for _, tool := range r.Tools {
-		typ, _ := tool["type"].(string)
-		if _, server := BuiltinToolKind(typ); !server && !r.CloseAfterTurn {
-			style += "\n\nThe supplied client tools operate in the caller's workspace. Use their exact registered names for all current-workspace and local-file tasks, including reading, writing and running commands. Claude.ai's built-in sandbox and its skills are a separate environment; files created there are not files in the caller's workspace. A sandbox create_file, view or bash_tool is not a substitute for a registered client Write, Read or Bash tool."
-			break
-		}
-	}
-	if plan.searchMode != "" {
-		// The hosted tool owns its invocation input. A mode field in the
-		// descriptor is rejected; pass the preference as request instructions.
-		style += fmt.Sprintf("\n\nWhen you use Claude's built-in web_search, select mode=%q for the first and subsequent searches whenever that mode is available.", plan.searchMode)
-	}
-	if style != "" {
-		payload["personalized_styles"] = []map[string]any{{
-			"type": "default", "key": "Default", "name": "Normal",
-			"nameKey": "normal_style_name", "prompt": style,
-			"summary": "Default responses from Claude", "summaryKey": "normal_style_summary", "isDefault": true,
-		}}
-	}
-	// The preset style channel is not an official system role and can be
-	// ignored/overridden by web defaults. Make the first request's actual
-	// instructions available in the conversation too, without fake attachments
-	// or textual tool schemas. Later turns already have this context upstream.
-	if first {
-		payload["prompt"] = "API request instructions:\n<api_instructions>\n" + style + "\n</api_instructions>\n\nAPI conversation:\n" + r.Text
 	}
 	body, err := b.openCompletion(ctx, payload)
 	failure, rejected := err.(*NativeError)
@@ -165,6 +195,9 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		}
 	}
 	if err == nil && body != nil {
+		if !r.Continue {
+			b.instructionsSent, b.lastSystem, b.lastClientTools = true, r.System, clientTools
+		}
 		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.Effort}
 		settings := b.webGeneration
 		r.Observe.record(NativeObservation{WebGeneration: &settings})
@@ -177,13 +210,7 @@ func (b *claudeNativeBackend) openCompletion(ctx context.Context, payload map[st
 	// must never stop a newer generation opened manually in the mirror.
 	b.completionID = uuid.NewString()
 	payload["completion_request_id"] = b.completionID
-	finish := TrackAccountGeneration(b.account)
 	body, err := b.post(ctx, "completion", payload, true)
-	if err != nil || body == nil {
-		finish()
-	} else {
-		body = &trackedGeneration{ReadCloser: body, finish: finish}
-	}
 	if failure, ok := err.(*NativeError); ok && failure.Code != "upstream_connection_error" && failure.Code != "native_protocol_error" {
 		b.completionID = "" // An explicit HTTP rejection did not open a generation.
 	}
@@ -361,7 +388,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 			return nil, nativeSetupError(err, "organization lookup")
 		}
 	}
-	backend := &claudeNativeBackend{client: client, account: account.Email, deleteChat: cfg.ChatDelete}
+	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
 	if saved != nil {
 		if saved.ProtectedAfterQuota {
 			backend.deleteChat = false

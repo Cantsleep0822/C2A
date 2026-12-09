@@ -166,15 +166,10 @@ func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, en
 			return nil, nil, nil, fmt.Errorf("tools must be an array")
 		}
 	}
-	var normal []map[string]any
-	for _, tool := range definitions {
-		if tool["type"] == "mcp" || tool["type"] == "mcp_toolset" {
-			continue
-		}
-		normal = append(normal, tool)
+	if raw := body["mcp_servers"]; len(definitions) == 0 && (len(raw) == 0 || string(raw) == "null") {
+		return nil, nil, nil, nil
 	}
-	raw, _ := json.Marshal(normal)
-	tools, freeform, err := nativeTools(raw)
+	tools, freeform, err := nativeTools(definitions)
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -65,7 +65,7 @@ func newNativeForkBackend(ctx context.Context, original NativeBackend, saved *re
 		}
 		client := newClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, 0, account.OrgUUID)
 		defer client.client.CloseIdleConnections()
-		source = &claudeNativeBackend{client: client, account: account.Email, conversation: saved.ConversationID}
+		source = &claudeNativeBackend{client: client, conversation: saved.ConversationID}
 	}
 	if target.OrgUUID == "" {
 		return nil, "", forkError("organization", "Target account organization has not been synchronized")
@@ -73,7 +73,7 @@ func newNativeForkBackend(ctx context.Context, original NativeBackend, saved *re
 	client := newClaudeAI(SessionKey(&target), config.Get().Proxy, target.Email, 0, target.OrgUUID)
 	// Do not create an empty legacy conversation first: PerformAction creates
 	// this UUID itself. No warm-up/model probe is added to every normal turn.
-	candidate := &claudeNativeBackend{client: client, account: target.Email, conversation: uuid.NewString(), deleteChat: config.Get().ChatDelete}
+	candidate := &claudeNativeBackend{client: client, conversation: uuid.NewString(), deleteChat: config.Get().ChatDelete}
 	leaf, err := candidate.copyNativeBranch(ctx, source, parent)
 	if err != nil {
 		// A timeout may mean the server is still copying. Do not race it with

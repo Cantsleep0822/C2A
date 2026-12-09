@@ -198,7 +198,7 @@ func newNativePendingFork(ctx context.Context, original NativeBackend, target re
 		return nil, "", err
 	}
 	client := newClaudeAI(SessionKey(&target), config.Get().Proxy, target.Email, 0, target.OrgUUID)
-	candidate := &claudeNativeBackend{client: client, account: target.Email, conversation: uuid.NewString(), deleteChat: config.Get().ChatDelete}
+	candidate := &claudeNativeBackend{client: client, conversation: uuid.NewString(), deleteChat: config.Get().ChatDelete}
 	success := false
 	defer func() {
 		if !success {
@@ -370,15 +370,13 @@ func (b *nativePendingBackend) Submit(ctx context.Context, result NativeResult) 
 
 func (b *nativePendingBackend) Listen(ctx context.Context) io.ReadCloser {
 	reader, writer := io.Pipe()
-	finish := TrackAccountGeneration(b.account)
 	go func() {
-		defer finish()
 		stop := context.AfterFunc(ctx, func() { writer.CloseWithError(ctx.Err()) })
 		defer stop()
 		err := b.followPending(ctx, writer)
 		writer.CloseWithError(err)
 	}()
-	return &trackedGeneration{ReadCloser: reader, finish: finish}
+	return reader
 }
 
 func (b *nativePendingBackend) Abort(ctx context.Context) error {

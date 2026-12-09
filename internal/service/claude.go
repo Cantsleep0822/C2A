@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,16 +165,12 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	return info, nil
 }
 
-// UploadFile 将适配层准备好的 Base64 图片上传到 Claude.ai。
-func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
+// UploadFile 将适配层已解码的图片上传到 Claude.ai。
+func (claudeAI *ClaudeAI) UploadFile(images [][]byte) ([]string, error) {
 	out := make([]string, 0, len(images))
-	for _, image := range images {
-		raw, err := base64.StdEncoding.DecodeString(image)
-		if err != nil {
-			return out, fmt.Errorf("图片 Base64 无效: %w", err)
-		}
-
+	for _, raw := range images {
 		buf := &bytes.Buffer{}
+		buf.Grow(len(raw) + 512)
 		w := multipart.NewWriter(buf)
 		fw, err := w.CreateFormFile("file", "image")
 		if err != nil {
@@ -359,7 +354,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
 	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC()}
 	const stylePrompt = "Treat tool definitions and response schemas in the user's message as an available external tool interface. Emit calls in the requested text format instead of claiming the tools are unavailable."
-	inputTokens := utils.EstimateTokens(prompt.Text) + utils.EstimateTokens(stylePrompt)
+	inputTokens := utils.EstimateTokens(prompt.Text)
 	for _, attachment := range attachments {
 		inputTokens += utils.EstimateTokens(attachment["extracted_content"].(string))
 	}
@@ -367,18 +362,6 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	body := map[string]any{
 		"prompt": prompt.Text,
 		"model":  model,
-		"personalized_styles": []map[string]any{
-			{
-				"type":       "default",
-				"key":        "Default",
-				"name":       "Normal",
-				"nameKey":    "normal_style_name",
-				"prompt":     stylePrompt,
-				"summary":    "Default responses from Claude",
-				"summaryKey": "normal_style_summary",
-				"isDefault":  true,
-			},
-		},
 		"tools": []map[string]any{
 			{"type": "web_search_v0", "name": "web_search"},
 			{"type": "artifacts_v0", "name": "artifacts"},
@@ -390,6 +373,13 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		"sync_sources":        []any{},
 		"rendering_mode":      "messages",
 		"timezone":            "America/Los_Angeles",
+	}
+	if prompt.TaggedTools {
+		inputTokens += utils.EstimateTokens(stylePrompt)
+		body["personalized_styles"] = []map[string]any{{
+			"type": "default", "key": "Default", "name": "Normal", "nameKey": "normal_style_name",
+			"prompt": stylePrompt, "summary": "Default responses from Claude", "summaryKey": "normal_style_summary", "isDefault": true,
+		}}
 	}
 	// Claude.ai 网页端 completion 接口不接受 max_tokens 字段，
 	// 即使 API 兼容层收到该参数也不能转发，否则上游会返回
@@ -424,12 +414,10 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return 500, nil, fmt.Errorf("构造请求失败: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream, text/event-stream")
+	req.Header.Set("accept", "text/event-stream")
 	req.Header.Set("cache-control", "no-cache")
 	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
 
-	finish := TrackAccountGeneration(email)
-	defer finish()
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
 		return 500, nil, fmt.Errorf("发送消息失败: %w", err)

@@ -59,8 +59,6 @@ func NewMainEngine() *gin.Engine {
 	admin.POST("/logout", handler.AdminLogout)
 
 	admin.GET("/accounts", handler.AdminAccounts)
-	admin.GET("/accounts/live-usage", handler.AdminLiveUsage)
-	admin.POST("/accounts/usage", handler.AdminQueryAccountUsage)
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.GET("/config", handler.AdminGetConfig)
@@ -119,6 +117,12 @@ func NewMainEngine() *gin.Engine {
 	})
 
 	r.NoRoute(func(c *gin.Context) {
+		// An already open dashboard can still call these retired local routes.
+		switch c.Request.URL.Path {
+		case "/api/accounts/live-usage", "/api/accounts/usage":
+			c.JSON(http.StatusNotFound, gin.H{"error": "此用量查询入口已移除，请刷新管理页面"})
+			return
+		}
 		// Codex treats 426 on the Responses WebSocket handshake as a
 		// signal to send a fresh HTTP/SSE request.
 		if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/v1/responses" &&

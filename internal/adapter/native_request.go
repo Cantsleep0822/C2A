@@ -25,22 +25,18 @@ func nativeOwner(c *gin.Context) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func useNative(c *gin.Context, raw json.RawMessage) bool {
+func useNative() bool {
 	return config.Get().ToolMode != "legacy"
 }
 
-func nativeTools(raw json.RawMessage) ([]map[string]any, service.NativeTextFormats, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil, nil
-	}
-	var input []map[string]any
-	if err := json.Unmarshal(raw, &input); err != nil {
-		return nil, nil, fmt.Errorf("tools must be an array")
-	}
+func nativeTools(input []map[string]any) ([]map[string]any, service.NativeTextFormats, error) {
 	out := make([]map[string]any, 0, len(input))
 	names := map[string]int{}
 	freeform := service.NativeTextFormats{}
 	for _, tool := range input {
+		if tool["type"] == "mcp" || tool["type"] == "mcp_toolset" {
+			continue
+		}
 		var err error
 		tool, err = normalizeBuiltinTool(tool)
 		if err != nil {
@@ -141,10 +137,10 @@ func nativeTools(raw json.RawMessage) ([]map[string]any, service.NativeTextForma
 
 // The audited Clove web request has no verified tool_choice/strict contract.
 // Reject unsupported controls instead of converting them into instructions.
-func checkNativeOptions(raw json.RawMessage) error {
-	var b map[string]any
-	_ = json.Unmarshal(raw, &b)
-	if choice, ok := b["tool_choice"]; ok && choice != nil {
+func checkNativeOptions(body map[string]json.RawMessage) error {
+	if raw := body["tool_choice"]; len(raw) != 0 && string(raw) != "null" {
+		var choice any
+		_ = json.Unmarshal(raw, &choice)
 		valid := choice == "auto"
 		if m, ok := choice.(map[string]any); ok {
 			valid = m["type"] == "auto"
@@ -153,19 +149,17 @@ func checkNativeOptions(raw json.RawMessage) error {
 			return fmt.Errorf("native web mode currently supports tool_choice=auto only")
 		}
 	}
-	if b["previous_response_id"] != nil {
+	if raw := body["previous_response_id"]; len(raw) != 0 && string(raw) != "null" {
 		return fmt.Errorf("use X-Native-Session-ID with full input instead of previous_response_id")
 	}
 	return nil
 }
 
-func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) (service.NativeRequest, error) {
+func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.RawMessage, endpoint, model string, input any) (service.NativeRequest, error) {
 	r := service.NativeRequest{Owner: nativeOwner(c), Model: model, ResumeID: c.GetHeader("X-Native-Session-ID"), OriginalRequest: raw}
-	if err := checkNativeOptions(raw); err != nil {
+	if err := checkNativeOptions(body); err != nil {
 		return r, err
 	}
-	var body map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &body)
 	r.OutputLimit = requestedNativeOutputLimit(body, endpoint)
 	r.ToolsProvided = len(body["tools"]) > 0 && string(body["tools"]) != "null" || len(body["mcp_servers"]) > 0 && string(body["mcp_servers"]) != "null"
 	if container := body["container"]; len(container) > 0 && string(container) != "null" {
@@ -174,7 +168,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		}
 	}
 	var err error
-	r.Thinking, err = service.ParseThinking(raw, model)
+	r.Thinking, err = service.ParseThinkingOptions(body, model)
 	if err != nil {
 		return r, err
 	}
@@ -187,23 +181,20 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 	}
 	var messages []Message
 	var images []string
-	switch endpoint {
-	case "messages":
-		var req anthropicRequest
-		_ = json.Unmarshal(raw, &req)
-		messages, images = normalizeAnthropicNativeMessages(req.Messages)
+	switch req := input.(type) {
+	case *anthropicRequest:
+		messages, images = normalizeAnthropicMessages(req.Messages, true)
 		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
-	case "chat/completions":
-		var req openAIChatRequest
-		_ = json.Unmarshal(raw, &req)
+	case *openAIChatRequest:
 		messages, images = normalizeOpenAIChatMessages(req.Messages)
-	case "responses":
-		var req responsesRequest
-		_ = json.Unmarshal(raw, &req)
-		messages, images = normalizeResponseInput(req.Input)
+	case *responsesRequest:
+		messages, images = normalizeResponseInput(req.Input, true)
 		r.System = req.Instructions
 		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
+		if len(messages) == 0 && !r.SystemProvided {
+			return r, fmt.Errorf("input must contain a message")
+		}
 	}
 	claudeCode := isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)
 	for _, m := range messages {
@@ -216,7 +207,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		r.SystemProvided = false
 	}
 	r.System = system
-	conversation := make([]Message, 0, len(messages))
+	conversation := messages[:0]
 	for _, m := range messages {
 		if m.Role == "system" || m.Role == "developer" {
 			instructions := nativeSystemInstructions(m.Content, claudeCode)
@@ -239,13 +230,17 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 		}
 	}
 	messages = conversation
-	if id := serverHistoryID(body, endpoint); id != "" && r.HistoryID == "" {
-		r.HistoryID = id
-		r.HasToolHistory = true
+	if req, ok := input.(*openAIChatRequest); ok && r.HistoryID == "" {
+		if id := chatServerHistoryID(req.Messages); id != "" {
+			r.HistoryID = id
+			r.HasToolHistory = true
+		}
 	}
-	r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
-	if err != nil {
-		return r, &nativeResultValidationError{err}
+	if r.HasToolHistory {
+		r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
+		if err != nil {
+			return r, &nativeResultValidationError{err}
+		}
 	}
 	if len(r.Results) > 0 {
 		for _, result := range r.Results {
@@ -271,55 +266,35 @@ func prepareNative(c *gin.Context, raw json.RawMessage, endpoint, model string) 
 			start--
 		}
 		var texts []string
+		images = nil
 		for _, message := range messages[start:] {
 			texts = append(texts, message.Content)
+			images = append(images, message.images...)
 		}
 		r.Text = strings.Join(texts, "\n\n")
-		// Upload images from the current consecutive user turn only.
-		switch endpoint {
-		case "messages":
-			var req anthropicRequest
-			_ = json.Unmarshal(raw, &req)
-			start := len(req.Messages) - 1
-			for start > 0 && nativeUserSuffixRole(req.Messages[start-1].Role) {
-				start--
-			}
-			_, images = normalizeAnthropicNativeMessages(req.Messages[start:])
-		case "chat/completions":
-			var req openAIChatRequest
-			_ = json.Unmarshal(raw, &req)
-			start := len(req.Messages) - 1
-			for start > 0 && nativeUserSuffixRole(req.Messages[start-1].Role) {
-				start--
-			}
-			_, images = normalizeOpenAIChatMessages(req.Messages[start:])
-		case "responses":
-			var items []json.RawMessage
-			if json.Unmarshal(body["input"], &items) == nil && len(items) > 0 {
-				start := len(items) - 1
-				for start > 0 {
-					var item struct{ Type, Role string }
-					_ = json.Unmarshal(items[start-1], &item)
-					if (item.Type != "" && item.Type != "message") || (item.Role != "" && !nativeUserSuffixRole(item.Role)) {
-						break
-					}
-					start--
-				}
-				last, _ := json.Marshal(items[start:])
-				_, images = normalizeResponseInput(last)
-			}
-		}
 	} else {
 		var parts []string
 		for _, m := range messages {
-			if m.Role == "system" || m.Role == "developer" {
+			if m.Role != "user" {
+				r.QuotedConversation = true
+				break
+			}
+		}
+		for _, m := range messages {
+			if m.Content == "" {
 				continue
 			}
-			if m.Content != "" {
+			if r.QuotedConversation {
 				parts = append(parts, m.Role+": "+m.Content)
+			} else {
+				parts = append(parts, m.Content)
 			}
 		}
 		r.Text = strings.Join(parts, "\n\n")
+	}
+	switch nativeRequestKind(r.System) {
+	case "session_title", "permission_check":
+		r.QuotedConversation = true
 	}
 	r.Images, err = prepareImages(images)
 	return r, err
@@ -331,6 +306,9 @@ var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left
 // tool results. Its changing token counter is transport metadata, not a change
 // to the caller's instructions. Strip only that exact standalone wrapper.
 func nativeSystemInstructions(text string, claudeCode bool) string {
+	if !strings.Contains(text, "x-anthropic-billing-header:") && (!claudeCode || !strings.Contains(text, "<total_tokens>")) {
+		return strings.TrimSpace(text)
+	}
 	lines := strings.Split(text, "\n")
 	kept := lines[:0]
 	for _, line := range lines {
@@ -345,31 +323,4 @@ func nativeSystemInstructions(text string, claudeCode bool) string {
 
 func nativeUserSuffixRole(role string) bool {
 	return role == "user" || role == "system" || role == "developer"
-}
-
-// Historical signed thinking is retained by the existing web conversation.
-// Never turn it into assistant answer text when importing a fresh history.
-func normalizeAnthropicNativeMessages(input []anthropicMessage) ([]Message, []string) {
-	messages := append([]anthropicMessage(nil), input...)
-	for i, message := range messages {
-		if message.Role != "assistant" {
-			continue
-		}
-		var blocks []json.RawMessage
-		if json.Unmarshal(message.Content, &blocks) != nil {
-			continue
-		}
-		kept := make([]json.RawMessage, 0, len(blocks))
-		for _, block := range blocks {
-			var header struct {
-				Type string `json:"type"`
-			}
-			_ = json.Unmarshal(block, &header)
-			if header.Type != "thinking" && header.Type != "redacted_thinking" {
-				kept = append(kept, block)
-			}
-		}
-		messages[i].Content, _ = json.Marshal(kept)
-	}
-	return normalizeAnthropicMessages(messages)
 }

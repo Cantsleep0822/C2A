@@ -82,10 +82,11 @@ type openAIChatRequest struct {
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`
-	Content    json.RawMessage  `json:"content"`
-	ToolCalls  []openAIToolCall `json:"tool_calls"`
-	ToolCallID string           `json:"tool_call_id"`
+	Role          string           `json:"role"`
+	Content       json.RawMessage  `json:"content"`
+	ToolCalls     []openAIToolCall `json:"tool_calls"`
+	ToolCallID    string           `json:"tool_call_id"`
+	NativeContent json.RawMessage  `json:"native_content"`
 }
 
 type openAIToolCall struct {
@@ -108,7 +109,7 @@ func normalizeOpenAIChatMessages(msgs []openAIMessage) ([]Message, []string) {
 	for _, m := range msgs {
 		text, imgs := flattenContent(m.Content)
 		images = append(images, imgs...)
-		am := Message{Role: m.Role, Content: text, ToolCallID: m.ToolCallID}
+		am := Message{Role: m.Role, Content: text, ToolCallID: m.ToolCallID, images: imgs}
 		for _, tc := range m.ToolCalls {
 			if tc.Type == "custom" {
 				am.ToolCalls = append(am.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Custom.Name, Arguments: tc.Custom.Input})
@@ -167,7 +168,7 @@ func OpenAIChat(c *gin.Context) {
 	var req openAIChatRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiBindError(c, err)
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -175,8 +176,8 @@ func OpenAIChat(c *gin.Context) {
 		return
 	}
 	model := modelOrDefault(req.Model)
-	if useNative(c, raw) {
-		serveNative(c, raw, "chat/completions", model, req.Stream, req.StreamOptions.IncludeUsage)
+	if useNative() {
+		serveNative(c, raw, "chat/completions", model, req.Stream, req.StreamOptions.IncludeUsage, &req)
 		return
 	}
 	msgs, images := normalizeOpenAIChatMessages(req.Messages)

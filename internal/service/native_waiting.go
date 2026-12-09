@@ -70,18 +70,17 @@ func (s *nativeSession) pendingReceiverTimedOut(snapshot *nativeForkSnapshot) bo
 	if json.Unmarshal(branch[len(branch)-1].Fields["content"], &blocks) != nil {
 		return false
 	}
-	matched := ""
+	var matched NativeBlock
 	for _, block := range blocks {
 		if call, ok := s.pendingCalls[block.ID]; ok && block.Type == "tool_use" &&
 			block.Name == call.Name && block.Field("tool_origin") != "first_party" && sameNativeRawJSON(block.Input, call.Input) {
-			if matched != "" {
+			if matched.ID != "" {
 				return false
 			}
-			matched = call.ID
+			matched = block
 		}
-		if matched != "" && block.Type == "tool_result" && block.Field("tool_use_id") == matched {
-			meta, _ := block.Field("meta").(map[string]any)
-			return block.Field("is_error") == true && meta["error_type"] == "client_tool_timeout"
+		if matched.ID != "" && block.Type == "tool_result" && block.Field("tool_use_id") == matched.ID {
+			return nativeClientToolTimedOut(matched, block)
 		}
 	}
 	return false

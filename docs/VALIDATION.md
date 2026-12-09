@@ -1,5 +1,12 @@
 # 本地验证记录
 
+## v1.4.1 · 2026-12-10
+
+- 模拟网页上游验收了 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 的网页搜索与客户端 Write。三种入口的 JSON 和 SSE 共 12 条路径通过，Write 回执只提交一次，续接沿用原上游生成。
+- 检查了普通系统指令只发送一份、热会话去重、明确指定的搜索模式、标题任务、纯图片续接、SSE 多行与分块处理、超限请求的 HTTP 413，以及 SQLite 正常关闭时的调用日志与用量写入。临时回归工具通过了 `go test -race ./...`。
+- 同一 3072 个正文增量的本机基准中，解析与累计耗时的三组中位数约从 35 ms 降到 5.2 ms，单次内存分配量从约 303 MiB 降到 3.3 MiB。该基准仅覆盖 Go 网关的流处理。
+- `go vet`、Windows 和 Linux amd64 构建、双 Compose 配置及前端语法检查通过。Windows 进程用空的本地 SQLite 验证了版本、健康检查、鉴权、用量估算和空账号池响应。真实账号的模型质量、首字延迟和上游消耗待线上验证。
+
 `native.11` 的 Cloudflare Tunnel 进程、入口诊断、Windows/Linux 实际进程、竞态检测及构建验证见 [本次记录](FIXES_NATIVE_11.md)。
 
 `native.10` 的上游显示增量、完整工具交付、停止生成和入口 WAF 调查见 [修复记录](FIXES_NATIVE_10.md)。

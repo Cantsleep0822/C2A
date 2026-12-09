@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -24,12 +25,13 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 	// No request parsing/submission path runs here. This only redelivers the
 	// identical response, with the original tool IDs, under the session lock.
 	var deliveryErr error
+	var usage repository.TextUsage
 	replayed := replayNativePendingTurn(nativeOwner(c), out, func() {
 		c.Set("native_response_replayed", true)
 		c.Header("X-Native-Response-Replayed", "true")
 		c.Header("X-Tool-Protocol", "native-web")
 		c.Header("X-Usage-Source", "estimated")
-		usage := nativeUsage(service.NativeRequest{}, out)
+		usage = nativeUsage(service.NativeRequest{}, out)
 		if stream {
 			wire := newNativeOutput(c, endpoint, model, out.Metadata)
 			for i, block := range out.Blocks {
@@ -58,7 +60,7 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		timing := nativeStreamTiming{started: started, trace: &nativeCallTrace{started: started}}
 		timing.trace.observe(service.NativeObservation{Stage: "pending_read_response_replayed"})
 		c.Set("api_logged", true)
-		logNative(c, raw, endpoint, model, stream, service.NativeRequest{}, out, deliveryErr, timing)
+		logNative(c, raw, endpoint, model, stream, service.NativeRequest{}, out, deliveryErr, timing, usage)
 	}
 	return replayed
 }

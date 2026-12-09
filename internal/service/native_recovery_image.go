@@ -3,11 +3,14 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
+	"claude2api/internal/utils"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/google/uuid"
 )
@@ -39,7 +42,7 @@ func (b *claudeNativeBackend) recoveryImage(ctx context.Context, id string) (map
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New("source_media_unavailable")
 	}
-	const rawLimit = nativeRecoveryMediaLimit * 3 / 4
+	const rawLimit = nativeRecoveryMediaLimit
 	data, err := io.ReadAll(io.LimitReader(resp.Body, rawLimit+1))
 	if err != nil || len(data) == 0 {
 		return nil, errors.New("source_media_unavailable")
@@ -59,9 +62,53 @@ func (b *claudeNativeBackend) recoveryImage(ctx context.Context, id string) (map
 }
 
 type nativeSourceMedia struct {
-	reader nativeRecoveryImageReader
-	images map[string]map[string]any
-	bytes  int
+	reader        nativeRecoveryImageReader
+	images        map[string]map[string]any
+	bytes         int
+	ingress       json.RawMessage
+	requestImages map[string]map[string]any
+}
+
+func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]any, label string) (map[string]any, error) {
+	const prefix = "Recovery image reference: "
+	id, ok := strings.CutPrefix(label, prefix+"image_")
+	if !ok || len(id) != 64 {
+		return nil, errors.New("source_recovery_record_invalid")
+	}
+	if len(m.ingress) != 0 {
+		// Prefer the authenticated request's exact image over a preview read.
+		// The previous record's content hash must match the caller's bytes.
+		var request nativeRecoveryConversation
+		var media nativeRecoveryMedia
+		if json.Unmarshal(m.ingress, &request) == nil {
+			if _, err := media.extract(request); err == nil {
+				m.requestImages = make(map[string]map[string]any, len(media.seen))
+				for i := 0; i < len(media.blocks); i += 2 {
+					text, _ := media.blocks[i]["text"].(string)
+					m.requestImages[text] = media.blocks[i+1]
+				}
+			}
+		}
+		m.ingress = nil
+	}
+	if image := m.requestImages[label]; image != nil {
+		return image, nil
+	}
+	image := part
+	if source, inline := utils.APIImageSource(part); !inline || source["type"] != "base64" {
+		var err error
+		image, err = m.image(ctx, part)
+		if err != nil {
+			return nil, err
+		}
+	}
+	source, _ := utils.APIImageSource(image)
+	mime, _ := source["media_type"].(string)
+	data, _ := source["data"].(string)
+	if data == "" || label != prefix+nativeRecoveryImageID(mime, data) {
+		return nil, errors.New("source_media_not_portable")
+	}
+	return image, nil
 }
 
 func (m *nativeSourceMedia) image(ctx context.Context, block map[string]any) (map[string]any, error) {
@@ -81,7 +128,10 @@ func (m *nativeSourceMedia) image(ctx context.Context, block map[string]any) (ma
 	}
 	source, _ := image["source"].(map[string]any)
 	data, _ := source["data"].(string)
-	m.bytes += len(data)
+	if data == "" {
+		return nil, errors.New("source_media_unavailable")
+	}
+	m.bytes += base64.StdEncoding.DecodedLen(len(data)) - (len(data) - len(strings.TrimRight(data, "=")))
 	if m.bytes > nativeRecoveryMediaLimit {
 		return nil, errors.New("recovery_media_limit")
 	}
