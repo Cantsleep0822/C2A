@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
@@ -149,6 +150,26 @@ func IsClaudeCodeInstructions(text string) bool {
 	return strings.Contains(text, cli+".") ||
 		strings.Contains(text, cli+", running within the Claude Agent SDK.") ||
 		strings.Contains(text, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
+}
+
+var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left</total_tokens>$`)
+
+// Claude Code's counters are request metadata, including when they follow a
+// tool result. Leave all other instruction lines intact.
+func NativeSystemInstructions(text string, claudeCode bool) string {
+	if !strings.Contains(text, "x-anthropic-billing-header:") && (!claudeCode || !strings.Contains(text, "<total_tokens>")) {
+		return strings.TrimSpace(text)
+	}
+	lines := strings.Split(text, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "x-anthropic-billing-header:") || (claudeCode && nativeBudgetMetadata.MatchString(trimmed)) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func nativeTerminalClientTool(name string, tools []map[string]any, system string) bool {

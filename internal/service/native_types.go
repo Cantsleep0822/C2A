@@ -12,6 +12,8 @@ import (
 	"claude2api/internal/repository"
 )
 
+const MaxNativeRequestBytes = 20 << 20
+
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
 	// Immutable ingress JSON is retained by reference for failure evidence.
@@ -28,7 +30,7 @@ type NativeRequest struct {
 	Tools                                           []map[string]any
 	ToolsProvided, SystemProvided                   bool
 	Results                                         []NativeResult
-	ResultContext, ResultFollowup                   string
+	ResultContext, ResultFollowup, ResultSystem     string
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        NativeTextFormats

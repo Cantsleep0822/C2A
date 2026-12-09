@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -74,6 +76,8 @@ type nativeSession struct {
 	paused                                    bool
 	mu                                        sync.Mutex
 	id, owner, account, model, parent, system string
+	priorSystems                              map[[sha256.Size]byte]struct{}
+	lastResultSystemBytes                     int
 	tools                                     []map[string]any
 	nextTools                                 *nativeToolConfig
 	managed                                   map[string]ManagedNativeTool
@@ -629,7 +633,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if r.Model != s.model {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
 	}
-	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && r.Thinking.Explicit && r.Thinking.Effort != s.thinking.Effort {
+	inFlight := s.events != nil || s.quotaFailure != nil || s.closedPending
+	if inFlight && r.Thinking.EffortField != "" && r.Thinking.Effort != s.thinking.Effort {
 		return out, nativeError(409, "native_thinking_in_progress", "Cannot change effort while the existing upstream completion is waiting for tool results; change it on the next user turn")
 	}
 	if r.Continue && !s.paused {
@@ -646,11 +651,20 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 	}
 	toolsProvided := r.ToolsProvided || r.Tools != nil
+	if (inFlight || r.Continue) && (strings.Contains(r.System, "<total_tokens>") || strings.Contains(r.ResultSystem, "<total_tokens>")) && IsClaudeCodeInstructions(s.system) {
+		// A proxy may omit the CLI headers and the original identity on a
+		// minimal receipt. The bound session still identifies the counter.
+		system := NativeSystemInstructions(r.System, true)
+		if r.System != "" && system == "" {
+			r.SystemProvided = false
+		}
+		r.System, r.ResultSystem = system, NativeSystemInstructions(r.ResultSystem, true)
+	}
 	systemProvided := r.SystemProvided || r.System != ""
 	if s.restored && ((s.completed.HasTools && !toolsProvided) || (s.completed.HasSystem && !systemProvided)) {
 		return out, nativeError(400, "native_resume_configuration_required", "Resend the tools and system instructions when reopening this retained conversation")
 	}
-	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && toolsProvided {
+	if inFlight && toolsProvided {
 		if !compatibleNativeTools(s.tools, r.Tools) {
 			return out, nativeError(409, "native_session_mismatch", "Cannot remove or change an active tool schema while the upstream completion is waiting; return results with the existing tools, then change tools on the next user turn")
 		}
@@ -666,8 +680,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 		}
 	}
-	if (s.events != nil || s.quotaFailure != nil || s.closedPending) && systemProvided && r.System != s.system {
-		return out, nativeError(409, "native_session_mismatch", "Cannot change system instructions inside a native session")
+	if (inFlight || r.Continue) && systemProvided && !s.acceptsSystem(r.System) {
+		return out, nativeError(409, "native_session_mismatch", "Earlier system instructions changed during an open completion. Keep them and append new text after the current tool result, or change them on the next user turn")
 	}
 	if len(s.pending) > 0 {
 		seen := map[string]bool{}
@@ -685,6 +699,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 	} else if len(r.Results) > 0 {
 		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
+	}
+	if r.ResultSystem != "" && s.hasAppliedResultSystem(r.System, r.ResultSystem) {
+		r.ResultSystem = ""
+	}
+	if r.ResultSystem != "" && len(s.system)+len(r.ResultSystem)+2 > MaxNativeRequestBytes {
+		return out, nativeError(http.StatusRequestEntityTooLarge, "native_system_too_large", "Combined system instructions exceed the native request size limit")
 	}
 	if s.events == nil && s.quotaFailure == nil && !s.closedPending && r.Text == "" && len(r.Images) == 0 && !r.Continue {
 		return out, nativeError(400, "invalid_request_error", "A user message is required")
@@ -889,7 +909,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if s.quotaFailure != nil && len(r.Results) > 0 {
 		failure := s.quotaFailure
-		for _, result := range r.Results {
+		for i, result := range r.Results {
+			if i == len(r.Results)-1 {
+				result = withNativeResultContext(result, r.ResultContext, r.ResultSystem)
+			}
 			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
 		submissionAttempted = true // Never let a dead result become a fresh SDK retry.
@@ -897,8 +920,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if s.closedPending && len(r.Results) > 0 {
 		for i, result := range r.Results {
-			if i == len(r.Results)-1 && r.ResultContext != "" {
-				result = withNativeResultContext(result, r.ResultContext)
+			if i == len(r.Results)-1 {
+				result = withNativeResultContext(result, r.ResultContext, r.ResultSystem)
 			}
 			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
@@ -906,9 +929,15 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		failure := &NativeError{Status: 409, Code: "native_stream_closed", NoRetry: true, Message: "The upstream connection closed while waiting for this tool result"}
 		return m.recoverExpiredNativeResult(ctx, s, r, out, failure, emit)
 	}
+	receiptSystem := r.ResultSystem
+	if terminalAborter != nil {
+		// This receiver is about to stop. Deliver the update once with the
+		// following user turn, where it can take effect.
+		receiptSystem = ""
+	}
 	for i, result := range r.Results {
-		if i == len(r.Results)-1 && r.ResultContext != "" {
-			result = withNativeResultContext(result, r.ResultContext)
+		if i == len(r.Results)-1 {
+			result = withNativeResultContext(result, r.ResultContext, receiptSystem)
 		}
 		submissionAttempted = true
 		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
@@ -924,6 +953,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		delete(s.pendingCalls, result.ID)
 	}
 	out.toolResultAccepted = len(r.Results) > 0
+	if out.toolResultAccepted && receiptSystem != "" {
+		s.applyResultSystem(receiptSystem)
+		if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.instructionsSent {
+			backend.lastSystem = s.system // This receipt already delivered the new text.
+		}
+		r.Observe.record(NativeObservation{Stage: "tool_result_system_update"})
+	}
 	s.terminalToolPending = false
 	if terminalAborter != nil {
 		// Claude Code already finished this run locally. Submit the real
@@ -937,8 +973,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		s.closeStream()
 		r.Text = r.ResultFollowup
-		r.Results, r.ResultContext, r.ResultFollowup = nil, "", ""
-		if !r.Thinking.Explicit {
+		r.System = appendNativeSystem(s.system, r.ResultSystem)
+		systemProvided = true
+		r.Results, r.ResultContext, r.ResultFollowup, r.ResultSystem = nil, "", "", ""
+		if r.Thinking.EffortField == "" {
 			r.Thinking = s.thinking
 		}
 	}
@@ -947,7 +985,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if s.nextTools != nil {
 			r.Tools, r.Managed, r.Freeform = s.nextTools.tools, s.nextTools.managed, s.nextTools.freeform
 		}
-		if !systemProvided {
+		if !systemProvided || r.Continue {
 			r.System = s.system
 		}
 		streamCtx, cancel := context.WithCancel(context.Background())
@@ -1053,6 +1091,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated = nil, 0, 0, false
 		s.pendingCalls = nil
 		if !r.Continue {
+			s.priorSystems, s.lastResultSystemBytes = nil, 0
 			s.pendingForkTools = nativePendingToolHistory{}
 			s.quotaContextActive = false
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
@@ -1117,14 +1156,64 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 	}
 }
 
-// Claude.ai only accepts tool_result on an open completion. Preserve the
-// caller's additional user text as a labelled block after the final result.
-// Keep the original request/results untouched for validation and diagnostics.
-func withNativeResultContext(result NativeResult, text string) NativeResult {
+func (s *nativeSession) acceptsSystem(system string) bool {
+	if system == s.system {
+		return true
+	}
+	if len(s.priorSystems) == 0 {
+		return false
+	}
+	_, ok := s.priorSystems[sha256.Sum256([]byte(system))]
+	return ok
+}
+
+func (s *nativeSession) hasAppliedResultSystem(base, update string) bool {
+	if base != s.system && len(update) == s.lastResultSystemBytes && strings.HasSuffix(s.system, update) {
+		// The latest update may be repeated on a minimal or older receipt.
+		return true
+	}
+	remaining, ok := strings.CutPrefix(s.system, base)
+	if !ok {
+		return false
+	}
+	if base != "" {
+		remaining, ok = strings.CutPrefix(remaining, "\n\n")
+	}
+	return ok && remaining == update
+}
+
+func (s *nativeSession) applyResultSystem(update string) {
+	if s.priorSystems == nil {
+		s.priorSystems = make(map[[sha256.Size]byte]struct{})
+	}
+	s.priorSystems[sha256.Sum256([]byte(s.system))] = struct{}{}
+	s.lastResultSystemBytes = len(update)
+	s.system = appendNativeSystem(s.system, update)
+}
+
+func appendNativeSystem(current, update string) string {
+	if current == "" {
+		return update
+	}
+	if update == "" {
+		return current
+	}
+	return current + "\n\n" + update
+}
+
+// The web completion receives a tool_result. The caller's user and system
+// messages follow the result in separate labelled blocks on that same receipt.
+func withNativeResultContext(result NativeResult, userText, systemText string) NativeResult {
+	if userText == "" && systemText == "" {
+		return result
+	}
 	var blocks []any
 	switch content := result.Content.(type) {
 	case string:
 		blocks = append(blocks, map[string]any{"type": "text", "text": content})
+	case []any:
+		blocks = make([]any, len(content), len(content)+2)
+		copy(blocks, content)
 	default:
 		data, _ := json.Marshal(content)
 		decoder := json.NewDecoder(bytes.NewReader(data))
@@ -1133,7 +1222,12 @@ func withNativeResultContext(result NativeResult, text string) NativeResult {
 			blocks = []any{map[string]any{"type": "text", "text": string(data)}}
 		}
 	}
-	blocks = append(blocks, map[string]any{"type": "text", "text": "Additional user context supplied with the tool results:\n\n" + text})
+	if userText != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": "Additional user context supplied with the tool results:\n\n" + userText})
+	}
+	if systemText != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": "API system instructions after the tool results:\n\n" + systemText})
+	}
 	result.Content = blocks
 	return result
 }

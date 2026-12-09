@@ -38,7 +38,7 @@
 
 Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工具。`native.8` 允许在工具结果回传请求中新增工具、重排数组及修改工具描述、`cache_control`、`eager_input_streaming`；原调用 ID 和结果继续送到原 completion。新增定义会保存至下一次 completion，不能在已经启动的上游流中即时启用。
 
-活动工具的 schema、调用权限、执行器（客户端或远程 MCP）及 MCP 连接身份不能在等待结果期间被替换。此类变更返回 409 和 `x-should-retry:false`，需按原定义回传结果后在下一 completion 修改。省略 `tools` 继承会话工具；显式 `tools: []` 表示清空，在新 completion 生效。完整结束后的普通用户轮次可以替换工具和 system；已有上游流不替换 system。
+活动工具的 schema、调用权限、执行器（客户端或远程 MCP）及 MCP 连接身份在等待结果期间固定。此类变更返回 409 和 `x-should-retry:false`，需按原定义回传结果后在下一 completion 修改。省略 `tools` 继承会话工具，显式 `tools: []` 在新 completion 清空。完整结束后的普通用户轮次可以替换工具和 system。
 
 每次 API 生成有 20 分钟期限。成功交付工具后，上游连接留给后续回传，待回执/暂停会话空闲 60 分钟时回收，普通已完成会话仍为 5 分钟，并受上游自身的工具结果等待期限约束。此前的真实网页记录曾显示上游等待期限为 4 分钟，网关的本地期限不能保证上游连接持续存活。批准提示、断线、网关重启或 Render 休眠期间失去的活动流需要重新开始。
 
@@ -52,7 +52,7 @@ Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工
 
 Claude Code 的 `SubagentHandback` 和已识别契约的 Claude Agent SDK `StructuredOutput` 在本地交付报告后可结束该轮子代理运行。独立的协调者消息与成功回执一起到达时，网关先提交回执并停止原生成，然后以该消息开启同一网页会话的新回合。只有回执时继续读取原流。45 秒没有回执时，下一次清理会停止对应上游生成。StructuredOutput 要同时匹配客户端身份、工具名、对象 schema 和具体结束描述；普通同名工具保持通常等待期限。
 
-ultracode 插在消息序列中的 system/developer 内容单独作为指令处理，不遮住当前工具回执。识别出的 Claude 客户端的独立 `<total_tokens>数字 tokens left</total_tokens>` 行只作为计数元数据处理，真实指令仍保留并校验。
+当前工具回执之后追加的纯文本 system/developer 消息随最后一份回执提交，使用独立标注的文本块。若终止型工具的回执同时带来一个独立的新用户轮次，追加文本随新轮次发送一次。网页流通过此兼容桥接接收文本，官方 API 的完整 system 角色优先级由官方 API 提供。识别出的 Claude Code 计数元数据 `<total_tokens>数字 tokens left</total_tokens>` 会清理。已生效的旧指令继续校验，真实的旧指令改写及活动档位变化仍返回 409。Messages 的 `clear_at` 和结构化系统工具变更需要网页上游支持，当前会显式拒绝。
 
 显式 `is_error` 通过三种入口回传。Claude Code 转用 Chat Completions 时，工具输出可能只有文字。网关仅对已知的本地工具错误格式推断缺失的标志，显式字段优先。错误文本、调用 ID 与参数保留。
 

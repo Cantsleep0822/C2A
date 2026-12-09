@@ -28,6 +28,7 @@ type anthropicRequest struct {
 type anthropicMessage struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
+	ClearAt json.RawMessage `json:"clear_at,omitempty"`
 }
 
 func AnthropicMessages(c *gin.Context) {

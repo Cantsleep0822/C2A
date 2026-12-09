@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"claude2api/internal/config"
@@ -183,6 +182,9 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	var images []string
 	switch req := input.(type) {
 	case *anthropicRequest:
+		if err := validateNativeSystemMessages(req.Messages); err != nil {
+			return r, err
+		}
 		messages, images = normalizeAnthropicMessages(req.Messages, true)
 		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
@@ -198,27 +200,38 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	}
 	claudeCode := isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)
 	for _, m := range messages {
-		if m.Role == "system" || m.Role == "developer" {
+		if nativeInstructionRole(m.Role) {
 			claudeCode = claudeCode || service.IsClaudeCodeInstructions(m.Content)
 		}
 	}
-	system := nativeSystemInstructions(r.System, claudeCode)
+	system := service.NativeSystemInstructions(r.System, claudeCode)
 	if system == "" && strings.TrimSpace(r.System) != "" {
 		r.SystemProvided = false
 	}
-	r.System = system
+	// Keep the original instructions distinct from new messages appended after
+	// the current tool result. Only the latter can travel with that receipt.
+	resultSystemStart := nativeResultSystemStart(messages)
+	var baseInstructions, resultInstructions []string
+	if system != "" {
+		baseInstructions = append(baseInstructions, system)
+	}
 	conversation := messages[:0]
-	for _, m := range messages {
-		if m.Role == "system" || m.Role == "developer" {
-			instructions := nativeSystemInstructions(m.Content, claudeCode)
+	for i, m := range messages {
+		if nativeInstructionRole(m.Role) {
+			instructions := service.NativeSystemInstructions(m.Content, claudeCode)
 			if instructions == "" && strings.TrimSpace(m.Content) != "" {
 				continue // Only transport metadata was present.
 			}
-			r.SystemProvided = true
-			if r.System != "" {
-				r.System += "\n\n"
+			if i >= resultSystemStart {
+				if instructions != "" {
+					resultInstructions = append(resultInstructions, instructions)
+				}
+				continue
 			}
-			r.System += instructions
+			r.SystemProvided = true
+			if instructions != "" {
+				baseInstructions = append(baseInstructions, instructions)
+			}
 			continue
 		}
 		conversation = append(conversation, m)
@@ -229,6 +242,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			r.HistoryID = call.ID
 		}
 	}
+	r.System = strings.Join(baseInstructions, "\n\n")
 	messages = conversation
 	if req, ok := input.(*openAIChatRequest); ok && r.HistoryID == "" {
 		if id := chatServerHistoryID(req.Messages); id != "" {
@@ -243,6 +257,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 	}
 	if len(r.Results) > 0 {
+		r.ResultSystem = strings.Join(resultInstructions, "\n\n")
 		for _, result := range r.Results {
 			if result.ID == "" {
 				return r, &nativeResultValidationError{fmt.Errorf("tool result requires a call ID")}
@@ -252,6 +267,10 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			}
 		}
 		return r, nil
+	}
+	if len(resultInstructions) > 0 {
+		r.System = strings.Join(append(baseInstructions, resultInstructions...), "\n\n")
+		r.SystemProvided = true
 	}
 	if r.ResumeID != "" || r.HasToolHistory {
 		if endpoint == "messages" && len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
@@ -300,27 +319,58 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	return r, err
 }
 
-var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left</total_tokens>$`)
-
-// Claude Code 2.1.310 also sends system-role entries inside messages, after
-// tool results. Its changing token counter is transport metadata, not a change
-// to the caller's instructions. Strip only that exact standalone wrapper.
-func nativeSystemInstructions(text string, claudeCode bool) string {
-	if !strings.Contains(text, "x-anthropic-billing-header:") && (!claudeCode || !strings.Contains(text, "<total_tokens>")) {
-		return strings.TrimSpace(text)
-	}
-	lines := strings.Split(text, "\n")
-	kept := lines[:0]
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "x-anthropic-billing-header:") || (claudeCode && nativeBudgetMetadata.MatchString(trimmed)) {
-			continue
-		}
-		kept = append(kept, line)
-	}
-	return strings.TrimSpace(strings.Join(kept, "\n"))
+func nativeUserSuffixRole(role string) bool {
+	return role == "user" || nativeInstructionRole(role)
 }
 
-func nativeUserSuffixRole(role string) bool {
-	return role == "user" || role == "system" || role == "developer"
+func nativeInstructionRole(role string) bool {
+	return role == "system" || role == "developer"
+}
+
+func nativeResultSystemStart(messages []Message) int {
+	end := len(messages)
+	start := end
+	for start > 0 && nativeInstructionRole(messages[start-1].Role) {
+		start--
+	}
+	if start < end {
+		for i := start - 1; i >= 0; i-- {
+			switch messages[i].Role {
+			case "tool":
+				return start
+			case "user":
+				// Some clients put a user reminder after the result.
+			default:
+				return end
+			}
+		}
+	}
+	return end
+}
+
+func validateNativeSystemMessages(messages []anthropicMessage) error {
+	for i, m := range messages {
+		if !nativeInstructionRole(m.Role) {
+			continue
+		}
+		if len(m.ClearAt) > 0 && string(m.ClearAt) != "null" {
+			return fmt.Errorf("messages[%d].clear_at is not available in the Claude.ai web transport", i)
+		}
+		if len(m.Content) == 0 || m.Content[0] == '"' {
+			continue
+		}
+		var blocks []struct {
+			Type string  `json:"type"`
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			return fmt.Errorf("messages[%d] system content must be a string or text blocks", i)
+		}
+		for _, block := range blocks {
+			if block.Type != "text" || block.Text == nil {
+				return fmt.Errorf("messages[%d] only supports text in system messages in the Claude.ai web transport", i)
+			}
+		}
+	}
+	return nil
 }

@@ -1046,6 +1046,7 @@ const logTimelineStages = {
   candidate_verified: "候选输出已验证",
   candidate_unverified: "候选未通过验证",
   recovery_blocked: "证据续接未能启动或确认",
+  tool_result_system_update: "上游已接收本轮回执及追加系统消息",
 };
 
 const logRecoveryReasons = {

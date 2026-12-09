@@ -205,6 +205,11 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 	delete(s.pending, id)
 	delete(s.pendingCalls, id)
 	s.closeStream()
+	if r.ResultSystem != "" {
+		// The source receiver is proven expired. Carry the validated caller
+		// instructions into evidence recovery without resending the receipt.
+		s.applyResultSystem(r.ResultSystem)
+	}
 	cause := &NativeError{Status: 404, Code: "upstream_client_tool_timeout", NoRetry: true,
 		ContinuationPhase: nativeContinuationToolTimeout,
 		Message:           "The upstream snapshot confirms that its client-tool receiver timed out before this real result arrived. The completed local action will not be executed or submitted to that receiver again"}

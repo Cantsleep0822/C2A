@@ -12,7 +12,6 @@ type ThinkingOptions struct {
 	Type        string
 	Effort      string
 	EffortField string
-	Explicit    bool
 }
 
 func CanonicalModel(model string) string {
@@ -50,7 +49,6 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		if out.EffortField == "" {
 			out.EffortField = field
 		}
-		out.Explicit = true
 		return nil
 	}
 	for _, field := range []string{"output_config", "reasoning"} {
@@ -73,7 +71,6 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		out.Effort = effort
 	}
 	if value := body["thinking"]; len(value) > 0 && string(value) != "null" {
-		out.Explicit = true
 		var config struct {
 			Type   string          `json:"type"`
 			Budget json.RawMessage `json:"budget_tokens"`

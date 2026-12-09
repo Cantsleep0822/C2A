@@ -270,6 +270,7 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 	out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
 	m.adoptNativeCandidate(s, candidate)
 	s.system, s.tools, s.managed, s.freeform, s.thinking = r.System, r.Tools, r.Managed, r.Freeform, r.Thinking
+	s.priorSystems, s.lastResultSystemBytes = nil, 0
 	s.nextTools = nil
 	s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated =
 		candidate.receipts, candidate.receiptBytes, candidate.receiptToolBytes, candidate.receiptsTruncated

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	MaxAPIBodyBytes = 20 << 20
+	MaxAPIBodyBytes = service.MaxNativeRequestBytes
 	defaultModel    = "claude-sonnet-4-6"
 )
 

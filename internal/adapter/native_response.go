@@ -223,7 +223,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	c.Header("X-Tool-Protocol", "native-web")
 	c.Header("X-Usage-Source", "estimated")
-	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" || r.ResultFollowup != "" {
+	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" || r.ResultFollowup != "" || r.ResultSystem != "" {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
 	if outputSchema != nil {
@@ -607,7 +607,7 @@ func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.Tex
 		tools, _ := json.Marshal(r.Tools)
 		u.InputTokens += utils.EstimateTokens(string(tools))
 	}
-	u.InputTokens += utils.EstimateTokens(r.ResultFollowup)
+	u.InputTokens += utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
 	for _, result := range r.Results {
 		u.InputTokens += utils.EstimateContentTokens(result.Content)
 	}

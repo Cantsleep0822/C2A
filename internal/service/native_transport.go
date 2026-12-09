@@ -50,7 +50,12 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientToo
 		if r.System != "" {
 			system := r.System
 			if !first && b.lastSystem != "" {
-				system = "These API system instructions supersede earlier ones:\n" + system
+				remainder, samePrefix := strings.CutPrefix(system, b.lastSystem)
+				if update, appended := strings.CutPrefix(remainder, "\n\n"); samePrefix && appended {
+					system = update
+				} else {
+					system = "These API system instructions supersede earlier ones:\n" + system
+				}
 			}
 			instructions = append(instructions, system)
 		} else if !first && b.lastSystem != "" {
