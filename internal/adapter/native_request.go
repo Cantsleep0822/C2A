@@ -180,6 +180,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	}
 	var messages []Message
 	var images []string
+	var responseItems []map[string]json.RawMessage
 	switch req := input.(type) {
 	case *anthropicRequest:
 		if err := validateNativeSystemMessages(req.Messages); err != nil {
@@ -189,9 +190,9 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
 	case *openAIChatRequest:
-		messages, images = normalizeOpenAIChatMessages(req.Messages)
+		messages, images = normalizeOpenAIChatMessages(req.Messages, true)
 	case *responsesRequest:
-		messages, images = normalizeResponseInput(req.Input, true)
+		messages, images, responseItems = normalizeResponseInput(req.Input, true)
 		r.System = req.Instructions
 		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
 		if len(messages) == 0 && !r.SystemProvided {
@@ -210,7 +211,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	}
 	// Keep the original instructions distinct from new messages appended after
 	// the current tool result. Only the latter can travel with that receipt.
-	resultSystemStart := nativeResultSystemStart(messages)
+	firstResult := firstCurrentNativeResult(messages)
 	var baseInstructions, resultInstructions []string
 	if system != "" {
 		baseInstructions = append(baseInstructions, system)
@@ -222,7 +223,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			if instructions == "" && strings.TrimSpace(m.Content) != "" {
 				continue // Only transport metadata was present.
 			}
-			if i >= resultSystemStart {
+			if firstResult >= 0 && i > firstResult {
 				if instructions != "" {
 					resultInstructions = append(resultInstructions, instructions)
 				}
@@ -250,8 +251,8 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			r.HasToolHistory = true
 		}
 	}
-	if r.HasToolHistory {
-		r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(body, endpoint, claudeCode)
+	if firstResult >= 0 {
+		r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(input, responseItems, endpoint, claudeCode)
 		if err != nil {
 			return r, &nativeResultValidationError{err}
 		}
@@ -327,25 +328,16 @@ func nativeInstructionRole(role string) bool {
 	return role == "system" || role == "developer"
 }
 
-func nativeResultSystemStart(messages []Message) int {
-	end := len(messages)
-	start := end
-	for start > 0 && nativeInstructionRole(messages[start-1].Role) {
-		start--
-	}
-	if start < end {
-		for i := start - 1; i >= 0; i-- {
-			switch messages[i].Role {
-			case "tool":
-				return start
-			case "user":
-				// Some clients put a user reminder after the result.
-			default:
-				return end
-			}
+func firstCurrentNativeResult(messages []Message) int {
+	first := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "tool" {
+			first = i
+		} else if !nativeUserSuffixRole(messages[i].Role) {
+			break
 		}
 	}
-	return end
+	return first
 }
 
 func validateNativeSystemMessages(messages []anthropicMessage) error {

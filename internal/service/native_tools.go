@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -19,18 +20,25 @@ func sameNativeTextTool(active, requested NativeTextFormats, name string) bool {
 }
 
 func validateNativeToolArguments(block *NativeBlock, freeform NativeTextFormats) error {
+	if !block.Freeform {
+		// Keep ordinary arguments verbatim, including large file bodies and
+		// numbers outside the float64 range. Only the JSON object is required.
+		input := bytes.TrimLeft(block.Input, " \t\r\n")
+		if len(input) == 0 || input[0] != '{' || !json.Valid(input) {
+			return nativeProtocolError("invalid tool arguments")
+		}
+		return nil
+	}
 	var object map[string]any
 	if json.Unmarshal(block.Input, &object) != nil || object == nil {
 		return nativeProtocolError("invalid tool arguments")
 	}
-	if block.Freeform {
-		input, ok := object["input"].(string)
-		if !ok || len(object) != 1 {
-			return nativeProtocolError("free-text tool requires a single string input")
-		}
-		if pattern := freeform[block.Name]; pattern != nil && !pattern.MatchString(input) {
-			return nativeProtocolError("input does not match the grammar for custom tool " + protocolLabel(block.Name))
-		}
+	input, ok := object["input"].(string)
+	if !ok || len(object) != 1 {
+		return nativeProtocolError("free-text tool requires a single string input")
+	}
+	if pattern := freeform[block.Name]; pattern != nil && !pattern.MatchString(input) {
+		return nativeProtocolError("input does not match the grammar for custom tool " + protocolLabel(block.Name))
 	}
 	return nil
 }

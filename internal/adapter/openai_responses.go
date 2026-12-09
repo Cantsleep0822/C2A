@@ -36,7 +36,7 @@ func OpenAIResponses(c *gin.Context) {
 		serveNative(c, raw, "responses", model, req.Stream, false, &req)
 		return
 	}
-	msgs, images := normalizeResponseInput(req.Input, false)
+	msgs, images, _ := normalizeResponseInput(req.Input, false)
 	if req.Instructions != "" {
 		msgs = append([]Message{{Role: "system", Content: req.Instructions}}, msgs...)
 	}
@@ -73,14 +73,14 @@ func OpenAIResponses(c *gin.Context) {
 	}
 }
 
-func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []string) {
+func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []string, []map[string]json.RawMessage) {
 	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return []Message{{Role: "user", Content: text}}, nil
+	if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &text) == nil {
+		return []Message{{Role: "user", Content: text}}, nil, nil
 	}
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var msgs []Message
 	var images []string
@@ -103,9 +103,12 @@ func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []stri
 			var name, callID, arguments string
 			_ = json.Unmarshal(item["name"], &name)
 			_ = json.Unmarshal(item["call_id"], &callID)
-			_ = json.Unmarshal(item["arguments"], &arguments)
-			if itemType == "custom_tool_call" {
-				_ = json.Unmarshal(item["input"], &arguments)
+			if !native {
+				if itemType == "custom_tool_call" {
+					_ = json.Unmarshal(item["input"], &arguments)
+				} else {
+					_ = json.Unmarshal(item["arguments"], &arguments)
+				}
 			}
 			msgs = append(msgs, Message{
 				Role:      "assistant",
@@ -115,7 +118,9 @@ func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []stri
 		case "function_call_output", "custom_tool_call_output":
 			var callID, output string
 			_ = json.Unmarshal(item["call_id"], &callID)
-			_ = json.Unmarshal(item["output"], &output)
+			if !native {
+				_ = json.Unmarshal(item["output"], &output)
+			}
 			msgs = append(msgs, Message{Role: "tool", Content: output, ToolCallID: callID})
 			continue
 		}
@@ -131,12 +136,12 @@ func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []stri
 			msgs = append(msgs, Message{Role: role, Content: content, images: imgs})
 		}
 	}
-	return msgs, images
+	return msgs, images, items
 }
 
 func flattenResponseContent(raw json.RawMessage) (string, []string) {
 	var text string
-	if json.Unmarshal(raw, &text) == nil {
+	if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &text) == nil {
 		return text, nil
 	}
 	var parts []map[string]any

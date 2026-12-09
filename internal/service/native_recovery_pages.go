@@ -70,11 +70,16 @@ func nativeRecoveryOpener(block NativeBlock) bool {
 	if block.Type != "text" {
 		return false
 	}
-	instructions, ok := strings.CutPrefix(block.Text, nativeInstructionsStart)
+	start, end := nativeInstructionsStart, nativeInstructionsEnd
+	if strings.HasPrefix(block.Text, "API request instructions:\n") {
+		// Conversations retained by older releases included these two labels.
+		start, end = "API request instructions:\n"+start, end+"API conversation:\n"
+	}
+	instructions, ok := strings.CutPrefix(block.Text, start)
 	if !ok {
 		return false
 	}
-	instructions, ok = strings.CutSuffix(instructions, nativeInstructionsEnd+nativeQuotaContextPrompt)
+	instructions, ok = strings.CutSuffix(instructions, end+nativeQuotaContextPrompt)
 	return ok && (instructions == nativeQuotaContextInstruction ||
 		strings.HasSuffix(instructions, "\n\n"+nativeQuotaContextInstruction) ||
 		strings.Contains("\n\n"+instructions, "\n\n"+nativeQuotaContextInstruction+"\n\n"))

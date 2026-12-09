@@ -109,7 +109,12 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 			resp.Body.Close()
 			return upstreamResponseRejection(resp.StatusCode, "session initialization", resp.Header.Get("Retry-After"), data)
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
+		// Status and cookies arrive with the headers. A small HTTP/1 body is
+		// worth draining for connection reuse; HTTP/2 already multiplexes,
+		// and a large or streaming HTML page is not part of model input.
+		if resp.ProtoMajor == 1 && resp.ContentLength > 0 && resp.ContentLength <= 64<<10 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, resp.ContentLength+1))
+		}
 		resp.Body.Close()
 		if resp.StatusCode < 300 {
 			return nil

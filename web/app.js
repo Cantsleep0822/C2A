@@ -672,6 +672,7 @@ async function loadConfig() {
       const value = String(c[k] ?? CONFIG_DEFAULTS[k] ?? "");
       if (el.tomselect) el.tomselect.setValue(value, true);
       else el.value = value;
+      el.dataset.savedValue = el.value;
     }
   } catch (e) {
     showMsg("加载配置失败: " + e.message, "err");
@@ -679,16 +680,22 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  const interval = $("#cfg-status_check_interval_seconds");
+  if (!interval.reportValidity()) return;
   const patch = {};
   for (const k of CONFIG_FIELDS) {
     const el = $("#cfg-" + k);
-    if (el) patch[k] = el.value;
+    if (el && el.value !== el.dataset.savedValue) {
+      patch[k] = el === interval ? el.valueAsNumber : el.value;
+    }
   }
   const btn = $("#btn-cfg-save");
   btn.disabled = true;
   try {
-    await api("/api/config", "POST", patch);
-    showMsg("设置已保存，即时生效", "ok");
+    if (Object.keys(patch).length) {
+      await api("/api/config", "POST", patch);
+      showMsg("设置已保存，即时生效", "ok");
+    }
     await loadConfig();
   } catch (e) {
     showMsg("保存设置失败: " + e.message, "err");
@@ -1079,6 +1086,9 @@ const logRecoveryReasons = {
   recovery_media_limit: "去重后的原始图片超过 8 MiB 或 32 张上限",
   recovery_media_unavailable: "缺少可迁移的原始图片内容",
   tool_timeout_unverified: "404 未能与原工具的上游超时记录匹配",
+  tool_timeout_source_active: "工具接收端已超时，原生成尚未确认停止",
+  tool_timeout_terminal_output: "接收端超时后原生成已结束，并留有后续输出",
+  tool_timeout_tail_unverified: "接收端超时后的内容或工具动作未能完整核实",
   source_snapshot_unavailable: "无法读取并验证原会话快照",
   source_branch_advanced: "原会话分支已推进，拒绝恢复旧状态",
   source_history_incomplete: "原会话历史或工具配对不完整",

@@ -84,15 +84,14 @@ func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoin
 		delete(body, "stream_options")
 		delete(body, "max_tokens")
 		delete(body, "max_completion_tokens")
+		if endpoint == "responses" {
+			delete(body, "max_output_tokens")
+		}
 		var thinking map[string]json.RawMessage
-		if json.Unmarshal(body["thinking"], &thinking) == nil && thinking["display"] != nil {
+		if raw := body["thinking"]; len(raw) > 0 && json.Unmarshal(raw, &thinking) == nil && thinking["display"] != nil {
 			delete(thinking, "display")
 			body["thinking"], _ = json.Marshal(thinking)
 		}
-	}
-	data, err := json.Marshal(body)
-	if err != nil {
-		return nativeRequestKey{}, digest, err
 	}
 	h := sha256.New()
 	h.Write([]byte(c.GetHeader("X-Native-Session-ID")))
@@ -103,7 +102,11 @@ func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoin
 			h.Write([]byte{0})
 		}
 	}
-	h.Write(data)
+	// The digest lives only in this process. Encode into the hash to avoid
+	// allocating another complete canonical JSON copy for every CLI retry key.
+	if err := json.NewEncoder(h).Encode(body); err != nil {
+		return nativeRequestKey{}, digest, err
+	}
 	h.Sum(digest[:0])
 	key.owner, key.endpoint = nativeOwner(c), endpoint
 	if key.explicitID == "" {
@@ -208,7 +211,7 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	if out.SessionID != "" {
 		a.entry.sessionID = out.SessionID
 	}
-	if failure == nil && out.StopReason == "tool_use" && len(a.entry.replay) == 0 {
+	if failure == nil && len(a.entry.replay) == 0 && r.replayBytes < nativeReplayBudget && out.MayReplayPendingRead() {
 		copy := out
 		copy.Blocks = service.PublicNativeBlocks(out.Blocks)
 		if data, err := json.Marshal(copy); err == nil && len(data) <= nativeReplayLimit && r.replayBytes+len(data) <= nativeReplayBudget {

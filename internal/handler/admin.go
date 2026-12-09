@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -146,8 +147,15 @@ func AdminGetConfig(c *gin.Context) {
 
 func AdminUpdateConfig(c *gin.Context) {
 	var patch map[string]any
-	_ = c.ShouldBindJSON(&patch)
+	if err := c.ShouldBindJSON(&patch); err != nil || patch == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "配置必须是 JSON 对象"})
+		return
+	}
 	cfg, err := config.Update(patch)
+	if errors.Is(err, config.ErrInvalidStatusCheckInterval) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "配置保存失败"})
 		return

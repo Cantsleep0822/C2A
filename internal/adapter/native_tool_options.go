@@ -180,13 +180,14 @@ func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, en
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	names := map[string]bool{}
-	for _, tool := range append(tools, managedTools...) {
+	tools = append(tools, managedTools...)
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
 		name, _ := tool["name"].(string)
 		if strings.TrimSpace(name) == "" || names[name] {
 			return nil, nil, nil, fmt.Errorf("duplicate or empty tool name %q", name)
 		}
 		names[name] = true
 	}
-	return append(tools, managedTools...), managed, freeform, nil
+	return tools, managed, freeform, nil
 }

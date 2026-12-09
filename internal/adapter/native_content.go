@@ -195,11 +195,11 @@ func (n *nativeOutput) reasoningUpdate(index int, text string) {
 	} else {
 		text = "\n\n" + text
 	}
-	progress.WriteString(text)
 	if n.chat != nil {
 		n.chat.send(gin.H{"reasoning_content": text}, nil)
 		return
 	}
+	progress.WriteString(text)
 	n.response.emit("response.reasoning_summary_text.delta", gin.H{
 		"output_index": n.toolIndexes[index], "item_id": n.items[index]["id"], "summary_index": 0, "delta": text,
 	})

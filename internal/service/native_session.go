@@ -955,8 +955,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	out.toolResultAccepted = len(r.Results) > 0
 	if out.toolResultAccepted && receiptSystem != "" {
 		s.applyResultSystem(receiptSystem)
-		if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.instructionsSent {
-			backend.lastSystem = s.system // This receipt already delivered the new text.
+		if backend, ok := s.backend.(interface{ acceptedResultSystem(string) }); ok {
+			backend.acceptedResultSystem(s.system)
 		}
 		r.Observe.record(NativeObservation{Stage: "tool_result_system_update"})
 	}

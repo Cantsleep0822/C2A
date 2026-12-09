@@ -170,7 +170,7 @@ func APIAudit() gin.HandlerFunc {
 		}
 		entry.Error = utils.RedactMedia(entry.Error).(string)
 		slog.Warn("[HTTP] request rejected", "request_id", id, "source", entry.Source, "method", entry.Method, "path", entry.Path, "status", entry.StatusCode, "error", entry.Error)
-		repository.InsertAPILog(entry)
+		repository.RecordAPICall(entry, nil)
 	}
 }
 

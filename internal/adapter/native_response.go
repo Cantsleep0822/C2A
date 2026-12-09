@@ -199,7 +199,8 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			admission.finish(out, failure, ran, time.Now())
 		}
 		c.Set("api_logged", true)
-		if !usageComputed {
+		// A request rejected before account allocation has no model usage.
+		if !usageComputed && (err == nil || out.Account != "") {
 			usage = nativeUsage(r, out)
 		}
 		logNative(c, raw, endpoint, model, stream, r, out, err, timing, usage)
@@ -371,7 +372,14 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if err != nil {
 		var failure *service.NativeError
-		if errors.As(err, &failure) && (failure.IsUpstreamQuota() || failure.IsPaused()) {
+		if errors.As(err, &failure) && failure.Status == http.StatusConflict && failure.Code == "native_session_lost" &&
+			(isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)) {
+			// Claude Code retries 422 without thinking.display. That cannot restore
+			// a missing conversation, and resends the entire tool history.
+			lost := *failure
+			lost.Status, lost.NoRetry = http.StatusFailedDependency, true
+			err = &lost
+		} else if failure != nil && (failure.IsUpstreamQuota() || failure.IsPaused()) {
 			if stream && timing.firstUpstream != 0 && !failure.NoRetry {
 				terminal := *failure
 				terminal.NoRetry = true
@@ -595,30 +603,10 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
 	if c.GetBool("native_response_replayed") {
-		repository.RecordNativeCall(entry, nil)
+		repository.RecordAPICall(entry, nil)
 		return
 	}
-	repository.RecordNativeCall(entry, &repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u})
-}
-
-func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.TextUsage {
-	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(r.ResultContext)}
-	if len(r.Tools) != 0 {
-		tools, _ := json.Marshal(r.Tools)
-		u.InputTokens += utils.EstimateTokens(string(tools))
-	}
-	u.InputTokens += utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
-	for _, result := range r.Results {
-		u.InputTokens += utils.EstimateContentTokens(result.Content)
-	}
-	for _, image := range r.Images {
-		u.InputTokens += utils.EstimateImageBytes(image)
-	}
-	for _, b := range out.Blocks {
-		u.OutputTokens += utils.EstimateTokens(b.Text) + utils.EstimateTokens(string(b.Input))
-		u.ThinkingTokens += utils.EstimateTokens(b.ReasoningText())
-	}
-	return u
+	repository.RecordAPICall(entry, &repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u})
 }
 
 func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, id string, created int64) gin.H {

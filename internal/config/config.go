@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -28,17 +29,31 @@ type Settings struct {
 	ToolMode                   string `json:"tool_mode" yaml:"tool_mode"`
 }
 
+const (
+	minStatusCheckSeconds       = 6 * 60 * 60
+	maxStatusCheckSeconds int64 = int64((1<<63 - 1) / time.Second)
+)
+
+var ErrInvalidStatusCheckInterval = fmt.Errorf("刷新间隔必须为 %d 到 %d 秒之间的整数", minStatusCheckSeconds, maxStatusCheckSeconds)
+
+func boundedStatusCheckSeconds(seconds int) int {
+	return int(min(max(int64(seconds), int64(minStatusCheckSeconds)), maxStatusCheckSeconds))
+}
+
 var (
 	baseDir    string
 	configPath string
 
 	current         Settings
-	currentMu       sync.RWMutex
+	currentMu       sync.RWMutex // Protects only the published snapshot.
+	writeMu         sync.Mutex   // Serializes configuration changes through persistence.
 	persistSettings func([]byte) error
 )
 
 // Load 加载配置。
 func Load() {
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	exe, err := os.Executable()
 	if err == nil {
 		baseDir = filepath.Dir(exe)
@@ -55,32 +70,37 @@ func Load() {
 	}
 	configPath = filepath.Join(baseDir, "config.yaml")
 	ensureConfig(configPath)
-	current = Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", StatusCheckIntervalSeconds: 21600, ChatDelete: true, MaxChatHistoryLength: 12000, ToolMode: "native"}
+	next := Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", StatusCheckIntervalSeconds: minStatusCheckSeconds, ChatDelete: true, MaxChatHistoryLength: 12000, ToolMode: "native"}
 	data, _ := os.ReadFile(configPath)
-	_ = yaml.Unmarshal(data, &current)
-	applyEnvironment(&current)
-	current.Proxy = strings.TrimSpace(current.Proxy)
-	current.AdminPassword = strings.TrimSpace(current.AdminPassword)
-	current.WebHost = strings.TrimSpace(current.WebHost)
-	if current.WebHost == "" {
-		current.WebHost = "127.0.0.1"
+	_ = yaml.Unmarshal(data, &next)
+	applyEnvironment(&next)
+	next.Proxy = strings.TrimSpace(next.Proxy)
+	next.AdminPassword = strings.TrimSpace(next.AdminPassword)
+	next.WebHost = strings.TrimSpace(next.WebHost)
+	if next.WebHost == "" {
+		next.WebHost = "127.0.0.1"
 	}
-	current.WebUCHost = strings.TrimSpace(current.WebUCHost)
-	if current.WebUCHost == "" {
-		current.WebUCHost = "localhost"
+	next.WebUCHost = strings.TrimSpace(next.WebUCHost)
+	if next.WebUCHost == "" {
+		next.WebUCHost = "localhost"
 	}
-	if current.StatusCheckIntervalSeconds < 21600 {
-		current.StatusCheckIntervalSeconds = 21600
+	next.StatusCheckIntervalSeconds = boundedStatusCheckSeconds(next.StatusCheckIntervalSeconds)
+	if next.MaxChatHistoryLength <= 0 {
+		next.MaxChatHistoryLength = 12000
 	}
-	if current.MaxChatHistoryLength <= 0 {
-		current.MaxChatHistoryLength = 12000
-	}
+	publish(next)
 }
 
 func Get() Settings {
 	currentMu.RLock()
 	defer currentMu.RUnlock()
 	return current
+}
+
+func publish(next Settings) {
+	currentMu.Lock()
+	current = next
+	currentMu.Unlock()
 }
 
 // ensureConfig 缺配置时复制示例文件。
@@ -126,35 +146,44 @@ func writeConfig(s Settings) error {
 }
 
 func Update(patch map[string]any) (Settings, error) {
-	currentMu.Lock()
-	defer currentMu.Unlock()
-	previous := current
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	previous := Get()
+	next := previous
 	for k, v := range patch {
 		switch k {
 		case "proxy":
-			current.Proxy = strings.TrimSpace(fmt.Sprint(v))
+			next.Proxy = strings.TrimSpace(fmt.Sprint(v))
 		case "admin_password":
-			current.AdminPassword = strings.TrimSpace(fmt.Sprint(v))
+			next.AdminPassword = strings.TrimSpace(fmt.Sprint(v))
 		case "status_check_interval_seconds":
-			current.StatusCheckIntervalSeconds = mustAtoi(v)
+			text := strings.TrimSpace(fmt.Sprint(v))
+			if number, ok := v.(float64); ok {
+				text = strconv.FormatFloat(number, 'f', -1, 64)
+			}
+			seconds, err := strconv.Atoi(text)
+			if err != nil || seconds != boundedStatusCheckSeconds(seconds) {
+				return previous, ErrInvalidStatusCheckInterval
+			}
+			next.StatusCheckIntervalSeconds = seconds
 		case "retry_count":
-			current.RetryCount = mustAtoi(v)
+			next.RetryCount = mustAtoi(v)
 		case "chat_delete":
-			current.ChatDelete = mustBool(v)
+			next.ChatDelete = mustBool(v)
 		case "max_chat_history_length":
-			current.MaxChatHistoryLength = mustAtoi(v)
+			next.MaxChatHistoryLength = mustAtoi(v)
 		case "remove_invalid_account":
-			current.RemoveInvalidAccount = mustBool(v)
+			next.RemoveInvalidAccount = mustBool(v)
 		case "detailed_api_log":
-			current.DetailedAPILog = mustBool(v)
+			next.DetailedAPILog = mustBool(v)
 		}
 	}
-	applyEnvironment(&current)
-	if err := writeConfig(current); err != nil {
-		current = previous
-		return current, err
+	applyEnvironment(&next)
+	if err := writeConfig(next); err != nil {
+		return previous, err
 	}
-	return current, nil
+	publish(next)
+	return next, nil
 }
 
 // Environment-owned secrets and deployment settings take precedence over the
@@ -177,17 +206,18 @@ func applyEnvironment(s *Settings) {
 
 // ConfigurePersistence restores durable settings before accepting requests.
 func ConfigurePersistence(data []byte, save func([]byte) error) error {
-	currentMu.Lock()
-	defer currentMu.Unlock()
-	next := current
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	next := Get()
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, &next); err != nil {
 			return err
 		}
 	}
 	applyEnvironment(&next)
-	current = next
+	next.StatusCheckIntervalSeconds = boundedStatusCheckSeconds(next.StatusCheckIntervalSeconds)
 	persistSettings = save
+	publish(next)
 	return nil
 }
 

@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 
 	"claude2api/internal/repository"
@@ -97,85 +98,144 @@ func AnthropicMessages(c *gin.Context) {
 // normalizeAnthropicMessages 归一化 Anthropic 消息，识别 tool_use / tool_result。
 // 含 tool_result 的 user 消息会被拆成 tool 角色。
 func normalizeAnthropicMessages(msgs []anthropicMessage, native bool) ([]Message, []string) {
-	out := make([]Message, 0, len(msgs))
+	capacity := len(msgs)
+	if native {
+		capacity = min(capacity, 8)
+	}
+	out := make([]Message, 0, capacity)
 	var images []string
-	for _, m := range msgs {
-		// 先尝试字符串 content。
-		var s string
-		if json.Unmarshal(m.Content, &s) == nil {
-			out = append(out, Message{Role: m.Role, Content: s})
+	foundCall := false
+	for index := range msgs {
+		i := index
+		if native {
+			i = len(msgs) - 1 - index
+		}
+		m := msgs[i]
+		// A structured call identifies the retained conversation. Earlier
+		// receipts may contain megabytes of documents or inline images.
+		if foundCall && !nativeInstructionRole(m.Role) {
 			continue
 		}
-		var blocks []map[string]any
-		if json.Unmarshal(m.Content, &blocks) != nil {
-			continue
-		}
-
-		var textParts []string
-		var imgs []string
-		var toolCalls []ToolCall
-		var toolResults []Message
-		for _, b := range blocks {
-			switch b["type"] {
-			case "text":
-				if t, ok := b["text"].(string); ok {
-					textParts = append(textParts, t)
-				}
-			case "thinking":
-				if t, ok := b["thinking"].(string); ok && t != "" && (!native || m.Role != "assistant") {
-					textParts = append(textParts, t)
-				}
-			case "image":
-				if src, ok := b["source"].(map[string]any); ok {
-					media, _ := src["media_type"].(string)
-					source, _ := src["data"].(string)
-					if src["type"] == "url" {
-						source, _ = src["url"].(string)
-					}
-					if source = normalizeImageSource(source, media); source != "" {
-						imgs = append(imgs, source)
-					}
-				}
-			case "tool_use", "server_tool_use", "mcp_tool_use":
-				if !native && b["type"] != "tool_use" {
-					continue
-				}
-				id, _ := b["id"].(string)
-				name, _ := b["name"].(string)
-				var args string
-				if !native {
-					if input, ok := b["input"].(map[string]any); ok {
-						args = argsJSON(input)
-					} else {
-						args = "{}"
-					}
-				}
-				toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
-			case "tool_result":
-				id, _ := b["tool_use_id"].(string)
-				result := Message{Role: "tool", ToolCallID: id}
-				if !native {
-					result.Content = anthropicToolResultText(b["content"])
-				}
-				toolResults = append(toolResults, result)
+		before := len(out)
+		var groupImages []string
+		out, groupImages = appendAnthropicMessage(out, m, native)
+		if native {
+			if len(out) > before && m.Role == "assistant" && len(out[before].ToolCalls) != 0 {
+				foundCall = true
 			}
-		}
-
-		text := strings.Join(textParts, "\n\n")
-		images = append(images, imgs...)
-		if m.Role == "assistant" {
-			out = append(out, Message{Role: "assistant", Content: text, ToolCalls: toolCalls, images: imgs})
-		} else if m.Role == "user" {
-			// user：先追加文本（若有），再追加 tool 结果。
-			if text != "" || (native && len(imgs) != 0) {
-				out = append(out, Message{Role: "user", Content: text, images: imgs})
+			// Keep both the order of messages and the order of parts within
+			// each message when the outer reverse traversal is undone.
+			slices.Reverse(out[before:])
+			for j := len(groupImages) - 1; j >= 0; j-- {
+				images = append(images, groupImages[j])
 			}
-			out = append(out, toolResults...)
-		} else if text != "" {
-			out = append(out, Message{Role: m.Role, Content: text})
+		} else {
+			images = append(images, groupImages...)
 		}
 	}
+	if native {
+		slices.Reverse(out)
+		slices.Reverse(images)
+	}
 	return out, images
+}
+
+// These fields suffice to identify a native call and its receipt. Other
+// block types can use the same field names with different JSON shapes.
+type anthropicBlockFields struct {
+	Type, Text, Thinking, Source, ID, Name any
+	ToolUseID                              any `json:"tool_use_id"`
+}
+
+func appendAnthropicMessage(out []Message, m anthropicMessage, native bool) ([]Message, []string) {
+	var s string
+	if len(m.Content) > 0 && m.Content[0] != '[' && json.Unmarshal(m.Content, &s) == nil {
+		return append(out, Message{Role: m.Role, Content: s}), nil
+	}
+	var textParts []string
+	var imgs []string
+	var toolCalls []ToolCall
+	var toolResults []Message
+	appendBlock := func(b *anthropicBlockFields, input, content any) {
+		switch b.Type {
+		case "text":
+			if t, ok := b.Text.(string); ok {
+				textParts = append(textParts, t)
+			}
+		case "thinking":
+			if t, ok := b.Thinking.(string); ok && t != "" && (!native || m.Role != "assistant") {
+				textParts = append(textParts, t)
+			}
+		case "image":
+			if src, ok := b.Source.(map[string]any); ok {
+				media, _ := src["media_type"].(string)
+				source, _ := src["data"].(string)
+				if src["type"] == "url" {
+					source, _ = src["url"].(string)
+				}
+				if source = normalizeImageSource(source, media); source != "" {
+					imgs = append(imgs, source)
+				}
+			}
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			if !native && b.Type != "tool_use" {
+				return
+			}
+			var args string
+			if !native {
+				if params, ok := input.(map[string]any); ok {
+					args = argsJSON(params)
+				} else {
+					args = "{}"
+				}
+			}
+			toolCalls = append(toolCalls, ToolCall{ID: strValue(b.ID), Name: strValue(b.Name), Arguments: args})
+		case "tool_result":
+			result := Message{Role: "tool", ToolCallID: strValue(b.ToolUseID)}
+			if !native {
+				result.Content = anthropicToolResultText(content)
+			}
+			toolResults = append(toolResults, result)
+		}
+	}
+	if native {
+		// nativeResults decodes the current receipt and preserves its numbers.
+		// Parsing its payload or the preceding tool's arguments here would
+		// duplicate large strings and reject numbers outside float64 range.
+		var blocks []anthropicBlockFields
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			return out, nil
+		}
+		for i := range blocks {
+			appendBlock(&blocks[i], nil, nil)
+		}
+	} else {
+		var blocks []struct {
+			anthropicBlockFields
+			Input, Content any
+		}
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			return out, nil
+		}
+		for i := range blocks {
+			b := &blocks[i]
+			appendBlock(&b.anthropicBlockFields, b.Input, b.Content)
+		}
+	}
+
+	text := strings.Join(textParts, "\n\n")
+	if m.Role == "assistant" {
+		out = append(out, Message{Role: "assistant", Content: text, ToolCalls: toolCalls, images: imgs})
+	} else if m.Role == "user" {
+		// user：先追加文本（若有），再追加 tool 结果。
+		if text != "" || (native && len(imgs) != 0) {
+			out = append(out, Message{Role: "user", Content: text, images: imgs})
+		}
+		out = append(out, toolResults...)
+	} else if text != "" {
+		out = append(out, Message{Role: m.Role, Content: text})
+	}
+	return out, imgs
 }
 
 // anthropicToolResultText 提取 tool_result 的文本内容。

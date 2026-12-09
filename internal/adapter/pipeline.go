@@ -1,8 +1,10 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -39,12 +41,31 @@ type Runner interface {
 var runner Runner = service.Dispatcher{}
 
 func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
-	raw, err := c.GetRawData()
+	raw, err := readAPIRequestBody(c)
 	c.Set("api_request", raw)
 	if err == nil {
 		err = json.Unmarshal(raw, out)
 	}
 	return raw, err
+}
+
+func readAPIRequestBody(c *gin.Context) ([]byte, error) {
+	r := c.Request
+	size := r.ContentLength
+	if r.Body == nil || size < 256<<10 || size > MaxAPIBodyBytes {
+		return c.GetRawData()
+	}
+	// Confirm that at least a quarter of a large body actually arrived before
+	// reserving its declared length. Read until EOF so chunking, read errors,
+	// and the router's MaxBytesReader still determine the real boundary.
+	prefix, err := io.ReadAll(io.LimitReader(r.Body, size/4))
+	if err != nil || int64(len(prefix)) < size/4 {
+		return prefix, err
+	}
+	b := bytes.NewBuffer(make([]byte, 0, int(size)+bytes.MinRead))
+	b.Write(prefix)
+	_, err = b.ReadFrom(r.Body)
+	return b.Bytes(), err
 }
 
 func apiBindError(c *gin.Context, err error) {

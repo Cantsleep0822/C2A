@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,44 +18,69 @@ import (
 // completion. Ordinary request errors must not cancel an unrelated session.
 type nativeResultValidationError struct{ error }
 
+// This view borrows the already-bound message content. Prior receipts may
+// contain large documents or images and need not be decoded again here.
+type nativeReceiptItem struct {
+	role, kind, callID string
+	content, isError   json.RawMessage
+}
+
+func nativeResultSuffix(input any, responseItems []map[string]json.RawMessage, claudeCode bool) ([]nativeReceiptItem, map[string]string) {
+	var items []nativeReceiptItem
+	var toolNames map[string]string
+	switch req := input.(type) {
+	case *anthropicRequest:
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			m := req.Messages[i]
+			if !nativeUserSuffixRole(m.Role) {
+				break
+			}
+			items = append(items, nativeReceiptItem{role: m.Role, content: m.Content})
+		}
+	case *openAIChatRequest:
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			m := req.Messages[i]
+			if m.Role != "tool" && !nativeUserSuffixRole(m.Role) {
+				if claudeCode && m.Role == "assistant" && len(m.ToolCalls) != 0 {
+					toolNames = make(map[string]string, len(m.ToolCalls))
+					for _, call := range m.ToolCalls {
+						toolNames[call.ID] = call.Function.Name
+					}
+				}
+				break
+			}
+			items = append(items, nativeReceiptItem{role: m.Role, callID: m.ToolCallID, content: m.Content, isError: m.IsError})
+		}
+	case *responsesRequest:
+		for i := len(responseItems) - 1; i >= 0; i-- {
+			m := responseItems[i]
+			role, kind := receiptString(m["role"]), receiptString(m["type"])
+			result := kind == "function_call_output" || kind == "custom_tool_call_output"
+			if !result && ((kind != "" && kind != "message") || (role != "" && !nativeUserSuffixRole(role))) {
+				break
+			}
+			item := nativeReceiptItem{role: role, kind: kind, content: m["content"]}
+			if result {
+				item.callID, item.content, item.isError = receiptString(m["call_id"]), m["output"], m["is_error"]
+			}
+			items = append(items, item)
+		}
+	}
+	slices.Reverse(items)
+	return items, toolNames
+}
+
+func receiptString(raw json.RawMessage) string {
+	var s string
+	_ = json.Unmarshal(raw, &s)
+	return s
+}
+
 // Only inspect the current user/tool suffix. Looking at just the last message
 // loses results followed by Claude Code reminders; searching the entire history
 // would resubmit already consumed calls.
-func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode bool) ([]service.NativeResult, string, string, error) {
-	var items []map[string]json.RawMessage
-	key := "messages"
-	if endpoint == "responses" {
-		key = "input"
-	}
-	if json.Unmarshal(body[key], &items) != nil {
-		return nil, "", "", nil // Responses also accepts a plain input string.
-	}
-	value := func(raw json.RawMessage) string {
-		var s string
-		_ = json.Unmarshal(raw, &s)
-		return s
-	}
-	isSuffix := func(item map[string]json.RawMessage) bool {
-		role, kind := value(item["role"]), value(item["type"])
-		if endpoint == "responses" {
-			return kind == "function_call_output" || kind == "custom_tool_call_output" ||
-				((kind == "" || kind == "message") && (role == "" || nativeUserSuffixRole(role)))
-		}
-		return nativeUserSuffixRole(role) || (endpoint == "chat/completions" && role == "tool")
-	}
-	start := len(items)
-	for start > 0 && isSuffix(items[start-1]) {
-		start--
-	}
-	toolNames := map[string]string{}
-	if claudeCode && endpoint == "chat/completions" && start > 0 && value(items[start-1]["role"]) == "assistant" {
-		var calls []openAIToolCall
-		if json.Unmarshal(items[start-1]["tool_calls"], &calls) == nil {
-			for _, call := range calls {
-				toolNames[call.ID] = call.Function.Name
-			}
-		}
-	}
+func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoint string, claudeCode bool) ([]service.NativeResult, string, string, error) {
+	items, toolNames := nativeResultSuffix(input, responseItems, claudeCode)
 	type userText struct {
 		index int
 		text  string
@@ -63,37 +89,46 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 	var context []userText
 	var contextErr, resultErr error
 	lastResult := -1
+	readContextBlock := func(index int, kind string, raw json.RawMessage) {
+		if kind != "text" && kind != "input_text" {
+			contextErr = fmt.Errorf("media accompanying tool results must be inside the result or explicitly linked to its current tool call ID")
+			return
+		}
+		var text string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
+			contextErr = fmt.Errorf("user text must be a string")
+		} else if text != "" {
+			context = append(context, userText{index, text})
+		}
+	}
 	readContext := func(index int, raw json.RawMessage) {
 		var s string
-		if json.Unmarshal(raw, &s) == nil {
+		if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &s) == nil {
 			if s != "" {
 				context = append(context, userText{index, s})
 			}
 			return
 		}
-		var blocks []map[string]any
+		var blocks []map[string]json.RawMessage
 		if json.Unmarshal(raw, &blocks) != nil {
 			contextErr = fmt.Errorf("invalid content after tool results")
 			return
 		}
 		for _, block := range blocks {
-			if block["type"] != "text" && block["type"] != "input_text" {
-				contextErr = fmt.Errorf("media accompanying tool results must be inside the result or explicitly linked to its current tool call ID")
-				continue
-			}
-			text, ok := block["text"].(string)
-			if !ok {
-				contextErr = fmt.Errorf("user text must be a string")
-			} else if text != "" {
-				context = append(context, userText{index, text})
-			}
+			readContextBlock(index, receiptString(block["type"]), block["text"])
 		}
 	}
-	addResult := func(index int, item map[string]json.RawMessage, idKey, contentKey string) error {
-		results = append(results, service.NativeResult{ID: value(item[idKey]), Content: ""})
+	addResult := func(index int, callID string, raw, isError json.RawMessage) error {
+		results = append(results, service.NativeResult{ID: callID, Content: ""})
 		result := &results[len(results)-1]
 		lastResult = index
-		if raw, ok := item[contentKey]; ok || endpoint != "messages" {
+		if len(raw) != 0 && raw[0] == '"' {
+			var text string
+			if json.Unmarshal(raw, &text) != nil {
+				return fmt.Errorf("invalid tool result content")
+			}
+			result.Content = text
+		} else if len(raw) != 0 || endpoint != "messages" {
 			decoder := json.NewDecoder(bytes.NewReader(raw))
 			decoder.UseNumber()
 			if decoder.Decode(&result.Content) != nil {
@@ -103,8 +138,8 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 		if err := normalizeNativeResultContent(result.Content); err != nil {
 			return err
 		}
-		if raw := item["is_error"]; len(raw) > 0 && string(raw) != "null" {
-			if json.Unmarshal(raw, &result.IsError) != nil {
+		if len(isError) > 0 && string(isError) != "null" {
+			if json.Unmarshal(isError, &result.IsError) != nil {
 				return fmt.Errorf("tool result is_error must be a boolean")
 			}
 		} else if name := toolNames[result.ID]; name != "" {
@@ -112,40 +147,35 @@ func nativeResults(body map[string]json.RawMessage, endpoint string, claudeCode 
 		}
 		return nil
 	}
-	for index, item := range items[start:] {
-		if role := value(item["role"]); role == "system" || role == "developer" {
+	for index, item := range items {
+		if nativeInstructionRole(item.role) {
 			continue // Extracted as system instructions, never as tool/user data.
 		}
 		if endpoint == "messages" {
 			var blocks []map[string]json.RawMessage
-			if json.Unmarshal(item["content"], &blocks) != nil {
-				readContext(index, item["content"])
+			if json.Unmarshal(item.content, &blocks) != nil {
+				readContext(index, item.content)
 				continue
 			}
 			for _, block := range blocks {
-				if value(block["type"]) != "tool_result" {
-					data, _ := json.Marshal([]any{block})
-					readContext(index, data)
+				if kind := receiptString(block["type"]); kind != "tool_result" {
+					readContextBlock(index, kind, block["text"])
 					continue
 				}
-				if err := addResult(index, block, "tool_use_id", "content"); err != nil {
+				if err := addResult(index, receiptString(block["tool_use_id"]), block["content"], block["is_error"]); err != nil {
 					if resultErr == nil {
 						resultErr = err
 					}
 				}
 			}
-		} else if value(item["role"]) == "tool" || value(item["type"]) == "function_call_output" || value(item["type"]) == "custom_tool_call_output" {
-			idKey, contentKey := "tool_call_id", "content"
-			if endpoint == "responses" {
-				idKey, contentKey = "call_id", "output"
-			}
-			if err := addResult(index, item, idKey, contentKey); err != nil {
+		} else if item.role == "tool" || item.kind == "function_call_output" || item.kind == "custom_tool_call_output" {
+			if err := addResult(index, item.callID, item.content, item.isError); err != nil {
 				if resultErr == nil {
 					resultErr = err
 				}
 			}
 		} else {
-			content := item["content"]
+			content := item.content
 			if claudeCode && endpoint == "chat/completions" {
 				var err error
 				content, err = joinClaudeCodeToolMedia(content, toolNames, results)
@@ -220,6 +250,9 @@ var claudeCodeToolMediaMarker = regexp.MustCompile(`^\[From the result of (.+) \
 // by a user message with an explicit tool name and ID. Reattach only media in
 // that envelope to a result in this suffix, preserving independent user text.
 func joinClaudeCodeToolMedia(raw json.RawMessage, names map[string]string, results []service.NativeResult) (json.RawMessage, error) {
+	if len(raw) == 0 || raw[0] != '[' {
+		return raw, nil
+	}
 	var blocks []any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
@@ -228,9 +261,10 @@ func joinClaudeCodeToolMedia(raw json.RawMessage, names map[string]string, resul
 	}
 	remaining := make([]any, 0, len(blocks))
 	resultIndex := -1
+	linked := false
 	for index, item := range blocks {
 		block, _ := item.(map[string]any)
-		if block["type"] == "text" {
+		if block["type"] == "text" || block["type"] == "input_text" {
 			text, _ := block["text"].(string)
 			match := claudeCodeToolMediaMarker.FindStringSubmatch(strings.TrimSpace(text))
 			resultIndex = -1
@@ -287,6 +321,10 @@ func joinClaudeCodeToolMedia(raw json.RawMessage, names map[string]string, resul
 			return raw, fmt.Errorf("linked tool media requires text or content blocks in its result")
 		}
 		result.Content = append(content, media...)
+		linked = true
+	}
+	if !linked {
+		return raw, nil
 	}
 	return json.Marshal(remaining)
 }

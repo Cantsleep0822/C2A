@@ -70,7 +70,7 @@ func upstreamRejection(status int, stage string) error {
 		message += "; refresh the account session"
 	case 403:
 		code = "upstream_access_denied"
-		message += "; check account access and Render outbound connectivity"
+		message += "; the upstream denied access to this operation"
 	case 429:
 		code = "upstream_rate_limited"
 		message += "; account quota or upstream rate limit reached"

@@ -11,28 +11,49 @@ import (
 	"gorm.io/gorm"
 )
 
-var nativeLogWrites = struct {
-	sync.Mutex
-	slots   chan struct{}
-	pending sync.WaitGroup
-	closing bool
-}{slots: make(chan struct{}, 4)}
+const (
+	maxBackgroundLogWrites    = 4
+	maxBackgroundLogBodyBytes = 32 << 20
+)
 
-// Keep normal API responses independent of audit I/O. When the bounded
-// background capacity is full, keep the same backpressure as a direct write.
-func RecordNativeCall(entry APILog, usage *UsageRecord) {
-	nativeLogWrites.Lock()
-	if db == nil || nativeLogWrites.closing {
-		nativeLogWrites.Unlock()
+var apiLogWrites struct {
+	sync.Mutex
+	background, bodyBytes int
+	pending               sync.WaitGroup
+	closing               bool
+}
+
+// RecordAPICall accepts a finished audit record, with optional model usage.
+// At capacity the caller writes its own record. No handler or raw request
+// is queued, and detailed records keep their full redacted bodies on disk.
+func RecordAPICall(entry APILog, usage *UsageRecord) {
+	bodyBytes := len(entry.Request) + len(entry.Response)
+	apiLogWrites.Lock()
+	if db == nil || apiLogWrites.closing {
+		apiLogWrites.Unlock()
+		slog.Warn("[调用日志] 数据库未就绪或正在关闭，无法写入", "request_id", entry.RequestID, "endpoint", entry.Endpoint, "status", entry.StatusCode)
 		return
 	}
-	nativeLogWrites.pending.Add(1)
-	nativeLogWrites.Unlock()
+	background := apiLogWrites.background < maxBackgroundLogWrites && bodyBytes <= maxBackgroundLogBodyBytes-apiLogWrites.bodyBytes
+	if background {
+		apiLogWrites.background++
+		apiLogWrites.bodyBytes += bodyBytes
+	}
+	apiLogWrites.pending.Add(1)
+	apiLogWrites.Unlock()
 	if entry.CreatedAt == "" {
 		entry.CreatedAt = nowUTC()
 	}
 	write := func() {
-		defer nativeLogWrites.pending.Done()
+		defer func() {
+			if background {
+				apiLogWrites.Lock()
+				apiLogWrites.background--
+				apiLogWrites.bodyBytes -= bodyBytes
+				apiLogWrites.Unlock()
+			}
+			apiLogWrites.pending.Done()
+		}()
 		InsertAPILog(entry)
 		if usage != nil {
 			if err := InsertUsage(*usage); err != nil {
@@ -40,13 +61,9 @@ func RecordNativeCall(entry APILog, usage *UsageRecord) {
 			}
 		}
 	}
-	select {
-	case nativeLogWrites.slots <- struct{}{}:
-		go func() {
-			defer func() { <-nativeLogWrites.slots }()
-			write()
-		}()
-	default:
+	if background {
+		go write()
+	} else {
 		write()
 	}
 }

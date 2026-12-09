@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -10,9 +12,14 @@ import (
 var mediaDataURI = regexp.MustCompile(`data:[^;,\s]+;base64,[A-Za-z0-9+/=_-]+`)
 
 func RequestLog(raw json.RawMessage) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
 	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if err := decoder.Decode(&value); err != nil {
 		return nil, err
+	}
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil, errors.New("unexpected data after JSON request")
 	}
 	return json.Marshal(RedactMedia(value))
 }
@@ -49,6 +56,9 @@ func RedactMedia(value any) any {
 			item[i] = RedactMedia(child)
 		}
 	case string:
+		if !strings.Contains(item, ";base64,") {
+			return item
+		}
 		return mediaDataURI.ReplaceAllStringFunc(item, func(media string) string {
 			metadata, payload, _ := strings.Cut(media, ";base64,")
 			return fmt.Sprintf("[媒体内容未保存，类型 %s，Base64 字符数 %d]", strings.TrimPrefix(metadata, "data:"), len(payload))

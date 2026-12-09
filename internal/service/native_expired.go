@@ -46,6 +46,8 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 
 const nativeClientToolTimeoutText = "No result received from client-side tool execution after waiting 4 minutes. The client may have disconnected or the tool may be unresponsive. Consider using an alternative approach."
 
+const nativeTimeoutSourceActive = "tool_timeout_source_active"
+
 func nativeClientToolTimedOut(call, result NativeBlock) bool {
 	if result.Type != "tool_result" || result.Field("tool_use_id") != call.ID ||
 		result.Field("is_error") != true || result.Field("tool_origin") == "first_party" ||
@@ -58,9 +60,16 @@ func nativeClientToolTimedOut(call, result NativeBlock) bool {
 	}
 	// The conversation snapshot can omit meta even for an upstream timeout.
 	// Require the provider's entire synthetic receipt and its elapsed wait.
-	var content []struct{ Type, Text string }
-	if json.Unmarshal(result.Extra["content"], &content) != nil || len(content) != 1 ||
-		content[0].Type != "text" || content[0].Text != nativeClientToolTimeoutText {
+	raw := result.Extra["content"]
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		var content []struct{ Type, Text string }
+		if json.Unmarshal(raw, &content) != nil || len(content) != 1 || content[0].Type != "text" {
+			return false
+		}
+		text = content[0].Text
+	}
+	if text != nativeClientToolTimeoutText {
 		return false
 	}
 	var sent, expired time.Time
@@ -76,21 +85,21 @@ func nativeClientToolTimedOut(call, result NativeBlock) bool {
 // never crossed this gateway. Stopping the completion can leave its last such
 // call unanswered. No real result, first-party action or final answer is safe
 // to discard. The caller's actual receipt remains the only executed result.
-func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, bool) {
-	if snapshot == nil {
-		return nil, false
+func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, string) {
+	if snapshot == nil || call.ID == "" || !s.pending[call.ID] {
+		return nil, "tool_timeout_unverified"
 	}
 	branch, err := nativeForkBranch(snapshot, s.parent)
 	if err != nil {
-		return nil, false
+		return nil, "source_history_incomplete"
 	}
 	last := branch[len(branch)-1]
 	var sender, stop string
 	_ = json.Unmarshal(last.Fields["sender"], &sender)
 	_ = json.Unmarshal(last.Fields["stop_reason"], &stop)
 	var content []NativeBlock
-	if sender != "assistant" || stop != "user_canceled" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
-		return nil, false
+	if sender != "assistant" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
+		return nil, "tool_timeout_unverified"
 	}
 	start := -1
 	known := map[string]bool{}
@@ -105,17 +114,17 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 			known[block.ID] = true
 		}
 		if block.ID == call.ID {
-			if start >= 0 || call.ID == "" || block.Type != "tool_use" || block.Name != call.Name ||
+			if start >= 0 || block.Type != "tool_use" || block.Name != call.Name ||
 				block.Field("tool_origin") == "first_party" || !sameNativeRawJSON(block.Input, call.Input) {
-				return nil, false
+				return nil, "tool_timeout_unverified"
 			}
 			start = i
 		} else if start < 0 && block.Field("tool_use_id") == call.ID {
-			return nil, false
+			return nil, "tool_timeout_unverified"
 		}
 	}
 	if start < 0 {
-		return nil, false
+		return nil, "tool_timeout_unverified"
 	}
 	pending, originalTimedOut := content[start], false
 	seen := map[string]bool{call.ID: true}
@@ -123,30 +132,50 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 		switch block.Type {
 		case "tool_result":
 			if pending.ID == "" || !nativeClientToolTimedOut(pending, block) {
-				return nil, false
+				return nil, "tool_timeout_unverified"
 			}
-			originalTimedOut = originalTimedOut || pending.ID == call.ID
+			if pending.ID == call.ID {
+				originalTimedOut = true
+			}
 			pending = NativeBlock{}
 		case "tool_use":
 			if !originalTimedOut || pending.ID != "" || block.ID == "" || known[block.ID] || seen[block.ID] ||
 				!s.acceptsQuotaContextTool(block) || validateNativeToolArguments(&block, s.freeform) != nil {
-				return nil, false
+				return nil, "tool_timeout_tail_unverified"
 			}
 			pending, seen[block.ID] = block, true
 		case "text":
 			if pending.ID != "" || !originalTimedOut {
-				return nil, false
+				return nil, "tool_timeout_tail_unverified"
 			}
 		case "thinking", "redacted_thinking":
 		default:
-			return nil, false
+			return nil, "tool_timeout_tail_unverified"
 		}
 	}
 	lastType := content[len(content)-1].Type
-	if !originalTimedOut || (lastType != "tool_result" && lastType != "tool_use") {
-		return nil, false
+	if !originalTimedOut {
+		return nil, "tool_timeout_unverified"
 	}
-	return content[start:], true
+	switch stop {
+	case "end_turn":
+		// No stop request is needed. Preserve any final answer or unresolved
+		// action after the timeout instead of advancing past it.
+		if lastType != "tool_result" {
+			return nil, "tool_timeout_terminal_output"
+		}
+	case "", "tool_use", "pause_turn":
+		// The tail has been checked for unrelated calls and actual receipts.
+		// Only a new, verified snapshot after the scoped stop permits recovery.
+		return nil, nativeTimeoutSourceActive
+	case "user_canceled":
+	default:
+		return nil, "source_stop_unconfirmed"
+	}
+	if lastType != "tool_result" && lastType != "tool_use" {
+		return nil, "tool_timeout_tail_unverified"
+	}
+	return content[start:], ""
 }
 
 func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativeSession, r NativeRequest, original NativeTurn, failure *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
@@ -162,11 +191,11 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		blockQuotaContext(failure, r.Observe, err.Error())
 		return original, failure
 	}
-	tail, verified := s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+	tail, reason := s.verifyToolTimeout(snapshot, s.pendingCalls[id])
 	// A closed SSE need not mean generation stopped. Once the original
 	// receiver's exact timeout is visible, stop the scoped completion and
 	// re-read its terminal snapshot, including any unobserved retry calls.
-	if aborter, ok := s.backend.(nativeCompletionAborter); ok && !verified && s.pendingReceiverTimedOut(snapshot) {
+	if aborter, ok := s.backend.(nativeCompletionAborter); ok && reason == nativeTimeoutSourceActive {
 		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		stopErr := aborter.Abort(stopCtx)
 		cancel()
@@ -176,15 +205,10 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		}
 		s.closeStream()
 		s.closedPending = true
-		snapshot, err = readNativeRecoverySnapshot(ctx, s)
-		if err != nil {
-			blockQuotaContext(failure, r.Observe, err.Error())
-			return original, failure
-		}
-		tail, verified = s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+		tail, reason = s.confirmStoppedTool(ctx, s.pendingCalls[id])
 	}
-	if !verified {
-		blockQuotaContext(failure, r.Observe, "tool_timeout_unverified")
+	if reason != "" {
+		blockQuotaContext(failure, r.Observe, reason)
 		return original, failure
 	}
 	last := len(s.receipts) - 1
@@ -219,6 +243,29 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		return out, nil
 	}
 	return out, cause
+}
+
+// A scoped stop can be acknowledged before the saved assistant message shows
+// its terminal state. Re-read only while the exact same receiver is still
+// verifiably expired on the selected branch. Never resend the stop or receipt.
+func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock) ([]NativeBlock, string) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		snapshot, err := readNativeRecoverySnapshot(ctx, s)
+		if err != nil {
+			return nil, err.Error()
+		}
+		tail, reason := s.verifyToolTimeout(snapshot, call)
+		if reason != nativeTimeoutSourceActive || attempt == 2 {
+			return tail, reason
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "source_stop_unconfirmed"
+		case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+		}
+	}
 }
 
 // Completed main sessions can use verified history when cross-account native

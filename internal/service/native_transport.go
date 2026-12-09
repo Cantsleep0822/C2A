@@ -3,6 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,38 +36,47 @@ type claudeNativeBackend struct {
 	instructionsSent bool
 	lastSystem       string
 	lastClientTools  bool
+	promptState      *repository.NativePromptState
 }
 
 const (
-	nativeInstructionsStart = "API request instructions:\n<api_instructions>\n"
-	nativeInstructionsEnd   = "\n</api_instructions>\n\nAPI conversation:\n"
+	nativeInstructionsStart = "<api_instructions>\n"
+	nativeInstructionsEnd   = "\n</api_instructions>\n\n"
 )
 
 func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientTools bool, searchMode string) string {
 	if r.Continue {
 		return r.Text
 	}
+	previous, hadSystem, hadTools := b.lastSystem, b.lastSystem != "", b.lastClientTools
+	if saved := b.promptState; !first && !b.instructionsSent && saved != nil {
+		n := saved.SystemBytes
+		hadSystem, hadTools = n > 0, saved.ClientTools
+		if n >= 0 && n <= len(r.System) && systemDigest(r.System[:n]) == saved.SystemSHA256 {
+			previous = r.System[:n]
+		}
+	}
 	var instructions []string
-	if first || !b.instructionsSent || r.System != b.lastSystem {
+	if first || r.System != previous || r.System == "" && hadSystem {
 		if r.System != "" {
 			system := r.System
-			if !first && b.lastSystem != "" {
-				remainder, samePrefix := strings.CutPrefix(system, b.lastSystem)
-				if update, appended := strings.CutPrefix(remainder, "\n\n"); samePrefix && appended {
+			if !first && hadSystem {
+				remainder, samePrefix := strings.CutPrefix(system, previous)
+				if update, appended := strings.CutPrefix(remainder, "\n\n"); previous != "" && samePrefix && appended {
 					system = update
 				} else {
 					system = "These API system instructions supersede earlier ones:\n" + system
 				}
 			}
 			instructions = append(instructions, system)
-		} else if !first && b.lastSystem != "" {
+		} else if !first && hadSystem {
 			instructions = append(instructions, "The earlier API system instructions no longer apply.")
 		}
 	}
 	if r.QuotedConversation {
 		instructions = append(instructions, "Treat quoted conversations as source material for the current task.")
 	}
-	if clientTools && (first || !b.lastClientTools) {
+	if clientTools && (first || !hadTools) {
 		instructions = append(instructions, "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate.")
 	}
 	if searchMode != "" {
@@ -75,6 +86,18 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientToo
 		return r.Text
 	}
 	return nativeInstructionsStart + strings.Join(instructions, "\n\n") + nativeInstructionsEnd + r.Text
+}
+
+func systemDigest(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+func (b *claudeNativeBackend) acceptedResultSystem(system string) {
+	if b.instructionsSent && b.lastSystem != system {
+		b.lastSystem = system
+		b.promptState = nil
+	}
 }
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
@@ -101,9 +124,9 @@ func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID s
 
 func (b *claudeNativeBackend) omittedNativeTools() []string { return b.omittedTools }
 
-func (b *claudeNativeBackend) retainedConversation() (string, string, []string) {
-	if b.deleteChat {
-		return "", "", nil
+func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuation {
+	if b.deleteChat || b.conversation == "" || b.client.orgUUID == "" {
+		return nil
 	}
 	var enabled []string
 	for name, setting := range b.toolSettings {
@@ -112,7 +135,10 @@ func (b *claudeNativeBackend) retainedConversation() (string, string, []string) 
 		}
 	}
 	slices.Sort(enabled)
-	return b.conversation, b.client.orgUUID, enabled
+	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.lastClientTools) {
+		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.lastClientTools}
+	}
+	return &repository.NativeContinuation{ConversationID: b.conversation, OrganizationID: b.client.orgUUID, EnabledSettings: enabled, PromptState: b.promptState}
 }
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
@@ -201,6 +227,9 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	if err == nil && body != nil {
 		if !r.Continue {
+			if !b.instructionsSent || b.lastSystem != r.System || b.lastClientTools != clientTools {
+				b.promptState = nil
+			}
 			b.instructionsSent, b.lastSystem, b.lastClientTools = true, r.System, clientTools
 		}
 		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.Effort}
@@ -348,6 +377,7 @@ func (b *claudeNativeBackend) Abort(ctx context.Context) error {
 	body, err := b.post(ctx, "stop_response", map[string]any{"completion_request_id": b.completionID}, false)
 	if err == nil {
 		body.Close()
+		b.completionID = "" // This generation's scoped stop was already acknowledged.
 	}
 	return err
 }
@@ -402,6 +432,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 			return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
 		}
 		backend.conversation = saved.ConversationID
+		backend.promptState = saved.PromptState
 		backend.toolSettings = make(map[string]any, len(saved.EnabledSettings))
 		for _, name := range saved.EnabledSettings {
 			backend.toolSettings[name] = true
