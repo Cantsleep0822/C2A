@@ -35,7 +35,7 @@ type claudeNativeBackend struct {
 	webGeneration    repository.NativeWebGeneration
 	instructionsSent bool
 	lastSystem       string
-	lastClientTools  bool
+	toolNoteSent     bool
 	promptState      *repository.NativePromptState
 }
 
@@ -44,14 +44,14 @@ const (
 	nativeInstructionsEnd   = "\n</api_instructions>\n\n"
 )
 
-func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientTools bool, searchMode string) string {
+func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNote bool, searchMode string) string {
 	if r.Continue {
 		return r.Text
 	}
-	previous, hadSystem, hadTools := b.lastSystem, b.lastSystem != "", b.lastClientTools
+	previous, hadSystem := b.lastSystem, b.lastSystem != ""
 	if saved := b.promptState; !first && !b.instructionsSent && saved != nil {
 		n := saved.SystemBytes
-		hadSystem, hadTools = n > 0, saved.ClientTools
+		hadSystem = n > 0
 		if n >= 0 && n <= len(r.System) && systemDigest(r.System[:n]) == saved.SystemSHA256 {
 			previous = r.System[:n]
 		}
@@ -76,7 +76,7 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, clientToo
 	if r.QuotedConversation {
 		instructions = append(instructions, "Treat quoted conversations as source material for the current task.")
 	}
-	if clientTools && (first || !hadTools) {
+	if addToolNote {
 		instructions = append(instructions, "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate.")
 	}
 	if searchMode != "" {
@@ -135,8 +135,8 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 		}
 	}
 	slices.Sort(enabled)
-	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.lastClientTools) {
-		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.lastClientTools}
+	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent) {
+		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent}
 	}
 	return &repository.NativeContinuation{ConversationID: b.conversation, OrganizationID: b.client.orgUUID, EnabledSettings: enabled, PromptState: b.promptState}
 }
@@ -192,20 +192,24 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	if first {
 		parent = "00000000-0000-4000-8000-000000000000"
 	}
-	clientTools := false
-	for _, tool := range r.Tools {
-		typ, _ := tool["type"].(string)
-		name, _ := tool["name"].(string)
-		if _, server := BuiltinToolKind(typ); !server && !r.CloseAfterTurn && r.Managed[name] == nil {
-			clientTools = true
-			break
+	// Temporarily hiding tools does not remove their workspace note from this branch.
+	hadToolNote := !first && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools)
+	addToolNote := false
+	if !hadToolNote && !r.Continue && !r.CloseAfterTurn {
+		for _, tool := range r.Tools {
+			typ, _ := tool["type"].(string)
+			name, _ := tool["name"].(string)
+			if _, server := BuiltinToolKind(typ); !server && r.Managed[name] == nil {
+				addToolNote = true
+				break
+			}
 		}
 	}
 	// Keep system instructions in conversation history. The web style can be
 	// ignored by upstream defaults, so duplicating the same input there adds no
 	// guarantee. Reintroduce system instructions only when their value changes.
 	payload := map[string]any{
-		"prompt": b.completionPrompt(r, first, clientTools, plan.searchMode), "model": CanonicalModel(r.Model),
+		"prompt": b.completionPrompt(r, first, addToolNote, plan.searchMode), "model": CanonicalModel(r.Model),
 		"tools": plan.tools, "parent_message_uuid": parent,
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
@@ -227,10 +231,11 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	if err == nil && body != nil {
 		if !r.Continue {
-			if !b.instructionsSent || b.lastSystem != r.System || b.lastClientTools != clientTools {
+			noteSent := hadToolNote || addToolNote
+			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent {
 				b.promptState = nil
 			}
-			b.instructionsSent, b.lastSystem, b.lastClientTools = true, r.System, clientTools
+			b.instructionsSent, b.lastSystem, b.toolNoteSent = true, r.System, noteSent
 		}
 		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.Effort}
 		settings := b.webGeneration

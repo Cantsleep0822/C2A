@@ -46,7 +46,10 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 
 const nativeClientToolTimeoutText = "No result received from client-side tool execution after waiting 4 minutes. The client may have disconnected or the tool may be unresponsive. Consider using an alternative approach."
 
-const nativeTimeoutSourceActive = "tool_timeout_source_active"
+const (
+	nativeTimeoutSourceActive   = "tool_timeout_source_active"
+	nativeTimeoutTerminalOutput = "tool_timeout_terminal_output"
+)
 
 func nativeClientToolTimedOut(call, result NativeBlock) bool {
 	if result.Type != "tool_result" || result.Field("tool_use_id") != call.ID ||
@@ -162,7 +165,7 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 		// No stop request is needed. Preserve any final answer or unresolved
 		// action after the timeout instead of advancing past it.
 		if lastType != "tool_result" {
-			return nil, "tool_timeout_terminal_output"
+			return nil, nativeTimeoutTerminalOutput
 		}
 	case "", "tool_use", "pause_turn":
 		// The tail has been checked for unrelated calls and actual receipts.
@@ -209,6 +212,13 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 	}
 	if reason != "" {
 		blockQuotaContext(failure, r.Observe, reason)
+		if reason == nativeTimeoutTerminalOutput {
+			// The selected generation already ended. Detach its local stream
+			// so session cleanup does not send another upstream stop.
+			s.closeStream()
+			failure = pauseNativeToolResult(failure)
+			failure.Message = "The web tool receiver timed out. The original turn ended without accepting your late tool result. Check the original web conversation (" + reason + ")."
+		}
 		return original, failure
 	}
 	last := len(s.receipts) - 1

@@ -1,10 +1,10 @@
 # claude2api
 
-当前版本为 `v1.4.3`。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 `v1.4.4`。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
-已部署链路的 Claude Code 实测覆盖长文本、Workflow、图片、工具成功与失败、取消和跨进程追问。慢 Bash 和雨夜便利店任务各复现一次 424，本版源码的对应回归、实测边界及部署后复测条件见[验收记录](docs/VALIDATION.md)。
+在 `v1.4.3` 的真实 Claude Code 复测中，406 KB 长文本推理与独立穷举吻合。251 秒 Bash 的晚到回执被上游拒绝，雨夜便利店原题在第 37 轮遇到上游额度限制。逐次调用、实际产物和 `v1.4.4` 的本机回归结果见[验收记录](docs/VALIDATION.md)。
 
 ## 本次融合内容
 

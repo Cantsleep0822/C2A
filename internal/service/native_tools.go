@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -56,11 +57,98 @@ func compatibleNativeTools(active, requested []map[string]any) bool {
 	for _, tool := range active {
 		name, _ := tool["name"].(string)
 		next, exists := byName[name]
-		if !exists || !sameJSON(nativeToolContract(tool), nativeToolContract(next)) {
+		if !exists || !EqualToolJSON(nativeToolContract(tool), nativeToolContract(next)) {
 			return false
 		}
 	}
 	return true
+}
+
+// EqualToolJSON compares the wire values of tool descriptors. Keep the common
+// byte-identical case cheap, and compare decimal numbers without float64 rounding.
+func EqualToolJSON(a, b any) bool {
+	left, errA := json.Marshal(a)
+	right, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if bytes.Equal(left, right) {
+		return true
+	}
+	// Marshal orders object keys, including in nested schema objects.
+	leftDecoder := json.NewDecoder(bytes.NewReader(left))
+	rightDecoder := json.NewDecoder(bytes.NewReader(right))
+	leftDecoder.UseNumber()
+	rightDecoder.UseNumber()
+	for {
+		leftToken, errA := leftDecoder.Token()
+		rightToken, errB := rightDecoder.Token()
+		if errA != nil || errB != nil {
+			return errA == io.EOF && errB == io.EOF
+		}
+		if leftToken != rightToken {
+			leftNumber, okA := leftToken.(json.Number)
+			rightNumber, okB := rightToken.(json.Number)
+			if !okA || !okB || !equalToolNumber(leftNumber, rightNumber) {
+				return false
+			}
+		}
+	}
+}
+
+// With leading and trailing zeros removed, equal numbers have the same
+// digits and the same decimal point position after applying their exponent.
+func toolNumberParts(n json.Number) (digits, exponent string, point int) {
+	mantissa := strings.TrimPrefix(n.String(), "-")
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		mantissa, exponent = mantissa[:i], mantissa[i+1:]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits = strings.TrimLeft(whole+fraction, "0")
+	return strings.TrimRight(digits, "0"), exponent, len(digits) - len(fraction)
+}
+
+func equalToolNumber(a, b json.Number) bool {
+	digitsA, expA, pointA := toolNumberParts(a)
+	digitsB, expB, pointB := toolNumberParts(b)
+	if digitsA != digitsB {
+		return false
+	}
+	if digitsA == "" {
+		return true // All signed zero forms have the same value.
+	}
+	if (a[0] == '-') != (b[0] == '-') {
+		return false
+	}
+	difference := pointA - pointB
+	if expA == expB {
+		return difference == 0
+	}
+	// Compare (expA - expB + difference) to zero one decimal column at a
+	// time, without constructing a power of ten or a multiword integer.
+	for expA != "" || expB != "" {
+		var left, right int
+		left, expA = lastToolExponentDigit(expA)
+		right, expB = lastToolExponentDigit(expB)
+		difference += left - right
+		if difference%10 != 0 {
+			return false
+		}
+		difference /= 10
+	}
+	return difference == 0
+}
+
+func lastToolExponentDigit(exp string) (int, string) {
+	if exp == "" || exp == "-" || exp == "+" {
+		return 0, ""
+	}
+	last := len(exp) - 1
+	digit := int(exp[last] - '0')
+	if exp[0] == '-' {
+		digit = -digit
+	}
+	return digit, exp[:last]
 }
 
 func nativeToolContract(tool map[string]any) map[string]any {

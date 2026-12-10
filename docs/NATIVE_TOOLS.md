@@ -117,6 +117,8 @@ DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取�
 
 ## 远程 MCP
 
+同时收到 `content` 和 `structuredContent` 时，若无注释的文本块已包含同一份完整 JSON，网关向模型交付一份工具原文。比较允许 JSON 排版空白有差异。数字、字符串内容、键顺序、附加说明或注释有变化时保留两份信息。JSON 和 Streamable HTTP 的 SSE 结果均可在 4 MiB 的读取预算内返回。
+
 Responses 请求可使用：
 
 ```json

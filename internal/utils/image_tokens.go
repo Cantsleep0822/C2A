@@ -12,6 +12,7 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -61,6 +62,25 @@ func ToolArgumentField(parent map[string]any, key string) bool {
 // EstimateContentTokens excludes image encodings from text tokenization. It is
 // still an estimate: the website does not expose a Claude tokenizer contract.
 func EstimateContentTokens(value any) int {
+	images := 0
+	if blocks, ok := value.([]any); ok {
+		// Tool receipts have already been decoded. Estimate images before the
+		// JSON round trip below so it never copies their Base64 payloads.
+		var clean []any
+		for i, item := range blocks {
+			block, _ := item.(map[string]any)
+			if source, ok := APIImageSource(block); ok {
+				if clean == nil {
+					clean = slices.Clone(blocks)
+				}
+				images += EstimateImageTokens(source)
+				clean[i] = map[string]string{"type": "image"}
+			}
+		}
+		if clean != nil {
+			value = clean
+		}
+	}
 	var data []byte
 	switch v := value.(type) {
 	case string:
@@ -80,7 +100,6 @@ func EstimateContentTokens(value any) int {
 	if decoder.Decode(&decoded) != nil {
 		return 0
 	}
-	images := 0
 	var visit func(any) any
 	visit = func(value any) any {
 		switch v := value.(type) {
