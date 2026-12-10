@@ -131,6 +131,10 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started, lookupOnly)
 	var admissionFailure *service.NativeError
 	if errors.As(err, &admissionFailure) && admissionFailure.Code == "native_request_in_progress" && original.done != nil {
+		if lookupOnly && endpoint == "messages" {
+			leave := nativeRequests.joinFallback(key, original.requestID)
+			defer leave()
+		}
 		// A proxy can retry a broken socket before the original response has
 		// finished. Join its outcome briefly; never open a second generation.
 		timer := time.NewTimer(30 * time.Second)
@@ -156,7 +160,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 		var priorFailure *service.NativeError
 		if errors.As(err, &priorFailure) && priorFailure.Code == "native_request_already_processed" &&
-			serveNativeReplay(c, raw, endpoint, model, stream, includeUsage, original, started) {
+			serveNativeReplay(c, raw, endpoint, model, stream, includeUsage, key, original, started) {
 			return
 		}
 		nativeAPIError(c, err)
@@ -169,6 +173,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	defer cancel()
 	var ran bool
 	var ready, toolID string
+	var deferredTool []service.NativeEvent
 	var wire *nativeOutput
 	var heartbeat *sseWriter
 	var usage repository.TextUsage
@@ -300,7 +305,16 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				internalBlocks[e.Index] = e.Block.WebInternal
 				if !e.Block.WebInternal && e.Block.Type == "tool_use" {
 					toolID = e.Block.ID
+					if endpoint == "messages" && admission != nil && key.explicitID == "" &&
+						!e.Block.Freeform && admission.hasFallbackWaiter() {
+						deferredTool = append(deferredTool, e)
+						return
+					}
 				}
+			}
+			if len(deferredTool) > 0 && deferredTool[0].Index == e.Index {
+				deferredTool = append(deferredTool, e)
+				return
 			}
 			if internalBlocks[e.Index] {
 				return
@@ -406,8 +420,31 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		return
 	}
 	if stream {
+		if len(deferredTool) > 0 && admission.transferToolResponse(out, usage) {
+			// A waiting automatic JSON fallback gets the only executable
+			// delivery. Finish admission before signaling the old stream.
+			toolID = ""
+			timing.trace.observe(service.NativeObservation{Stage: "pending_tool_response_transferred"})
+			c.Set("native_response_transferred", true)
+			admission.finish(out, nil, ran, time.Now())
+			admission = nil
+			failure := &service.NativeError{Status: http.StatusFailedDependency, NoRetry: true,
+				Code: "native_response_transferred", Message: "This tool response is reserved for the matching non-streaming fallback request."}
+			if wire == nil && !c.Writer.Written() {
+				nativeAPIError(c, failure)
+			} else {
+				if wire == nil {
+					startOutput()
+				}
+				wire.fail(failure, out.SessionID)
+			}
+			return
+		}
 		if wire == nil {
 			startOutput()
+		}
+		for _, event := range deferredTool {
+			wire.event(event)
 		}
 		if outputSchema != nil {
 			wire.completeText(out.Blocks[0])
@@ -541,6 +578,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.ContinuationStatus = "resumed"
 	}
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
+	if c.GetBool("native_response_transferred") && c.Writer.Status() != entry.StatusCode {
+		entry.TransportStatusCode = c.Writer.Status()
+	}
 	if err != nil {
 		entry.StatusCode = 502
 		entry.Error = "Native upstream request failed"
@@ -588,6 +628,8 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 				delivery := "observed"
 				if block.ToolBlocked {
 					delivery = "blocked"
+				} else if c.GetBool("native_response_transferred") {
+					delivery = "transferred"
 				} else if err == nil && out.StopReason == "tool_use" {
 					delivery = "returned"
 				}

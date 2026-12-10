@@ -33,17 +33,24 @@ type ClaudeAccount struct {
 }
 
 func (account ClaudeAccount) UserInfo() *UserInfo {
+	return account.userInfoForOrganization("")
+}
+
+func (account ClaudeAccount) userInfoForOrganization(id string) *UserInfo {
 	info := &UserInfo{Email: account.EmailAddress, Models: []repository.AccountModel{}}
-	if len(account.Memberships) == 0 {
-		return info
-	}
-	organization := account.Memberships[0].Organization
-	info.OrgUUID = organization.UUID
-	info.SubscriptionPlan = organization.SubscriptionPlan
-	for _, model := range organization.Models {
-		if !model.Inactive {
-			info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
+	for _, membership := range account.Memberships {
+		organization := membership.Organization
+		if organization.UUID == "" || (id != "" && id != organization.UUID) {
+			continue
 		}
+		info.OrgUUID = organization.UUID
+		info.SubscriptionPlan = organization.SubscriptionPlan
+		for _, model := range organization.Models {
+			if !model.Inactive {
+				info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
+			}
+		}
+		break
 	}
 	return info
 }

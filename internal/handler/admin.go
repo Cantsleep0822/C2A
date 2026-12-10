@@ -100,11 +100,13 @@ func importAccounts(items []string) <-chan importResult {
 				defer func() { <-sem }()
 				client := service.NewClaudeAI(key, config.Get().Proxy, key)
 				info, err := client.GetUserInfo()
-				if err != nil || info == nil || info.Email == "" {
+				if err != nil || info == nil || info.Email == "" || info.OrgUUID == "" {
 					slog.Warn("[导入] 查询账号信息失败", "err", err)
 					message := "查询账号信息失败"
-					if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
+					if service.IsRejectedAccountSession(err) {
 						message = "sessionKey 已失效或格式错误"
+					} else if err == nil && info != nil && info.Email != "" {
+						message = "账号未返回可确认的组织"
 					}
 					results <- importResult{err: message}
 					return

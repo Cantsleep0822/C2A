@@ -114,7 +114,7 @@ func nativeWebIncomplete(block NativeBlock) bool {
 var nativePublicSkillTextPath = regexp.MustCompile(`^/mnt/skills/public/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:md|txt)$`)
 
 func nativeWebRecordReason(call, result NativeBlock) string {
-	if nativeWebNoopRecord(call, result) || nativeWebPathRejected(call, result) {
+	if nativeWebNoopRecord(call, result) || nativeWebPathRejected(call, result) || nativeWebBashWorkdirRejected(call, result) {
 		return ""
 	}
 	// A complete create_file contains its text in the input. A view of a
@@ -149,6 +149,48 @@ func nativeWebRecordReason(call, result NativeBlock) string {
 		return "web_tool_result_not_text"
 	}
 	return ""
+}
+
+// A literal Windows drive path cannot be entered in this Linux sandbox.
+// Accept the recorded no-op only when a single command is gated by that
+// exact failed cd and the provider confirms the shell did nothing else.
+var nativeWebWorkdirCommand = regexp.MustCompile(`^cd[ \t]+([a-zA-Z]:/[a-zA-Z0-9_./-]+)[ \t]+&&[ \t]+node[ \t]+-e[ \t]+"(?:[^"\\$\x60\x00]|\\[^\x00])*"(?:[ \t]+&&[ \t]+node[ \t]+--check[ \t]+[a-zA-Z0-9_./-]+)?(?:[ \t]+&&[ \t]+echo[ \t]+[a-zA-Z0-9_]+)?[ \t]*$`)
+
+func nativeWebBashWorkdirRejected(call, result NativeBlock) bool {
+	if call.Name != "bash_tool" || call.Field("tool_origin") != "first_party" ||
+		result.Type != "tool_result" || result.Field("tool_origin") != "first_party" ||
+		result.Field("tool_use_id") != call.ID || nativeWebIncomplete(call) || nativeWebIncomplete(result) {
+		return false
+	}
+	var args struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(call.Input)))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&args) != nil {
+		return false
+	}
+	match := nativeWebWorkdirCommand.FindStringSubmatch(args.Command)
+	if match == nil {
+		return false
+	}
+	var content []struct{ Type, Text string }
+	if json.Unmarshal(result.Extra["content"], &content) != nil || len(content) != 1 || content[0].Type != "text" {
+		return false
+	}
+	var shell struct {
+		Code   *int    `json:"returncode"`
+		Stdout *string `json:"stdout"`
+		Stderr string  `json:"stderr"`
+	}
+	decoder = json.NewDecoder(strings.NewReader(content[0].Text))
+	decoder.DisallowUnknownFields()
+	if !json.Valid([]byte(content[0].Text)) || decoder.Decode(&shell) != nil || shell.Code == nil || shell.Stdout == nil {
+		return false
+	}
+	return *shell.Code == 1 && *shell.Stdout == "" &&
+		shell.Stderr == "/bin/bash: line 1: cd: "+match[1]+": No such file or directory\n"
 }
 
 // This exact first-party validation happens before opening the file. An

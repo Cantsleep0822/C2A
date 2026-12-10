@@ -32,3 +32,33 @@ func (s *nativeSession) correctUnavailableTool(ctx context.Context, block Native
 	observe.record(NativeObservation{Stage: "unavailable_tool_corrected"})
 	return s.backend.Submit(ctx, NativeResult{ID: block.ID, IsError: true, Content: message})
 }
+
+// A new tool ID can repeat an action that already has a verified client
+// receipt. Acknowledge the suppressed call on the same receiver without
+// sending that ID to Claude Code or reusing an old result as a new one.
+func (m *NativeManager) correctDuplicateBash(ctx context.Context, s *nativeSession, block NativeBlock, observe NativeObserver) (bool, error) {
+	if !s.quotaContextActive || s.quotaContextReader != nil || s.toolCorrections >= 8 ||
+		block.Name != "Bash" || !s.claudeCodeReplayTool(block) {
+		return false, nil
+	}
+	action, ok := nativeToolActionFingerprint(block.Name, block.Input, true)
+	if !ok {
+		return false, nil
+	}
+	for _, receipt := range s.receipts {
+		call := receipt.ToolCall
+		if call == nil || call.Type != block.Type || call.Name != block.Name || receipt.ID == block.ID ||
+			receipt.Source.Delivery != nativeReceiptAccepted {
+			continue
+		}
+		old, valid := nativeToolActionFingerprint(call.Name, call.Input, true)
+		if !valid || old != action {
+			continue
+		}
+		s.toolCorrections++
+		observe.record(NativeObservation{Stage: "duplicate_tool_not_executed", Reason: "Bash"})
+		result := NativeResult{ID: block.ID, IsError: true, Content: "The gateway suppressed this duplicate Bash action. No new command ran. The earlier client receipt, including any permission decision or error, still applies. Continue from the recorded results or report the blocker."}
+		return true, m.submitNativeReceipt(ctx, s, result, block)
+	}
+	return false, nil
+}

@@ -75,7 +75,7 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 // Serve only an immutable response whose exact calls still await their first
 // receipt. Holding the session lock across delivery prevents a concurrent
 // continuation from consuming those calls halfway through the replay.
-func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, deliver func()) bool {
+func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, firstDelivery bool, deliver func() bool) bool {
 	m.mu.Lock()
 	s := m.sessions[turn.SessionID]
 	m.mu.Unlock()
@@ -92,12 +92,12 @@ func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, deliver
 			continue
 		}
 		call, exists := s.pendingCalls[block.ID]
-		// A missing receipt cannot prove a side-effecting client action never
-		// ran. Automatic transport recovery is restricted to read-only calls.
-		if !exists || !s.transportReplayRead(call) {
+		// Only a response held back from the original stream is eligible
+		// for first delivery. Replays after publication are read-only.
+		if !exists || (!firstDelivery && !s.transportReplayRead(call)) {
 			return false
 		}
-		if !s.pending[block.ID] || !exists || call.Name != block.Name || !sameNativeRawJSON(call.Input, block.Input) {
+		if !s.pending[block.ID] || call.Freeform || call.Name != block.Name || !sameNativeRawJSON(call.Input, block.Input) {
 			return false
 		}
 		count++
@@ -105,8 +105,7 @@ func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, deliver
 	if count != len(s.pending) {
 		return false
 	}
-	deliver()
-	return true
+	return deliver()
 }
 
 // MayReplayPendingRead is a cheap prefilter for the transport replay cache.

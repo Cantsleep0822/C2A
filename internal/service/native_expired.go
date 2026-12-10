@@ -48,6 +48,7 @@ const nativeClientToolTimeoutText = "No result received from client-side tool ex
 
 const (
 	nativeTimeoutSourceActive   = "tool_timeout_source_active"
+	nativeTimeoutSourceUnstored = "tool_timeout_source_unstored"
 	nativeTimeoutTerminalOutput = "tool_timeout_terminal_output"
 )
 
@@ -94,6 +95,12 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 	}
 	branch, err := nativeForkBranch(snapshot, s.parent)
 	if err != nil {
+		// The conversation read can still expose only the human message
+		// while the assistant is streaming. Distinguish that from a broken
+		// parent chain once the exact assistant message is present.
+		if !nativeSnapshotHasMessage(snapshot, s.parent) {
+			return nil, nativeTimeoutSourceUnstored
+		}
 		return nil, "source_history_incomplete"
 	}
 	last := branch[len(branch)-1]
@@ -175,10 +182,21 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 	default:
 		return nil, "source_stop_unconfirmed"
 	}
-	if lastType != "tool_result" && lastType != "tool_use" {
-		return nil, "tool_timeout_tail_unverified"
-	}
+	// Text and thinking after a timed-out receiver can be saved by a
+	// confirmed stop. Keep that tail as unpublished recovery evidence.
 	return content[start:], ""
+}
+
+func nativeSnapshotHasMessage(snapshot *nativeForkSnapshot, id string) bool {
+	for _, raw := range snapshot.Messages {
+		var message struct {
+			ID string `json:"uuid"`
+		}
+		if json.Unmarshal(raw, &message) == nil && message.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativeSession, r NativeRequest, original NativeTurn, failure *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
@@ -198,7 +216,15 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 	// A closed SSE need not mean generation stopped. Once the original
 	// receiver's exact timeout is visible, stop the scoped completion and
 	// re-read its terminal snapshot, including any unobserved retry calls.
-	if aborter, ok := s.backend.(nativeCompletionAborter); ok && reason == nativeTimeoutSourceActive {
+	// A late receipt explicitly rejected with 404 already triggers a scoped
+	// stop on failure. Request that stop before verification if the assistant
+	// has not been persisted yet. Only its terminal snapshot can prove expiry.
+	awaitingPersistence := reason == nativeTimeoutSourceUnstored &&
+		failure.Status == 404 && s.events != nil && time.Since(s.last) >= 4*time.Minute
+	if aborter, ok := s.backend.(nativeCompletionAborter); ok && (reason == nativeTimeoutSourceActive || awaitingPersistence) {
+		if awaitingPersistence {
+			r.Observe.record(NativeObservation{Stage: "tool_timeout_snapshot_pending", Status: failure.Status})
+		}
 		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		stopErr := aborter.Abort(stopCtx)
 		cancel()
@@ -267,7 +293,7 @@ func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock
 			return nil, err.Error()
 		}
 		tail, reason := s.verifyToolTimeout(snapshot, call)
-		if reason != nativeTimeoutSourceActive || attempt == 2 {
+		if (reason != nativeTimeoutSourceActive && reason != nativeTimeoutSourceUnstored) || attempt == 2 {
 			return tail, reason
 		}
 		select {

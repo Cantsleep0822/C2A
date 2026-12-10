@@ -118,6 +118,7 @@ function activeRateLimits(account) {
 
 function statusOf(a) {
   const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
+  if (credential === "organization_unavailable" || credential === "identity_mismatch") return "error";
   if (credential !== "expired" && activeRateLimits(a).length) return "limited";
   return credential || "unknown";
 }
@@ -252,9 +253,22 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 
 function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
-  if (!limits.length || statusOf(account) === "expired") return statusBadge(statusOf(account));
-  const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
-  return `<span class="account-limit" title="${esc(rateLimitText(account))}">${statusBadge("limited")}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
+  const status = statusOf(account);
+  let badge = statusBadge(status);
+  const credentialIssue = { organization_unavailable: "组织会籍不可用", identity_mismatch: "账号身份不匹配" };
+  const issue = credentialIssue[account.credential_status];
+  if (issue) return `<span class="account-limit">${badge}<small>${issue}</small></span>`;
+  if (limits.length && status === "limited") {
+    const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
+    badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
+  }
+  const operations = { conversation_creation: "建会话", thinking_settings: "思考设置" };
+  const denials = Object.entries(account.native_setup_denials || {}).filter(([operation, until]) =>
+    Object.hasOwn(operations, operation) && Date.parse(until) > Date.now());
+  if (!denials.length) return badge;
+  const label = denials.map(([operation]) => operations[operation]).join("、") + "被拒（403）";
+  const detail = denials.map(([operation, until]) => `${operations[operation]}暂停至 ${fmtTime(until)}`).join("\n");
+  return `<span class="account-limit">${badge}<small title="${esc(detail)}">${esc(label)}</small></span>`;
 }
 
 function statusCounts() {
@@ -1037,8 +1051,10 @@ const logContinuationModes = {
 
 const logTimelineStages = {
   account_setup_denied: "账号准备阶段被上游拒绝",
+  tool_receiver_denied: "原会话回执接口拒绝访问",
   quota_observed: "已观察到上游限额",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
+  tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
   tool_timeout_verified: "已核实上游工具回执等待超时",
   native_fork_denied: "原生分叉权限不足，核验原会话证据",
   recovery_start: "恢复证据已整理",
@@ -1046,10 +1062,13 @@ const logTimelineStages = {
   reading_record: "上游生成已确认，等待读取记录",
   submitting_record: "正在提交恢复记录分页",
   recovery_page_accepted: "恢复记录分页已接收",
-  recovery_page_size_fallback: "上游拒绝合并回执，候选回退到原分页大小",
+  recovery_page_size_fallback: "上游拒绝合并回执，后续候选使用兼容分页",
   recovery_web_tool_blocked: "续接流选中了未注册的网页工具",
   unavailable_tool_corrected: "已回报不可用工具，请求上游纠正",
+  duplicate_tool_not_executed: "已向上游报告重复动作未执行",
   pending_read_response_replayed: "已补发尚待回执的原读取工具响应",
+  pending_tool_response_transferred: "待交付工具转至匹配的非流式回退请求",
+  pending_tool_response_delivered: "非流式回退首次交付原工具调用",
   waiting_for_output: "上游已接收恢复回执",
   candidate_thinking: "开始收到候选思考块",
   candidate_content: "开始收到候选正文或工具块",
@@ -1057,6 +1076,16 @@ const logTimelineStages = {
   candidate_unverified: "候选未通过验证",
   recovery_blocked: "证据续接未能启动或确认",
   tool_result_system_update: "上游已接收本轮回执及追加系统消息",
+};
+
+const logSetupAccountChecks = {
+  account_check_session_rejected: "同账号查询返回 401",
+  account_check_forbidden: "同账号查询也被拒",
+  account_check_unconfirmed: "账号查询未能确认当前状态",
+  account_check_identity_mismatch: "查询返回的账号与入池记录不符",
+  account_check_organization_unconfirmed: "无法确认入池组织的会籍",
+  account_check_organization_matched: "账号身份和组织会籍匹配，准备操作被拒",
+  account_check_organization_missing: "账号结果未列出入池组织",
 };
 
 const logRecoveryReasons = {
@@ -1092,6 +1121,7 @@ const logRecoveryReasons = {
   recovery_media_unavailable: "缺少可迁移的原始图片内容",
   tool_timeout_unverified: "404 未能与原工具的上游超时记录匹配",
   tool_timeout_source_active: "工具接收端已超时，原生成尚未确认停止",
+  tool_timeout_source_unstored: "停止后仍无法读取原助理消息",
   tool_timeout_terminal_output: "接收端超时后原生成已结束，并留有后续输出",
   tool_timeout_tail_unverified: "接收端超时后的内容或工具动作未能完整核实",
   source_snapshot_unavailable: "无法读取并验证原会话快照",
@@ -1149,7 +1179,7 @@ function logNativeTimeline(log) {
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
     <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>相对请求开始</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
-      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
     </li>`).join("")}</ol>
   </section>`;
@@ -1329,7 +1359,11 @@ async function showLogDetail(id) {
 }
 
 function logOutcome(log) {
+  if (log.success && log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_transferred")) {
+    return "工具响应已转交";
+  }
   if (log.original_request_id) {
+    if (log.success) return log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_delivered") ? "回退已交付工具" : "已补发原响应";
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
   if (log.continuation_status === "paused") {
@@ -1392,7 +1426,7 @@ function renderLogResponse(log) {
     if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
-      const deliveryTitles = { returned: "已返回客户端", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
+      const deliveryTitles = { returned: "已返回客户端", transferred: "交由非流式回退交付", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
       const callViews = calls.map((b) => {
         const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
         const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;

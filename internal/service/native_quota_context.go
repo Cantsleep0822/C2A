@@ -378,12 +378,10 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		}
 	}
 	reason = "no_eligible_target"
-	pages := nativeRecoveryPages(evidence, media.blocks, false)
+	batchedPages := nativeRecoveryPages(evidence, media.blocks, false)
 	minLegacyPages := max((len(evidence)+nativeRecoveryPageBytes-1)/nativeRecoveryPageBytes, len(media.blocks)/2)
-	legacyPages := len(pages) >= minLegacyPages
-	if legacyPages {
-		pages = nativeRecoveryPages(evidence, media.blocks, true)
-	}
+	tryBatched := len(batchedPages) < minLegacyPages
+	var legacyPages [][]map[string]any
 	for attempt := 0; attempt < m.forkPolicy.attempts && ctx.Err() == nil; attempt++ {
 		select {
 		case <-m.stop:
@@ -409,6 +407,16 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			}
 		}
 		attempts++
+		// Reserve the last candidate for the compatible wire format. A
+		// previous candidate can use up an attempt before reading any page.
+		batched := tryBatched && attempt+1 < m.forkPolicy.attempts
+		pages := batchedPages
+		if !batched {
+			if legacyPages == nil {
+				legacyPages = nativeRecoveryPages(evidence, media.blocks, true)
+			}
+			pages = legacyPages
+		}
 		reader := &nativeQuotaContextReader{pages: pages, observe: observe, attempt: attempts}
 		if emit != nil {
 			attemptNumber := attempts
@@ -475,12 +483,15 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			if failure.IsUpstreamQuota() || failure.setupDenial != "" {
 				m.cooldownAfter(candidate, failure)
 			}
-			if !legacyPages && reader.phase == "submitting_record" && (failure.Status == http.StatusRequestEntityTooLarge ||
+			if failure.setupDenial != "" {
+				observe.record(NativeObservation{Stage: "account_setup_denied", Attempt: attempts, Phase: string(failure.setupDenial),
+					Status: failure.Status, Reason: failure.setupAccountCheck, UpstreamError: failure.upstreamLabel})
+			}
+			if batched && reader.phase == "submitting_record" && (failure.Status == http.StatusRequestEntityTooLarge ||
 				failure.Status == http.StatusBadRequest && failure.upstreamLabel == "invalid_request_error") {
 				// A rejected private receipt never reached the caller. Keep the
 				// existing candidate limit and try the older wire shape if needed.
-				legacyPages = true
-				pages = nativeRecoveryPages(evidence, media.blocks, true)
+				tryBatched = false
 				observe.record(NativeObservation{Stage: "recovery_page_size_fallback", Attempt: attempts, Status: failure.Status})
 			}
 		}

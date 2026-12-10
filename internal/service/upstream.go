@@ -117,7 +117,8 @@ const (
 
 func nativeSetupRejection(status int, stage nativeSetupStage, retryAfter string, data []byte) error {
 	err := upstreamResponseRejection(status, strings.ReplaceAll(string(stage), "_", " "), retryAfter, data)
-	if failure, ok := err.(*NativeError); ok && failure.Status == 403 && failure.upstreamLabel == "permission_error" {
+	if failure, ok := err.(*NativeError); ok && failure.Status == 403 &&
+		(failure.upstreamLabel == "permission_error" || failure.upstreamLabel == "permission_denied") {
 		// These two responses definitively reject account setup before a
 		// generation. Other 403s and ambiguous failures keep their own policy.
 		failure.setupDenial, failure.NoRetry = stage, true

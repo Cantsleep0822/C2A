@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -433,9 +434,16 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 		return nil, nativeSetupError(err, "session initialization")
 	}
 	if client.orgUUID == "" {
-		if _, err := client.GetUserInfo(); err != nil {
+		observed, err := client.lookupAccount(setupCtx)
+		if err != nil {
 			return nil, nativeSetupError(err, "organization lookup")
 		}
+		info := observed.UserInfo()
+		if info.OrgUUID == "" || !strings.EqualFold(account.Email, info.Email) {
+			return nil, &NativeError{Status: http.StatusForbidden, Code: "native_account_binding_unverified",
+				Message: "The selected account's identity and organization could not be verified", NoRetry: true}
+		}
+		client.orgUUID = info.OrgUUID
 	}
 	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
 	if saved != nil {
@@ -454,10 +462,55 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 	} else {
 		conv, err := client.CreateConversation(CanonicalModel(model), requestExtended)
 		if err != nil {
+			var failure *NativeError
+			if errors.As(err, &failure) && failure.setupDenial != "" {
+				failure.setupAccountRevision = account.UpdatedAt
+				probeCtx, stopProbe := context.WithTimeout(setupCtx, 2*time.Second)
+				observed, checkErr := client.lookupAccount(probeCtx)
+				stopProbe()
+				failure.setupAccountCheck = nativeSetupAccountCheck(*account, client.orgUUID, observed, checkErr)
+				if status := accountStatusFromCheck(failure.setupAccountCheck); status != "" {
+					saveCtx, stopSave := context.WithTimeout(setupCtx, time.Second)
+					repository.SaveAccountValidation(saveCtx, *account, repository.Account{Status: status}, false)
+					stopSave()
+				}
+			}
 			return nil, nativeSetupError(err, "conversation creation")
 		}
 		backend.conversation = conv
 	}
 	initialized = true
 	return backend, nil
+}
+
+// Compare a read-only response from the same credential and organization.
+// Membership confirms the account context, never permission for a write.
+func nativeSetupAccountCheck(account repository.Account, organization string, observed *ClaudeAccount, err error) string {
+	if IsRejectedAccountSession(err) {
+		return "account_check_session_rejected"
+	}
+	var failure *NativeError
+	if errors.As(err, &failure) && failure.Status == http.StatusForbidden {
+		return "account_check_forbidden"
+	}
+	if err != nil || observed == nil || observed.EmailAddress == "" {
+		return "account_check_unconfirmed"
+	}
+	if !strings.EqualFold(account.Email, observed.EmailAddress) {
+		return "account_check_identity_mismatch"
+	}
+	if organization == "" || observed.Memberships == nil {
+		return "account_check_organization_unconfirmed"
+	}
+	complete := true
+	for _, membership := range observed.Memberships {
+		if membership.Organization.UUID == organization {
+			return "account_check_organization_matched"
+		}
+		complete = complete && membership.Organization.UUID != ""
+	}
+	if !complete {
+		return "account_check_organization_unconfirmed"
+	}
+	return "account_check_organization_missing"
 }

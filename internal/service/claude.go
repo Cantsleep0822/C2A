@@ -139,9 +139,24 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 
 // GetUserInfo 查询账号信息。
 func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
+	acct, err := claudeAI.lookupAccount(claudeAI.requestContext)
+	if err != nil {
+		return nil, err
+	}
+	info := acct.userInfoForOrganization(claudeAI.orgUUID)
+	if info.OrgUUID != "" {
+		claudeAI.orgUUID = info.OrgUUID
+	}
+	return info, nil
+}
+
+func (claudeAI *ClaudeAI) lookupAccount(ctx context.Context) (*ClaudeAccount, error) {
 	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
 	if err != nil {
 		return nil, fmt.Errorf("构造请求失败: %w", err)
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
 	}
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
@@ -164,9 +179,7 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 		return nil, fmt.Errorf("解析账号信息失败: %w", err)
 	}
 
-	info := acct.UserInfo()
-	claudeAI.orgUUID = info.OrgUUID
-	return info, nil
+	return &acct, nil
 }
 
 // UploadFile 将适配层已解码的图片上传到 Claude.ai。

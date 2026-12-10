@@ -19,11 +19,9 @@ func refreshNativeModels(ctx context.Context, account repository.Account) bool {
 	if err != nil || info == nil || info.Email != account.Email || len(info.Models) == 0 {
 		return false
 	}
-	return repository.UpdateAccountContext(ctx, account.Email, func(a *repository.Account) {
-		now := time.Now().UTC()
-		a.OrgUUID, a.SubscriptionPlan = info.OrgUUID, info.SubscriptionPlan
-		a.Models, a.ModelsUpdatedAt = info.Models, &now
-	})
+	now := time.Now().UTC()
+	return repository.SaveAccountValidation(ctx, account, repository.Account{Status: "active", OrgUUID: info.OrgUUID,
+		SubscriptionPlan: info.SubscriptionPlan, Models: info.Models, ModelsUpdatedAt: &now}, false)
 }
 
 func (m *NativeManager) refreshMissingModels(ctx context.Context, accounts []repository.Account, model string) ([]repository.Account, error) {
@@ -108,7 +106,7 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 
 func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 	if e.setupDenial != "" {
-		m.rememberSetupDenial(s.account, e.setupDenial, time.Now())
+		m.rememberSetupDenial(s.account, e.setupDenial, time.Now(), e.setupAccountRevision)
 		return
 	}
 	if e.Code == "upstream_rate_limited" {
@@ -166,11 +164,19 @@ type nativeAccountUse struct {
 	create, extended, recovery bool
 }
 
-type nativeSetupDenials struct {
+type nativeSetupWindow struct {
 	create, extended time.Time
+	accountRevision  time.Time
 }
 
-func (d nativeSetupDenials) until(use nativeAccountUse) time.Time {
+func (d nativeSetupWindow) forRevision(revision time.Time) nativeSetupWindow {
+	if !d.accountRevision.IsZero() && !d.accountRevision.Equal(revision) {
+		return nativeSetupWindow{}
+	}
+	return d
+}
+
+func (d nativeSetupWindow) until(use nativeAccountUse) time.Time {
 	if use.create && (!use.extended || d.create.After(d.extended)) {
 		return d.create
 	}
@@ -180,18 +186,24 @@ func (d nativeSetupDenials) until(use nativeAccountUse) time.Time {
 	return time.Time{}
 }
 
-func (m *NativeManager) rememberSetupDenial(account string, stage nativeSetupStage, now time.Time) {
+func (m *NativeManager) pruneSetupDenials(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for account, denial := range m.setupDenied {
+		if !denial.create.After(now) && !denial.extended.After(now) {
+			delete(m.setupDenied, account)
+		}
+	}
+}
+
+func (m *NativeManager) rememberSetupDenial(account string, stage nativeSetupStage, now, revision time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.setupDenied == nil {
-		m.setupDenied = make(map[string]nativeSetupDenials)
+		m.setupDenied = make(map[string]nativeSetupWindow)
 	}
-	for id, denial := range m.setupDenied {
-		if !denial.create.After(now) && !denial.extended.After(now) {
-			delete(m.setupDenied, id)
-		}
-	}
-	denial := m.setupDenied[account]
+	denial := m.setupDenied[account].forRevision(revision)
+	denial.accountRevision = revision
 	// A short, operation-specific memory stops concurrent workflows from
 	// repeating a denial. Existing branches and quota data stay independent.
 	until := now.Add(5 * time.Minute)
@@ -215,7 +227,7 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		account := accounts[index]
 		reason, until := m.accountReason(account, model, now)
 		if reason == "ready" || reason == "busy" {
-			if deniedUntil := m.setupDenied[account.Email].until(use); deniedUntil.After(now) {
+			if deniedUntil := m.setupDenied[account.Email].forRevision(account.UpdatedAt).until(use); deniedUntil.After(now) {
 				reason, until = "setup_denied", time.Time{}
 			}
 		}
@@ -264,6 +276,29 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		e.RetryAfter = max(1, int(earliest.Sub(now).Seconds()+0.999))
 	}
 	return "", e
+}
+
+func nativeAccountSetupDenials(account repository.Account, now time.Time) map[nativeSetupStage]time.Time {
+	nativeManagerMu.Lock()
+	manager := defaultNativeManager
+	nativeManagerMu.Unlock()
+	if manager == nil {
+		return nil
+	}
+	manager.mu.Lock()
+	denial := manager.setupDenied[account.Email].forRevision(account.UpdatedAt)
+	manager.mu.Unlock()
+	if !denial.create.After(now) && !denial.extended.After(now) {
+		return nil
+	}
+	operations := make(map[nativeSetupStage]time.Time, 2)
+	if denial.create.After(now) {
+		operations[nativeConversationSetup] = denial.create
+	}
+	if denial.extended.After(now) {
+		operations[nativeThinkingSetup] = denial.extended
+	}
+	return operations
 }
 
 type NativeAccountStatus struct {

@@ -33,7 +33,7 @@ type NativeManager struct {
 	maxPerAccount int
 	nextAccount   int
 	cooldown      map[string]time.Time
-	setupDenied   map[string]nativeSetupDenials
+	setupDenied   map[string]nativeSetupWindow
 	quotas        *accountQuotaTracker
 	accounts      func(context.Context) ([]repository.Account, error)
 	backend       nativeBackendFactory
@@ -156,6 +156,7 @@ func newNativeManager(accounts func() []repository.Account, backend nativeBacken
 				return
 			case now := <-ticker.C:
 				m.expire(now)
+				m.pruneSetupDenials(now)
 				if now.Sub(lastRecoveryPrune) >= time.Hour {
 					_ = repository.PruneNativeRecoveries(context.Background())
 					lastRecoveryPrune = now
@@ -597,11 +598,13 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		}
 		retryLimit := retries
 		if ne.setupDenial != "" {
-			r.Observe.record(NativeObservation{Stage: "account_setup_denied", Attempt: attempt + 1, Phase: string(ne.setupDenial), Status: ne.Status, UpstreamError: ne.upstreamLabel})
-			retryLimit = max(retries, m.forkPolicy.attempts, 2)
-		} else if ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+			r.Observe.record(NativeObservation{Stage: "account_setup_denied", Attempt: attempt + 1, Phase: string(ne.setupDenial), Status: ne.Status, Reason: ne.setupAccountCheck, UpstreamError: ne.upstreamLabel})
 			return out, err
-		} else if ne.QuotaPhase == nativeQuotaBeforeGeneration || ne.Code == "native_account_rate_limited" {
+		}
+		if ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+			return out, err
+		}
+		if ne.QuotaPhase == nativeQuotaBeforeGeneration || ne.Code == "native_account_rate_limited" {
 			// A confirmed first-turn quota rejection can try the next account
 			// even when general retries are disabled.
 			retryLimit = max(retries, m.forkPolicy.attempts, 1)
@@ -986,8 +989,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		submissionAttempted = true
 		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
-			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_access_denied" && i == 0 {
-				out.NoModelUsage = true
+			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_access_denied" {
+				if i == 0 {
+					out.NoModelUsage = true
+				}
+				r.Observe.record(NativeObservation{Stage: "tool_receiver_denied", Status: failure.Status, UpstreamError: failure.upstreamLabel})
 			}
 			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_rate_limited" {
 				return m.recoverNativePending(ctx, s, r, out, failure, emit)
@@ -1614,6 +1620,20 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if !recoveryRead && b.Type != "server_tool_use" && (s.pendingForkTools.enforced || (m.forkPending != nil && m.forkPolicy.enabled)) {
 						if err := s.admitToolAction(&s.pendingForkTools, *b, false); err != nil {
 							b.ToolBlocked = true
+							if failure, ok := err.(*NativeError); ok && failure.Code == "native_fork_tool_replay_blocked" &&
+								toolCorrections == 0 && len(indexes) == 1 && i == len(out.Blocks)-1 {
+								if corrected, submitErr := m.correctDuplicateBash(ctx, s, *b, observe); corrected {
+									if submitErr != nil {
+										return out, submitErr
+									}
+									toolCorrections++
+									out.toolResultAccepted = true
+									out.Blocks = out.Blocks[:i]
+									delete(indexes, e.Index)
+									s.closedBlocks[e.Index] = "tool_use"
+									continue
+								}
+							}
 							preserveNativeSource(s.backend)
 							return out, err
 						}

@@ -233,6 +233,8 @@ type NativeError struct {
 	upstreamLabel         string
 	upstreamValidation    []string
 	setupDenial           nativeSetupStage
+	setupAccountCheck     string
+	setupAccountRevision  time.Time
 	previousTurn          *NativeTurn
 	quotaHints            []repository.AccountRateLimit
 	quotaUsage            *repository.AccountUsage
