@@ -137,7 +137,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 				eligible = append(eligible, a)
 			}
 		}
-		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now())
+		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now(), nativeAccountUse{extended: r.Thinking.Explicit})
 		if chooseErr == nil {
 			m.busy[accountID]++
 		}
@@ -194,10 +194,10 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 		if errors.As(copyErr, &failure) {
 			reason = failure.Code
 			failed.UpstreamQuotaObserved = failed.UpstreamQuotaObserved || failure.IsUpstreamQuota()
-			if failure.Code == "upstream_rate_limited" {
+			if failure.IsUpstreamQuota() || failure.setupDenial != "" {
 				m.cooldownAfter(&nativeSession{account: accountID, model: s.model}, failure)
 			}
-			if failure.NoRetry || failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
+			if (failure.NoRetry && failure.setupDenial == "") || failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
 				break
 			}
 		} else {

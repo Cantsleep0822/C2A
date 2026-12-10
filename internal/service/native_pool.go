@@ -107,6 +107,10 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 }
 
 func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
+	if e.setupDenial != "" {
+		m.rememberSetupDenial(s.account, e.setupDenial, time.Now())
+		return
+	}
 	if e.Code == "upstream_rate_limited" {
 		now := time.Now().UTC()
 		if e.quotaUsage != nil {
@@ -158,23 +162,78 @@ func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEv
 	}
 }
 
+type nativeAccountUse struct {
+	create, extended, recovery bool
+}
+
+type nativeSetupDenials struct {
+	create, extended time.Time
+}
+
+func (d nativeSetupDenials) until(use nativeAccountUse) time.Time {
+	if use.create && (!use.extended || d.create.After(d.extended)) {
+		return d.create
+	}
+	if use.extended {
+		return d.extended
+	}
+	return time.Time{}
+}
+
+func (m *NativeManager) rememberSetupDenial(account string, stage nativeSetupStage, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.setupDenied == nil {
+		m.setupDenied = make(map[string]nativeSetupDenials)
+	}
+	for id, denial := range m.setupDenied {
+		if !denial.create.After(now) && !denial.extended.After(now) {
+			delete(m.setupDenied, id)
+		}
+	}
+	denial := m.setupDenied[account]
+	// A short, operation-specific memory stops concurrent workflows from
+	// repeating a denial. Existing branches and quota data stay independent.
+	until := now.Add(5 * time.Minute)
+	if stage == nativeConversationSetup {
+		denial.create = until
+	} else {
+		denial.extended = until
+	}
+	m.setupDenied[account] = denial
+}
+
 // chooseAccount is called with m.mu held; no database or network I/O here.
-func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time) (string, error) {
+func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time, use nativeAccountUse) (string, error) {
 	counts := map[string]int{"total": len(accounts)}
 	chosen := ""
 	chosenIndex := -1
+	var chosenUsage float64
 	var earliest time.Time
 	for offset := range accounts {
 		index := (m.nextAccount + offset) % len(accounts)
 		account := accounts[index]
 		reason, until := m.accountReason(account, model, now)
+		if reason == "ready" || reason == "busy" {
+			if deniedUntil := m.setupDenied[account.Email].until(use); deniedUntil.After(now) {
+				reason, until = "setup_denied", time.Time{}
+			}
+		}
 		counts[reason]++
 		if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
 			earliest = until
 		}
-		if reason == "ready" && (chosen == "" || m.busy[account.Email] < m.busy[chosen]) {
+		if reason != "ready" {
+			continue
+		}
+		var usage float64
+		if use.recovery {
+			usage = m.quotas.recoveryUtilization(account, model, now)
+		}
+		if chosen == "" || usage < chosenUsage || usage == chosenUsage && m.busy[account.Email] < m.busy[chosen] {
 			chosen = account.Email
 			chosenIndex = index
+			chosenUsage = usage
 		}
 	}
 	if chosen != "" {
@@ -192,6 +251,8 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		e.Status, e.Code, e.Message = 429, "native_accounts_cooling_down", "Eligible accounts are temporarily cooling down after an upstream error; this does not mean their session keys expired"
 	case counts["quota"] > 0:
 		e.Status, e.Code, e.Message = 429, "native_quota_exceeded", "Eligible accounts are temporarily rate limited; retry after the indicated reset or backoff deadline"
+	case counts["setup_denied"] > 0:
+		e.Status, e.Code, e.Message, e.NoRetry = 403, "native_account_setup_denied", "Claude.ai denied the required setup operation for the eligible accounts", true
 	case counts["models_unknown"] > 0:
 		e.Code, e.Message = "native_models_unsynced", "Account model records are missing; refresh accounts in the dashboard to synchronize available models"
 	case counts["model_unavailable"] > 0:

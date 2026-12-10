@@ -108,6 +108,23 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 	return rejection
 }
 
+type nativeSetupStage string
+
+const (
+	nativeThinkingSetup     nativeSetupStage = "thinking_settings"
+	nativeConversationSetup nativeSetupStage = "conversation_creation"
+)
+
+func nativeSetupRejection(status int, stage nativeSetupStage, retryAfter string, data []byte) error {
+	err := upstreamResponseRejection(status, strings.ReplaceAll(string(stage), "_", " "), retryAfter, data)
+	if failure, ok := err.(*NativeError); ok && failure.Status == 403 && failure.upstreamLabel == "permission_error" {
+		// These two responses definitively reject account setup before a
+		// generation. Other 403s and ambiguous failures keep their own policy.
+		failure.setupDenial, failure.NoRetry = stage, true
+	}
+	return err
+}
+
 func nativeSetupError(err error, stage string) error {
 	var ne *NativeError
 	if errors.As(err, &ne) {

@@ -124,6 +124,40 @@ func (q *accountQuotaTracker) blocked(a repository.Account, model string, now ti
 	return until
 }
 
+// Compare only fresh, applicable readings for a recovery candidate. Account
+// availability is decided separately by the normal quota and capacity checks.
+func (q *accountQuotaTracker) recoveryUtilization(a repository.Account, model string, now time.Time) float64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	usage, at := a.Usage, time.Time{}
+	if a.UsageUpdatedAt != nil {
+		at = *a.UsageUpdatedAt
+	}
+	if entry := q.entries[a.Email]; entry != nil && !at.After(entry.usageAt) {
+		usage, at = entry.usage, entry.usageAt
+	}
+	highest := -1.0
+	if usage != nil {
+		for key, window := range usage.Windows {
+			scope, known := quotaScope(key)
+			if !known || !quotaApplies(scope, model) || window.Utilization == nil || window.ResetsAt <= now.Unix() {
+				continue
+			}
+			seen := usageWindowTime(window, at)
+			if window.UtilizationAt != nil {
+				seen = *window.UtilizationAt
+			}
+			if !seen.Before(now.Add(-15 * time.Minute)) {
+				highest = max(highest, *window.Utilization)
+			}
+		}
+	}
+	if highest < 0 {
+		return 0.5 // No fresh ratio. Keep the account eligible.
+	}
+	return min(1, highest)
+}
+
 // Called under q.mu. Prefer newer in-memory observations over a stale SELECT,
 // including an empty snapshot which cleared expired backoff after success.
 func (q *accountQuotaTracker) visit(a repository.Account, now time.Time, add func(repository.AccountRateLimit)) {

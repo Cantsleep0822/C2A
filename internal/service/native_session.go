@@ -33,6 +33,7 @@ type NativeManager struct {
 	maxPerAccount int
 	nextAccount   int
 	cooldown      map[string]time.Time
+	setupDenied   map[string]nativeSetupDenials
 	quotas        *accountQuotaTracker
 	accounts      func(context.Context) ([]repository.Account, error)
 	backend       nativeBackendFactory
@@ -113,6 +114,7 @@ type nativeSession struct {
 	recoveryTask                              string
 	recoveryHistory                           []json.RawMessage
 	quotaContextActive                        bool
+	retriedRecoveryWebTool                    bool
 	quotaContextReader                        *nativeQuotaContextReader
 	contextToolIDs                            map[string]struct{}
 	recoveryConversation                      string
@@ -505,7 +507,7 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if len(m.sessions) >= m.maxSessions {
 		return nil, &NativeError{Status: 429, Code: "native_capacity", Message: "Native session capacity reached; retry after existing sessions finish", RetryAfter: 2}
 	}
-	chosen, err := m.chooseAccount(accounts, r.Model, time.Now())
+	chosen, err := m.chooseAccount(accounts, r.Model, time.Now(), nativeAccountUse{create: true, extended: r.Thinking.Explicit})
 	if err != nil {
 		return nil, err
 	}
@@ -582,18 +584,24 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 		upstreamQuotaObserved = upstreamQuotaObserved || out.UpstreamQuotaObserved
 		out.UpstreamQuotaObserved = upstreamQuotaObserved
 		var unavailable *NativeError
-		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded") {
+		if previousErr != nil && errors.As(err, &unavailable) && (unavailable.Code == "native_accounts_busy" || unavailable.Code == "native_accounts_cooling_down" || unavailable.Code == "native_quota_exceeded" || unavailable.Code == "native_account_setup_denied") {
 			return previousOut, previousErr
 		}
-		if err == nil || out.generationStarted || visible || len(out.Blocks) > 0 || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || ctx.Err() != nil {
+		if err == nil || out.generationStarted || out.toolResultAccepted || out.managedToolRan || visible || len(out.Blocks) > 0 ||
+			r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || r.HasToolHistory || r.Continue || ctx.Err() != nil {
 			return out, err
 		}
 		var ne *NativeError
-		if !errors.As(err, &ne) || ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+		if !errors.As(err, &ne) {
 			return out, err
 		}
 		retryLimit := retries
-		if ne.QuotaPhase == nativeQuotaBeforeGeneration || ne.Code == "native_account_rate_limited" {
+		if ne.setupDenial != "" {
+			r.Observe.record(NativeObservation{Stage: "account_setup_denied", Attempt: attempt + 1, Phase: string(ne.setupDenial), Status: ne.Status, UpstreamError: ne.upstreamLabel})
+			retryLimit = max(retries, m.forkPolicy.attempts, 2)
+		} else if ne.NoRetry || (ne.Code != "upstream_connection_error" && ne.Code != "upstream_rate_limited" && ne.Code != "upstream_overloaded" && ne.Code != "native_account_rate_limited") {
+			return out, err
+		} else if ne.QuotaPhase == nativeQuotaBeforeGeneration || ne.Code == "native_account_rate_limited" {
 			// A confirmed first-turn quota rejection can try the next account
 			// even when general retries are disabled.
 			retryLimit = max(retries, m.forkPolicy.attempts, 1)
@@ -818,13 +826,30 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.retainQuotaRecovery(s, s.id, ne, out.Blocks...)
 				err, out.StopReason = pauseNativeQuota(ne), nativeQuotaPausedStop
 			} else if ne != nil && s.quotaContextActive && (readingTurn || submissionAttempted) &&
-				(ne.Code == "native_fork_tool_replay_blocked" || ne.Code == "native_fork_tool_history_unavailable" || ne.Code == "native_protocol_error") {
+				(ne.Code == "native_fork_tool_replay_blocked" || ne.Code == "native_fork_tool_history_unavailable" || ne.Code == "native_protocol_error" || ne.Code == nativeRecoveryWebToolBlocked) {
 				failure := *ne
 				failure.ContinuationPhase = nativeQuotaDuringGeneration
 				if out.toolResultAccepted {
 					failure.ContinuationPhase = nativeQuotaAfterToolResult
 				} else if submissionAttempted {
 					failure.ContinuationPhase = nativeQuotaToolResultUnconfirmed
+				}
+				if ne.Code == nativeRecoveryWebToolBlocked && !r.CloseAfterTurn && m.forkPolicy.enabled && m.forkPolicy.contextRecovery &&
+					!s.retriedRecoveryWebTool && out.toolResultAccepted {
+					if reason := s.prepareRecoveryAfterBlockedWebTool(ctx, out); reason == "" {
+						failure.ContinuationPhase = nativeContinuationWebTool
+						original := out
+						original.Blocks = original.Blocks[:len(original.Blocks)-1]
+						resumed, ok := m.recoverQuotaContext(ctx, s, original, &failure, emit, r)
+						if ok {
+							out, err = resumed, nil
+							m.finishNativeTurn(ctx, s, false)
+							return
+						}
+						out.HandoffAttempts, out.HandoffMs = resumed.HandoffAttempts, resumed.HandoffMs
+					} else {
+						blockQuotaContext(&failure, r.Observe, reason)
+					}
 				}
 				m.retainQuotaRecovery(s, s.id, &failure, out.Blocks...)
 				err, out.StopReason = pauseNativeContinuation(&failure), nativeContinuationPausedStop
@@ -1122,6 +1147,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.priorSystems, s.lastResultSystemBytes = nil, 0
 			s.pendingForkTools = nativePendingToolHistory{}
 			s.quotaContextActive = false
+			s.retriedRecoveryWebTool = false
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
 			s.webHistory = nativeWebToolHistory{}
 			s.recoveryHistory = nil
@@ -1421,6 +1447,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						b.WebInternal = true
 					}
 					if s.quotaContextActive && !correction && !s.acceptsQuotaContextTool(b) {
+						if webInternalTool(b.Name) || b.Field("tool_origin") == "first_party" || b.Type == "server_tool_use" {
+							observe.record(NativeObservation{Stage: "recovery_web_tool_blocked", Reason: protocolLabel(b.Name)})
+							return out.rejectTool(b, &NativeError{Status: 502, Code: nativeRecoveryWebToolBlocked, NoRetry: true,
+								Message: "The recovered Claude.ai stream selected a web tool outside the registered client tools"})
+						}
 						return out.rejectTool(b, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools"))
 					}
 					if b.ID == "" {
@@ -1641,12 +1672,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						// The probe's synthetic reader has its own call ID. Its
 						// result must never become a receipt from the user's tools.
 						submitErr = s.backend.Submit(ctx, receipt)
-						if submitErr == nil && s.quotaContextReader.read {
-							// The receipt itself is gateway context, not candidate output.
-							s.quotaContextReader.answerStart = len(out.Blocks) + 1
-							s.quotaContextReader.report("waiting_for_output")
-						} else if submitErr == nil {
+						if submitErr == nil {
 							s.quotaContextReader.report("recovery_page_accepted")
+							if s.quotaContextReader.read {
+								// The receipt itself is gateway context, not candidate output.
+								s.quotaContextReader.answerStart = len(out.Blocks) + 1
+								s.quotaContextReader.report("waiting_for_output")
+							}
 						}
 					} else {
 						submitErr = m.submitNativeReceipt(ctx, s, receipt, *b)

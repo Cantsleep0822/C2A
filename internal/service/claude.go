@@ -286,7 +286,7 @@ func (claudeAI *ClaudeAI) enableExtendedThinking(ctx context.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted && resp.StatusCode != fhttp.StatusNoContent {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		failure := upstreamResponseRejection(resp.StatusCode, "thinking settings", resp.Header.Get("Retry-After"), data)
+		failure := nativeSetupRejection(resp.StatusCode, nativeThinkingSetup, resp.Header.Get("Retry-After"), data)
 		if ne, ok := failure.(*NativeError); ok {
 			ne.NoRetry = true
 		}
@@ -330,7 +330,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool)
 
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return "", upstreamResponseRejection(resp.StatusCode, "conversation creation", resp.Header.Get("Retry-After"), data)
+		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header.Get("Retry-After"), data)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

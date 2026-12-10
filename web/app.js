@@ -1036,6 +1036,7 @@ const logContinuationModes = {
 };
 
 const logTimelineStages = {
+  account_setup_denied: "账号准备阶段被上游拒绝",
   quota_observed: "已观察到上游限额",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
   tool_timeout_verified: "已核实上游工具回执等待超时",
@@ -1045,6 +1046,8 @@ const logTimelineStages = {
   reading_record: "上游生成已确认，等待读取记录",
   submitting_record: "正在提交恢复记录分页",
   recovery_page_accepted: "恢复记录分页已接收",
+  recovery_page_size_fallback: "上游拒绝合并回执，候选回退到原分页大小",
+  recovery_web_tool_blocked: "续接流选中了未注册的网页工具",
   unavailable_tool_corrected: "已回报不可用工具，请求上游纠正",
   pending_read_response_replayed: "已补发尚待回执的原读取工具响应",
   waiting_for_output: "上游已接收恢复回执",
@@ -1060,6 +1063,8 @@ const logRecoveryReasons = {
   recovery_disabled: "部署配置未启用证据续接",
   request_cancelled: "请求已取消或超时",
   source_stop_unconfirmed: "无法确认原上游生成已停止",
+  web_tool_stop_pending: "已收到停止回执，等待会话记录更新",
+  web_tool_execution_unverified: "无法确认网页工具未执行或原回执尾部未改变",
   receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
   receipts_unavailable: "缺少已确认的工具回执",
   client_tool_pending: "仍有客户端工具等待回执",
@@ -1117,7 +1122,7 @@ function logNativeDetails(log) {
   if (!d) return "";
   const web = d.web_generation;
   const usage = d.reported_usage;
-  const taskKind = d.recovery_task_kind === "notification_marker" ? "任务字段以后台通知标记开头" : "任务字段来自请求文本";
+  const taskKind = d.recovery_task_kind === "notification_marker" ? "由后台完成通知触发" : "由当前请求触发";
   const counters = usage ? [
     ["input_tokens", "输入"], ["output_tokens", "输出"],
     ["cache_read_input_tokens", "缓存读取"], ["cache_creation_input_tokens", "缓存写入"],
@@ -1134,7 +1139,7 @@ function logNativeDetails(log) {
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
     ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张 · ${logNumbers.format(d.recovery_media_bytes)} 字节`, "去重后以原始图片块传递，未作为 Base64 文本") : ""}
-    ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时"})[d.recovery_cause] || d.recovery_cause) : ""}
+    ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时",native_recovery_web_tool_blocked:"续接后选中网页工具"})[d.recovery_cause] || d.recovery_cause) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }
 
@@ -1300,7 +1305,7 @@ async function showLogDetail(id) {
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
-        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("本轮上游限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
+        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
         ${logMeta("总耗时", fmtSeconds(l.duration_ms), speed)}
         ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms)) : ""}

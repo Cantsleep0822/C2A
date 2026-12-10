@@ -10,36 +10,65 @@ import (
 	"unicode/utf8"
 )
 
-const nativeRecoveryPageBytes = 64 << 10
+const (
+	nativeRecoveryPageBytes   = 64 << 10 // Maximum size of each text fragment.
+	nativeRecoveryBatchBytes  = 2 << 20
+	nativeRecoveryBatchTexts  = 4
+	nativeRecoveryBatchImages = 4
+)
 
-// Keep each tool receipt small: at most one original image and one bounded
-// UTF-8 text fragment. Every byte remains present, in order, and the model
-// cannot use client tools before acknowledging all pages.
-func nativeRecoveryPages(evidence []byte, media []map[string]any) [][]map[string]any {
+// Keep each fragment bounded and share one receipt across several fragments
+// or small images. A large original image can still occupy a page on its own.
+func nativeRecoveryPages(evidence []byte, media []map[string]any, legacy bool) [][]map[string]any {
+	if len(media)%2 != 0 {
+		return nil
+	}
+	textLimit, imageLimit := nativeRecoveryBatchTexts, nativeRecoveryBatchImages
+	if legacy {
+		textLimit, imageLimit = 1, 1
+	}
 	var pages [][]map[string]any
 	for len(evidence) > 0 || len(media) > 0 {
-		var page []map[string]any
-		if len(evidence) > 0 {
+		page := make([]map[string]any, 1, 1+textLimit+2*imageLimit)
+		remaining := nativeRecoveryBatchBytes - 1024 // Header, receipt fields and array framing.
+		for n := 0; n < textLimit && len(evidence) > 0; n++ {
 			end := min(len(evidence), nativeRecoveryPageBytes)
 			for end < len(evidence) && !utf8.RuneStart(evidence[end]) {
 				end--
 			}
-			page = append(page, map[string]any{"type": "text", "text": string(evidence[:end])})
+			fragment := string(evidence[:end])
+			size := 0
+			if !legacy {
+				wire, _ := json.Marshal(fragment)
+				size = len(wire) + 32
+			}
+			if !legacy && size > remaining && n > 0 {
+				break
+			}
+			page = append(page, map[string]any{"type": "text", "text": fragment})
 			evidence = evidence[end:]
+			remaining -= size
 		}
-		if len(media) > 0 {
-			end := min(2, len(media)) // A reference label followed by its image.
-			page = append(page, media[:end]...)
-			media = media[end:]
+		for n := 0; n < imageLimit && len(media) >= 2; n++ {
+			label, _ := media[0]["text"].(string)
+			source, _ := media[1]["source"].(map[string]any)
+			data, _ := source["data"].(string)
+			size := len(label) + len(data) + 256 // Image envelope including filename.
+			if !legacy && size > remaining && len(page) > 1 {
+				break
+			}
+			page = append(page, media[0], media[1])
+			media = media[2:]
+			remaining -= size
 		}
 		pages = append(pages, page)
 	}
-	if len(pages) == 0 {
-		pages = append(pages, nil)
-	}
-	for i := range pages {
+	for i, page := range pages {
 		header := nativeRecoveryPageHeader(i+1, len(pages))
-		pages[i] = append([]map[string]any{{"type": "text", "text": header}}, pages[i]...)
+		if !legacy {
+			header = nativeRecoveryBatchHeader(i+1, len(pages))
+		}
+		page[0] = map[string]any{"type": "text", "text": header}
 	}
 	return pages
 }
@@ -50,6 +79,10 @@ func nativeRecoveryPageHeader(page, total int) string {
 		next = "Read the next page with read_recovery_record and cursor " + strconv.Quote(strconv.Itoa(page+1)) + " before any task action."
 	}
 	return fmt.Sprintf("Recovery record page %d of %d. Concatenate text fragments in page order to obtain the complete JSON record. Image references retain their original labels. %s", page, total, next)
+}
+
+func nativeRecoveryBatchHeader(page, total int) string {
+	return nativeRecoveryPageHeader(page, total) + " This page may contain multiple text fragments and labelled images."
 }
 
 func nativeRecoveryPageInput(input json.RawMessage, page int) bool {
@@ -87,6 +120,7 @@ func nativeRecoveryOpener(block NativeBlock) bool {
 
 type nativeRecoveryPageHistory struct {
 	pages, received int
+	batched         bool
 	record          strings.Builder
 	images          []map[string]any
 }
@@ -100,39 +134,54 @@ func (h *nativeRecoveryPageHistory) keep(ctx context.Context, call, result Nativ
 	var parts []map[string]any
 	if h.complete() || result.Name != call.Name || result.Field("is_error") != false ||
 		result.Field("tool_origin") == "first_party" || !nativeRecoveryPageInput(call.Input, page) ||
-		json.Unmarshal(result.Extra["content"], &parts) != nil || len(parts) < 2 || len(parts) > 4 {
+		json.Unmarshal(result.Extra["content"], &parts) != nil || len(parts) < 2 {
 		return errors.New("source_recovery_record_invalid")
 	}
 	var number, total int
 	header, _ := parts[0]["text"].(string)
 	if n, _ := fmt.Sscanf(header, "Recovery record page %d of %d.", &number, &total); n != 2 ||
-		parts[0]["type"] != "text" || number != page || total < page || total > nativeQuotaContextLimit/nativeRecoveryPageBytes+1 ||
-		(h.pages > 0 && total != h.pages) || header != nativeRecoveryPageHeader(page, total) {
+		parts[0]["type"] != "text" || number != page || total < page {
 		return errors.New("source_recovery_record_invalid")
 	}
-	if last := len(parts) - 1; parts[last]["type"] == "image" {
-		if last < 2 || parts[last-1]["type"] != "text" {
-			return errors.New("source_recovery_record_invalid")
-		}
-		label, _ := parts[last-1]["text"].(string)
-		image, err := media.recordedImage(ctx, parts[last], label)
-		if err != nil {
-			return err
-		}
-		h.images = append(h.images, image)
-		parts = parts[:last-1]
-	}
-	if len(parts) > 2 {
+	batched := header == nativeRecoveryBatchHeader(page, total)
+	textLimit, imageLimit := 1, 1
+	maxPages := nativeQuotaContextLimit/nativeRecoveryPageBytes + 1
+	if batched {
+		textLimit, imageLimit = nativeRecoveryBatchTexts, nativeRecoveryBatchImages
+		maxPages += nativeRecoveryMediaCount
+	} else if header != nativeRecoveryPageHeader(page, total) {
 		return errors.New("source_recovery_record_invalid")
 	}
-	if len(parts) == 2 {
-		fragment, _ := parts[1]["text"].(string)
-		if parts[1]["type"] != "text" || fragment == "" || len(fragment) > nativeRecoveryPageBytes || h.record.Len()+len(fragment) > nativeQuotaContextLimit {
+	if total > maxPages || len(parts) > 1+textLimit+2*imageLimit ||
+		h.pages > 0 && (h.pages != total || h.batched != batched) {
+		return errors.New("source_recovery_record_invalid")
+	}
+	texts, images := 0, 0
+	for i := 1; i < len(parts); i++ {
+		text, _ := parts[i]["text"].(string)
+		if parts[i]["type"] != "text" || text == "" {
 			return errors.New("source_recovery_record_invalid")
 		}
-		h.record.WriteString(fragment)
+		if i+1 < len(parts) && parts[i+1]["type"] == "image" {
+			images++
+			if images > imageLimit || len(h.images) >= nativeRecoveryMediaCount {
+				return errors.New("source_recovery_record_invalid")
+			}
+			image, err := media.recordedImage(ctx, parts[i+1], text)
+			if err != nil {
+				return err
+			}
+			h.images = append(h.images, image)
+			i++
+			continue
+		}
+		texts++
+		if images != 0 || texts > textLimit || len(text) > nativeRecoveryPageBytes || h.record.Len()+len(text) > nativeQuotaContextLimit {
+			return errors.New("source_recovery_record_invalid")
+		}
+		h.record.WriteString(text)
 	}
-	h.pages, h.received = total, page
+	h.pages, h.received, h.batched = total, page, batched
 	return nil
 }
 

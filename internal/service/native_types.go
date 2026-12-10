@@ -232,6 +232,7 @@ type NativeError struct {
 	Details               map[string]int
 	upstreamLabel         string
 	upstreamValidation    []string
+	setupDenial           nativeSetupStage
 	previousTurn          *NativeTurn
 	quotaHints            []repository.AccountRateLimit
 	quotaUsage            *repository.AccountUsage

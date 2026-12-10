@@ -58,7 +58,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			}
 		}
 		m.mu.Lock()
-		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now())
+		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now(), nativeAccountUse{})
 		if chooseErr == nil {
 			m.busy[accountID]++
 		}
