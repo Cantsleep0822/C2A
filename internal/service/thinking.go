@@ -12,6 +12,7 @@ type ThinkingOptions struct {
 	Type        string
 	Effort      string
 	EffortField string
+	Explicit    bool // The caller selected a thinking mode, an effort, or a -thinking model.
 }
 
 func CanonicalModel(model string) string {
@@ -27,8 +28,11 @@ func ParseThinking(raw json.RawMessage, model string) (ThinkingOptions, error) {
 }
 
 func ParseThinkingOptions(body map[string]json.RawMessage, model string) (ThinkingOptions, error) {
-	out := ThinkingOptions{Type: "adaptive", Effort: "high"}
-	var effort string
+	out := ThinkingOptions{Type: "adaptive"}
+	// The adapter may already have canonicalized the model used for routing.
+	var requestedModel string
+	_ = json.Unmarshal(body["model"], &requestedModel)
+	out.Explicit = strings.HasSuffix(strings.TrimSpace(model), "-thinking") || strings.HasSuffix(strings.TrimSpace(requestedModel), "-thinking")
 	setEffort := func(field string, value json.RawMessage) error {
 		if len(value) == 0 || string(value) == "null" {
 			return nil
@@ -42,10 +46,10 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		default:
 			return fmt.Errorf("%s must be low, medium, high, xhigh, or max", field)
 		}
-		if effort != "" && effort != level {
+		if out.Effort != "" && out.Effort != level {
 			return fmt.Errorf("conflicting effort parameters")
 		}
-		effort = level
+		out.Effort, out.Explicit = level, true
 		if out.EffortField == "" {
 			out.EffortField = field
 		}
@@ -66,9 +70,6 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		if err := setEffort(field, body[field]); err != nil {
 			return out, err
 		}
-	}
-	if effort != "" {
-		out.Effort = effort
 	}
 	if value := body["thinking"]; len(value) > 0 && string(value) != "null" {
 		var config struct {
@@ -95,6 +96,10 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 			return out, fmt.Errorf("manual thinking budgets are not available in the web transport; use output_config.effort")
 		}
 		out.Type = config.Type
+		out.Explicit = true
+	}
+	if out.Explicit && out.Effort == "" {
+		out.Effort = "high"
 	}
 	return out, nil
 }

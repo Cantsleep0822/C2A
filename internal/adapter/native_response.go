@@ -199,8 +199,8 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			admission.finish(out, failure, ran, time.Now())
 		}
 		c.Set("api_logged", true)
-		// A request rejected before account allocation has no model usage.
-		if !usageComputed && (err == nil || out.Account != "") {
+		// Selecting an account alone does not submit input to the model.
+		if !usageComputed && (err == nil || out.Account != "" && !out.NoModelUsage) {
 			usage = nativeUsage(r, out)
 		}
 		logNative(c, raw, endpoint, model, stream, r, out, err, timing, usage)
@@ -224,7 +224,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	c.Header("X-Tool-Protocol", "native-web")
 	c.Header("X-Usage-Source", "estimated")
-	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" || r.ResultFollowup != "" || r.ResultSystem != "" {
+	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.HasResultContext() {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
 	if outputSchema != nil {

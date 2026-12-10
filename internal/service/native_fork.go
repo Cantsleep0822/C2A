@@ -197,7 +197,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 			if failure.Code == "upstream_rate_limited" {
 				m.cooldownAfter(&nativeSession{account: accountID, model: s.model}, failure)
 			}
-			if failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
+			if failure.NoRetry || failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
 				break
 			}
 		} else {

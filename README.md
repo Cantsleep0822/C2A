@@ -1,10 +1,10 @@
 # claude2api
 
-当前版本为 `v1.4.4`。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 `v1.4.5`。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
-在 `v1.4.3` 的真实 Claude Code 复测中，406 KB 长文本推理与独立穷举吻合。251 秒 Bash 的晚到回执被上游拒绝，雨夜便利店原题在第 37 轮遇到上游额度限制。逐次调用、实际产物和 `v1.4.4` 的本机回归结果见[验收记录](docs/VALIDATION.md)。
+在 `v1.4.4` 的实网复测中，Claude Code 单轮正确解出 406 KB 长文本题。Ultracode 雨夜便利店原题记录了 26 次自动分类器放行，主回合结束时场景仍未完工。251 秒 Bash 成功执行一次，网页接收器已在回执送达前关闭。本轮日志和 `v1.4.5` 的本机复测见[验收记录](docs/VALIDATION.md)。
 
 ## 本次融合内容
 

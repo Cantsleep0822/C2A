@@ -249,12 +249,17 @@ func IsClaudeCodeInstructions(text string) bool {
 }
 
 var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left</total_tokens>$`)
+var nativeBudgetReminder = regexp.MustCompile(`(?m)^[\t ]*<system-reminder>[\t \r\n]*<total_tokens>[0-9]+ tokens left</total_tokens>[\t \r\n]*</system-reminder>[\t \r]*$`)
 
 // Claude Code's counters are request metadata, including when they follow a
 // tool result. Leave all other instruction lines intact.
 func NativeSystemInstructions(text string, claudeCode bool) string {
+	text = strings.TrimSpace(text)
 	if !strings.Contains(text, "x-anthropic-billing-header:") && (!claudeCode || !strings.Contains(text, "<total_tokens>")) {
-		return strings.TrimSpace(text)
+		return text
+	}
+	if claudeCode && strings.Contains(text, "<system-reminder>") {
+		text = nativeBudgetReminder.ReplaceAllString(text, "")
 	}
 	lines := strings.Split(text, "\n")
 	kept := lines[:0]

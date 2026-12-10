@@ -102,6 +102,10 @@ func (b *claudeNativeBackend) acceptedResultSystem(system string) {
 
 func (b *claudeNativeBackend) ConversationID() string { return b.conversation }
 
+func (b *claudeNativeBackend) enableExtendedThinking(ctx context.Context) error {
+	return b.client.enableExtendedThinking(ctx)
+}
+
 func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID string) (string, json.RawMessage) {
 	var snapshot struct {
 		MessageLimit json.RawMessage `json:"message_limit"`
@@ -148,6 +152,11 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	plan, err := webNativeTools(r.Tools)
 	if err != nil {
 		return nil, err
+	}
+	if r.Thinking.Explicit {
+		if err := b.enableExtendedThinking(ctx); err != nil {
+			return nil, err
+		}
 	}
 	settings := plan.settings
 	// Tool updates take effect on a new completion, including disabling a
@@ -387,15 +396,15 @@ func (b *claudeNativeBackend) Abort(ctx context.Context) error {
 	return err
 }
 
-func newNativeBackend(ctx context.Context, accountID, model string) (NativeBackend, error) {
-	return connectNativeBackend(ctx, accountID, model, nil)
+func newNativeBackend(ctx context.Context, accountID, model string, requestExtended bool) (NativeBackend, error) {
+	return connectNativeBackend(ctx, accountID, model, requestExtended, nil)
 }
 
 func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuation) (NativeBackend, error) {
-	return connectNativeBackend(ctx, state.Account, state.Model, state)
+	return connectNativeBackend(ctx, state.Account, state.Model, false, state)
 }
 
-func connectNativeBackend(ctx context.Context, accountID, model string, saved *repository.NativeContinuation) (NativeBackend, error) {
+func connectNativeBackend(ctx context.Context, accountID, model string, requestExtended bool, saved *repository.NativeContinuation) (NativeBackend, error) {
 	account, accountErr := AccountByEmailContext(ctx, accountID)
 	if accountErr != nil {
 		return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read the selected account from the database", RetryAfter: 5}
@@ -443,7 +452,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, saved *r
 			backend.toolSettings[name] = true
 		}
 	} else {
-		conv, err := client.CreateConversation(CanonicalModel(model), true)
+		conv, err := client.CreateConversation(CanonicalModel(model), requestExtended)
 		if err != nil {
 			return nil, nativeSetupError(err, "conversation creation")
 		}

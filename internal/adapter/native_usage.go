@@ -48,7 +48,7 @@ func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.Tex
 		tools, _ := json.Marshal(r.Tools)
 		u.InputTokens += estimateNativeConfigTokens(string(tools))
 	}
-	u.InputTokens += utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
+	u.InputTokens += utils.EstimateTokens(r.ResultInline) + utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
 	for _, result := range r.Results {
 		u.InputTokens += utils.EstimateContentTokens(result.Content)
 	}

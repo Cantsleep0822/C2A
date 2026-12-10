@@ -44,7 +44,11 @@ func nativeResultSuffix(input any, responseItems []map[string]json.RawMessage, c
 				if claudeCode && m.Role == "assistant" && len(m.ToolCalls) != 0 {
 					toolNames = make(map[string]string, len(m.ToolCalls))
 					for _, call := range m.ToolCalls {
-						toolNames[call.ID] = call.Function.Name
+						if call.Type == "custom" {
+							toolNames[call.ID] = call.Custom.Name
+						} else {
+							toolNames[call.ID] = call.Function.Name
+						}
 					}
 				}
 				break
@@ -55,8 +59,17 @@ func nativeResultSuffix(input any, responseItems []map[string]json.RawMessage, c
 		for i := len(responseItems) - 1; i >= 0; i-- {
 			m := responseItems[i]
 			role, kind := receiptString(m["role"]), receiptString(m["type"])
+			// Responses represents parallel calls as adjacent items. Use names
+			// only from the call group immediately preceding this receipt suffix.
+			if claudeCode && (kind == "function_call" || kind == "custom_tool_call") {
+				if toolNames == nil {
+					toolNames = make(map[string]string)
+				}
+				toolNames[receiptString(m["call_id"])] = receiptString(m["name"])
+				continue
+			}
 			result := kind == "function_call_output" || kind == "custom_tool_call_output"
-			if !result && ((kind != "" && kind != "message") || (role != "" && !nativeUserSuffixRole(role))) {
+			if toolNames != nil || !result && ((kind != "" && kind != "message") || (role != "" && !nativeUserSuffixRole(role))) {
 				break
 			}
 			item := nativeReceiptItem{role: role, kind: kind, content: m["content"]}
@@ -71,6 +84,9 @@ func nativeResultSuffix(input any, responseItems []map[string]json.RawMessage, c
 }
 
 func receiptString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
 	var s string
 	_ = json.Unmarshal(raw, &s)
 	return s
@@ -79,17 +95,13 @@ func receiptString(raw json.RawMessage) string {
 // Only inspect the current user/tool suffix. Looking at just the last message
 // loses results followed by Claude Code reminders; searching the entire history
 // would resubmit already consumed calls.
-func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoint string, claudeCode bool) ([]service.NativeResult, string, string, error) {
+func readNativeResults(r *service.NativeRequest, input any, responseItems []map[string]json.RawMessage, endpoint string, claudeCode bool) error {
 	items, toolNames := nativeResultSuffix(input, responseItems, claudeCode)
-	type userText struct {
-		index int
-		text  string
-	}
 	var results []service.NativeResult
-	var context []userText
+	var context []string
 	var contextErr, resultErr error
-	lastResult := -1
-	readContextBlock := func(index int, kind string, raw json.RawMessage) {
+	contextBeforeLastResult, contextAtMessageEnd := 0, 0
+	readContextBlock := func(kind string, raw json.RawMessage) {
 		if kind != "text" && kind != "input_text" {
 			contextErr = fmt.Errorf("media accompanying tool results must be inside the result or explicitly linked to its current tool call ID")
 			return
@@ -98,14 +110,14 @@ func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoi
 		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
 			contextErr = fmt.Errorf("user text must be a string")
 		} else if text != "" {
-			context = append(context, userText{index, text})
+			context = append(context, text)
 		}
 	}
-	readContext := func(index int, raw json.RawMessage) {
+	readContext := func(raw json.RawMessage) {
 		var s string
 		if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &s) == nil {
 			if s != "" {
-				context = append(context, userText{index, s})
+				context = append(context, s)
 			}
 			return
 		}
@@ -115,13 +127,13 @@ func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoi
 			return
 		}
 		for _, block := range blocks {
-			readContextBlock(index, receiptString(block["type"]), block["text"])
+			readContextBlock(receiptString(block["type"]), block["text"])
 		}
 	}
-	addResult := func(index int, callID string, raw, isError json.RawMessage) error {
+	addResult := func(callID string, raw, isError json.RawMessage) error {
 		results = append(results, service.NativeResult{ID: callID, Content: ""})
 		result := &results[len(results)-1]
-		lastResult = index
+		contextBeforeLastResult = len(context)
 		if len(raw) != 0 && raw[0] == '"' {
 			var text string
 			if json.Unmarshal(raw, &text) != nil {
@@ -147,29 +159,34 @@ func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoi
 		}
 		return nil
 	}
-	for index, item := range items {
+	for _, item := range items {
 		if nativeInstructionRole(item.role) {
 			continue // Extracted as system instructions, never as tool/user data.
 		}
 		if endpoint == "messages" {
 			var blocks []map[string]json.RawMessage
 			if json.Unmarshal(item.content, &blocks) != nil {
-				readContext(index, item.content)
+				readContext(item.content)
 				continue
 			}
+			previousCount := len(results)
 			for _, block := range blocks {
 				if kind := receiptString(block["type"]); kind != "tool_result" {
-					readContextBlock(index, kind, block["text"])
+					readContextBlock(kind, block["text"])
 					continue
 				}
-				if err := addResult(index, receiptString(block["tool_use_id"]), block["content"], block["is_error"]); err != nil {
+				if err := addResult(receiptString(block["tool_use_id"]), block["content"], block["is_error"]); err != nil {
 					if resultErr == nil {
 						resultErr = err
 					}
 				}
 			}
+			if len(results) != previousCount {
+				contextAtMessageEnd = len(context)
+			}
 		} else if item.role == "tool" || item.kind == "function_call_output" || item.kind == "custom_tool_call_output" {
-			if err := addResult(index, item.callID, item.content, item.isError); err != nil {
+			contextAtMessageEnd = len(context)
+			if err := addResult(item.callID, item.content, item.isError); err != nil {
 				if resultErr == nil {
 					resultErr = err
 				}
@@ -183,29 +200,30 @@ func nativeResults(input any, responseItems []map[string]json.RawMessage, endpoi
 					resultErr = err
 				}
 			}
-			readContext(index, content)
+			readContext(content)
 		}
 	}
+	r.Results = results // Validation errors still identify the affected pending calls.
 	if len(results) == 0 {
-		return nil, "", "", nil
+		return nil
 	}
 	if resultErr != nil {
-		return results, "", "", resultErr
+		return resultErr
 	}
-	var accompanying, following []string
-	for _, part := range context {
-		if part.index > lastResult {
-			following = append(following, part.text)
-		} else {
-			accompanying = append(accompanying, part.text)
-		}
+	// Text after a result can still belong to the same user message. Only a
+	// separate question starts a new generation after a terminal tool.
+	inline := contextBeforeLastResult
+	for claudeCode && inline < len(context) && !hasNativeFollowup(context[inline]) {
+		inline++
 	}
-	followup := strings.Join(following, "\n\n")
-	if !hasNativeFollowup(followup) {
-		accompanying = append(accompanying, following...)
-		followup = ""
+	next := max(inline, contextAtMessageEnd)
+	for claudeCode && next < len(context) && !hasNativeFollowup(context[next]) {
+		next++
 	}
-	return results, strings.Join(accompanying, "\n\n"), followup, contextErr
+	r.ResultContext = strings.Join(context[:inline], "\n\n")
+	r.ResultInline = strings.Join(context[inline:next], "\n\n")
+	r.ResultFollowup = strings.Join(context[next:], "\n\n")
+	return contextErr
 }
 
 func normalizeNativeResultContent(content any) error {
@@ -344,8 +362,8 @@ func hasNativeFollowup(text string) bool {
 	return text != ""
 }
 
-// Chat Completions has no standard error flag on tool messages. Recognize
-// the observed Claude Code wrappers only when the caller omitted that flag.
+// OpenAI tool results have no standard is_error flag. Recognize the observed
+// Claude Code wrappers only when the caller omitted that flag.
 func claudeCodeToolFailed(name string, content any) bool {
 	text, _ := content.(string)
 	if blocks, ok := content.([]any); ok && len(blocks) == 1 {
@@ -363,6 +381,16 @@ func claudeCodeToolFailed(name string, content any) bool {
 	case "Read":
 		return text == "File does not exist." || strings.HasPrefix(text, "File does not exist. Note: your current working directory is ")
 	case "Bash":
+		// Chat proxies can drop is_error. Match the CLI's complete unavailable
+		// notice or its framed denial, not ordinary output mentioning a classifier.
+		const unavailable = " is temporarily unavailable, so auto mode cannot determine the safety of Bash right now. Wait a moment and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used."
+		if model, ok := strings.CutSuffix(text, unavailable); ok && model != "" && !strings.ContainsAny(model, " \t\r\n") {
+			return true
+		}
+		if strings.HasPrefix(text, "Permission for this action was denied by the Claude Code auto mode classifier. Reason: ") &&
+			strings.HasSuffix(text, " To allow this type of action in the future, the user can add a permission rule for Bash to their settings.") {
+			return true
+		}
 		line, _, _ := strings.Cut(text, "\n")
 		code, found := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Exit code ")
 		exitCode, err := strconv.Atoi(code)

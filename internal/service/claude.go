@@ -34,13 +34,12 @@ const claudeAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 type ClaudeAI struct {
 	initErr error
 	// Used only during initialization of a session-owned native client.
-	requestContext context.Context
-	orgUUID        string
-	client         tlsclient.HttpClient
-	headers        map[string]string
-	modeMu         sync.Mutex
-	modeSet        bool
-	thinking       bool
+	requestContext    context.Context
+	orgUUID           string
+	client            tlsclient.HttpClient
+	headers           map[string]string
+	modeMu            sync.Mutex
+	extendedRequested bool // A PUT succeeded on this client.
 }
 
 // NewClaudeAI 构造 Claude Web 客户端。
@@ -63,7 +62,7 @@ func newClaudeAI(sessionKey, proxy, identity string, timeoutSeconds int, orgUUID
 	if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
 		client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
 	}
-	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), modeSet: true, initErr: err}
+	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), initErr: err}
 	if len(orgUUID) > 0 {
 		claudeAI.orgUUID = orgUUID[0]
 	}
@@ -260,56 +259,51 @@ func (claudeAI *ClaudeAI) BigContextAttachment(text string) []map[string]any {
 	}}
 }
 
-// updatePaprika 切换思考模式。
-func (claudeAI *ClaudeAI) updatePaprika(value any) error {
-	reqBody, err := json.Marshal(map[string]any{
-		"settings": map[string]any{
-			"has_started_claudeai_onboarding":  true,
-			"has_finished_claudeai_onboarding": true,
-			"dismissed_claudeai_banners":       []any{},
-			"enabled_artifacts_attachments":    true,
-			"enabled_web_search":               true,
-			"paprika_mode":                     value,
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("构造请求体失败: %w", err)
+// enableExtendedThinking applies only the requested account preference.
+func (claudeAI *ClaudeAI) enableExtendedThinking(ctx context.Context) error {
+	claudeAI.modeMu.Lock()
+	defer claudeAI.modeMu.Unlock()
+	if claudeAI.extendedRequested {
+		return nil
 	}
-	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", bytes.NewReader(reqBody))
+	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", strings.NewReader(`{"settings":{"paprika_mode":"extended"}}`))
 	if err != nil {
 		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
-		return fmt.Errorf("更新设置失败: %w", err)
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &NativeError{Status: 502, Code: "upstream_connection_error", Message: "Claude.ai did not confirm the thinking settings update", NoRetry: true}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
+	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted && resp.StatusCode != fhttp.StatusNoContent {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return upstreamResponseRejection(resp.StatusCode, "thinking settings", resp.Header.Get("Retry-After"), data)
+		failure := upstreamResponseRejection(resp.StatusCode, "thinking settings", resp.Header.Get("Retry-After"), data)
+		if ne, ok := failure.(*NativeError); ok {
+			ne.NoRetry = true
+		}
+		return failure
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
+	claudeAI.extendedRequested = true
 	return nil
 }
 
-// CreateConversation 新建会话。
-func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, error) {
-	claudeAI.modeMu.Lock()
-	if !claudeAI.modeSet || claudeAI.thinking != think {
-		var mode any
-		if think {
-			mode = "extended"
-		}
-		if err := claudeAI.updatePaprika(mode); err != nil {
-			claudeAI.modeMu.Unlock()
+// CreateConversation preserves account preferences unless extended thinking was requested.
+func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool) (string, error) {
+	if requestExtended {
+		if err := claudeAI.enableExtendedThinking(claudeAI.requestContext); err != nil {
 			return "", err
 		}
-		claudeAI.modeSet, claudeAI.thinking = true, think
 	}
-	claudeAI.modeMu.Unlock()
 
 	reqBody, err := json.Marshal(map[string]any{
 		"uuid":                             uuid.NewString(),

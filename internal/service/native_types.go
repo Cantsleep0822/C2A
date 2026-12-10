@@ -31,9 +31,14 @@ type NativeRequest struct {
 	ToolsProvided, SystemProvided                   bool
 	Results                                         []NativeResult
 	ResultContext, ResultFollowup, ResultSystem     string
+	ResultInline                                    string // Trailing text in the same user message as the receipt.
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        NativeTextFormats
+}
+
+func (r *NativeRequest) HasResultContext() bool {
+	return r.ResultContext != "" || r.ResultInline != "" || r.ResultFollowup != "" || r.ResultSystem != ""
 }
 
 // A nil pattern marks an unconstrained custom tool with one string argument.
@@ -184,6 +189,8 @@ func (observer NativeObserver) record(event NativeObservation) {
 }
 
 type NativeTurn struct {
+	// This request failed before the model accepted any of its input.
+	NoModelUsage              bool `json:"-"`
 	ContinuationPhase         string
 	SessionID                 string
 	ConversationID            string

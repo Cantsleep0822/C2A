@@ -35,7 +35,7 @@ type NativeManager struct {
 	cooldown      map[string]time.Time
 	quotas        *accountQuotaTracker
 	accounts      func(context.Context) ([]repository.Account, error)
-	backend       func(context.Context, string, string) (NativeBackend, error)
+	backend       nativeBackendFactory
 	resumeBackend func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions   int
 	ttl           time.Duration
@@ -131,7 +131,15 @@ type nativePacket struct {
 	size  int
 }
 
+type nativeBackendFactory func(ctx context.Context, account, model string, requestExtended bool) (NativeBackend, error)
+
 func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
+	return newNativeManager(accounts, func(ctx context.Context, account, model string, _ bool) (NativeBackend, error) {
+		return backend(ctx, account, model)
+	})
+}
+
+func newNativeManager(accounts func() []repository.Account, backend nativeBackendFactory) *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
 	m.turnTimeout = 20 * time.Minute
 	m.toolTTL = 60 * time.Minute
@@ -166,7 +174,7 @@ func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
 	defer nativeManagerMu.Unlock()
 	if defaultNativeManager == nil {
-		defaultNativeManager = NewNativeManager(repository.LoadAccounts, newNativeBackend)
+		defaultNativeManager = newNativeManager(repository.LoadAccounts, newNativeBackend)
 		defaultNativeManager.accounts = repository.LoadAccountsContext
 		defaultNativeManager.refreshModels = refreshNativeModels
 		defaultNativeManager.resumeBackend = resumeNativeBackend
@@ -626,6 +634,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}()
 	out.SessionID = s.id
 	out.Account = s.account
+	out.NoModelUsage = true // Local validation and backend setup have not submitted model input.
 	defer func() { out.ConversationID = s.conversationID() }()
 	if s.closed {
 		return out, nativeError(409, "native_session_lost", "Native session expired")
@@ -710,20 +719,18 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		return out, nativeError(400, "invalid_request_error", "A user message is required")
 	}
 	var terminalAborter nativeCompletionAborter
+	followup := joinNativeText(r.ResultInline, r.ResultFollowup)
 	if s.terminalToolPending && len(r.Results) == 1 && !r.Results[0].IsError && r.ResultFollowup != "" {
 		var ok bool
 		terminalAborter, ok = s.backend.(nativeCompletionAborter)
 		if !ok || !s.parentKnown {
 			return out, nativeProtocolError("missing completion identity for terminal tool follow-up")
 		}
-	} else if r.ResultFollowup != "" {
-		if r.ResultContext != "" {
-			r.ResultContext += "\n\n"
-		}
-		r.ResultContext += r.ResultFollowup
+		followup = r.ResultInline // The independent question gets its own turn.
 	}
 	submissionAttempted := false
 	readingTurn := false
+	setupFailed := false
 	if m.forkBackend != nil && m.forkPolicy.enabled {
 		s.recoveryRequestOmitted = len(r.OriginalRequest) > nativeRecoveryRequestLimit
 		if !s.recoveryRequestOmitted {
@@ -829,7 +836,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				preserveNativeSource(s.backend)
 				m.retainQuotaRecovery(s, s.id, failure, out.Blocks...)
 			}
-			if s.completed != nil {
+			if s.completed != nil || (setupFailed && s.parentKnown && s.backend != nil) {
 				m.releaseCompletion(s)
 				return
 			}
@@ -876,9 +883,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if s.restored {
 			s.backend, err = m.resumeBackend(ctx, s.completed)
 		} else {
-			s.backend, err = m.backend(ctx, s.account, s.model)
+			s.backend, err = m.backend(ctx, s.account, s.model, r.Thinking.Explicit)
 		}
 		if err != nil {
+			setupFailed = true
 			return out, err
 		}
 	}
@@ -899,10 +907,22 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 		}
 	}
+	// The account preference is independent of the conversation. A failed
+	// update must leave its last completed parent available, including to
+	// another worker restoring the same checkpoint.
+	if !inFlight && s.parentKnown && quotaBeforeOpen == nil && r.Thinking.Explicit {
+		if backend, ok := s.backend.(interface{ enableExtendedThinking(context.Context) error }); ok {
+			if err = backend.enableExtendedThinking(ctx); err != nil {
+				setupFailed = true
+				return out, err
+			}
+		}
+	}
 	completed := s.completed
 	if err = m.claimCompleted(ctx, s); err != nil {
 		return out, err
 	}
+	out.NoModelUsage = false // A completion or receipt can now reach the model.
 	previousTools := s.nextTools
 	if toolsProvided {
 		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
@@ -911,7 +931,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		failure := s.quotaFailure
 		for i, result := range r.Results {
 			if i == len(r.Results)-1 {
-				result = withNativeResultContext(result, r.ResultContext, r.ResultSystem)
+				result = withNativeResultContext(result, r.ResultSystem, r.ResultContext, followup)
 			}
 			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
@@ -921,7 +941,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if s.closedPending && len(r.Results) > 0 {
 		for i, result := range r.Results {
 			if i == len(r.Results)-1 {
-				result = withNativeResultContext(result, r.ResultContext, r.ResultSystem)
+				result = withNativeResultContext(result, r.ResultSystem, r.ResultContext, followup)
 			}
 			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
@@ -937,10 +957,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	for i, result := range r.Results {
 		if i == len(r.Results)-1 {
-			result = withNativeResultContext(result, r.ResultContext, receiptSystem)
+			result = withNativeResultContext(result, receiptSystem, r.ResultContext, followup)
 		}
 		submissionAttempted = true
 		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
+			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_access_denied" && i == 0 {
+				out.NoModelUsage = true
+			}
 			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_rate_limited" {
 				return m.recoverNativePending(ctx, s, r, out, failure, emit)
 			}
@@ -973,10 +996,11 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		s.closeStream()
 		r.Text = r.ResultFollowup
-		r.System = appendNativeSystem(s.system, r.ResultSystem)
+		r.System = joinNativeText(s.system, r.ResultSystem)
 		systemProvided = true
-		r.Results, r.ResultContext, r.ResultFollowup, r.ResultSystem = nil, "", "", ""
-		if r.Thinking.EffortField == "" {
+		r.Results = nil
+		r.ResultContext, r.ResultInline, r.ResultFollowup, r.ResultSystem = "", "", "", ""
+		if r.Thinking.EffortField == "" && s.thinking.Explicit {
 			r.Thinking = s.thinking
 		}
 	}
@@ -1043,9 +1067,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.stream, err = checkNativeSourceOpeningQuota(s.stream)
 		}
 		var rejection *NativeError
-		if errors.As(err, &rejection) && rejection.Code == "upstream_rate_limited" && forkable && ctx.Err() == nil {
+		if errors.As(err, &rejection) && rejection.Code == "upstream_rate_limited" && !rejection.NoRetry && forkable && ctx.Err() == nil {
 			m.cooldownAfter(s, rejection)
 			return fork(rejection)
+		}
+		if rejection != nil && rejection.Code == "upstream_access_denied" && !submissionAttempted {
+			// A terminal follow-up may already have delivered its tool receipt.
+			out.NoModelUsage = true
 		}
 		if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.completionID != "" &&
 			rejection != nil && (rejection.Code == "upstream_connection_error" || rejection.Code == "native_protocol_error") && ctx.Err() == nil {
@@ -1188,10 +1216,10 @@ func (s *nativeSession) applyResultSystem(update string) {
 	}
 	s.priorSystems[sha256.Sum256([]byte(s.system))] = struct{}{}
 	s.lastResultSystemBytes = len(update)
-	s.system = appendNativeSystem(s.system, update)
+	s.system = joinNativeText(s.system, update)
 }
 
-func appendNativeSystem(current, update string) string {
+func joinNativeText(current, update string) string {
 	if current == "" {
 		return update
 	}
@@ -1201,32 +1229,47 @@ func appendNativeSystem(current, update string) string {
 	return current + "\n\n" + update
 }
 
-// The web completion receives a tool_result. The caller's user and system
-// messages follow the result in separate labelled blocks on that same receipt.
-func withNativeResultContext(result NativeResult, userText, systemText string) NativeResult {
-	if userText == "" && systemText == "" {
+// The web receiver accepts a single tool_result, with no sibling system role.
+// Keep accompanying context ahead of the unmodified tool blocks and retain
+// subsequent user text at the end.
+func withNativeResultContext(result NativeResult, systemText, accompanying, followup string) NativeResult {
+	if systemText == "" && accompanying == "" && followup == "" {
 		return result
 	}
-	var blocks []any
+	var output []any
 	switch content := result.Content.(type) {
 	case string:
-		blocks = append(blocks, map[string]any{"type": "text", "text": content})
+		output = []any{map[string]any{"type": "text", "text": content}}
 	case []any:
-		blocks = make([]any, len(content), len(content)+2)
-		copy(blocks, content)
+		output = content
 	default:
 		data, _ := json.Marshal(content)
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.UseNumber()
-		if decoder.Decode(&blocks) != nil {
-			blocks = []any{map[string]any{"type": "text", "text": string(data)}}
+		if decoder.Decode(&output) != nil {
+			output = []any{map[string]any{"type": "text", "text": string(data)}}
 		}
 	}
-	if userText != "" {
-		blocks = append(blocks, map[string]any{"type": "text", "text": "Additional user context supplied with the tool results:\n\n" + userText})
+	blocks := make([]any, 0, len(output)+2)
+	if systemText != "" || accompanying != "" {
+		var heading strings.Builder
+		if systemText != "" {
+			heading.WriteString("Client context:\n")
+			heading.WriteString(systemText)
+		}
+		if accompanying != "" {
+			if heading.Len() > 0 {
+				heading.WriteString("\n\n")
+			}
+			heading.WriteString("User context:\n")
+			heading.WriteString(accompanying)
+		}
+		heading.WriteString("\n\nTool output:")
+		blocks = append(blocks, map[string]any{"type": "text", "text": heading.String()})
 	}
-	if systemText != "" {
-		blocks = append(blocks, map[string]any{"type": "text", "text": "API system instructions after the tool results:\n\n" + systemText})
+	blocks = append(blocks, output...)
+	if followup != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": "User message:\n" + followup})
 	}
 	result.Content = blocks
 	return result
@@ -1321,6 +1364,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 			switch e.Type {
 			case "error":
 				failure := nativeStreamError(e.Error.Type)
+				if e.Error.Type == "permission_error" && !out.generationStarted && !out.toolResultAccepted &&
+					!out.managedToolRan && len(out.Blocks) == 0 && len(out.Usage) == 0 && len(e.Usage) == 0 && len(e.Message.Usage) == 0 {
+					out.NoModelUsage = true
+				}
 				if ne, ok := failure.(*NativeError); ok {
 					ne.quotaHints = e.quotaHints
 				}

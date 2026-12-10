@@ -460,6 +460,9 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		diagnostic.Reason = reason
 		observe.record(diagnostic)
 		m.drop(candidate)
+		if failure != nil && failure.NoRetry {
+			break
+		}
 	}
 	if ctx.Err() != nil {
 		reason = "request_cancelled"
@@ -471,7 +474,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *nativeSession, r NativeRequest, reader *nativeQuotaContextReader, anchor string) (NativeTurn, error) {
 	probe, stopProbe := context.WithTimeout(ctx, m.forkPolicy.budget)
 	defer stopProbe()
-	backend, err := m.backend(probe, s.account, s.model)
+	backend, err := m.backend(probe, s.account, s.model, r.Thinking.Explicit)
 	s.backend = backend
 	if err != nil {
 		return NativeTurn{}, err

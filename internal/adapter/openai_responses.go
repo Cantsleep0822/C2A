@@ -82,11 +82,33 @@ func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []stri
 	if json.Unmarshal(raw, &items) != nil {
 		return nil, nil, nil
 	}
+	// A native conversation resumes at its most recent structured call.
+	// Earlier instructions still apply, but decoding old message bodies
+	// would copy text and images that will never reach this turn.
+	historyStart := 0
+	if native {
+		for i := len(items) - 1; i > 0; i-- {
+			switch receiptString(items[i]["type"]) {
+			case "function_call", "custom_tool_call":
+				historyStart = i
+			case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
+				if receiptString(items[i]["id"]) != "" {
+					historyStart = i
+				}
+			}
+			if historyStart != 0 {
+				break
+			}
+		}
+	}
 	var msgs []Message
 	var images []string
-	for _, item := range items {
-		var itemType string
-		_ = json.Unmarshal(item["type"], &itemType)
+	for i, item := range items {
+		role := receiptString(item["role"])
+		if i < historyStart && !nativeInstructionRole(role) {
+			continue
+		}
+		itemType := receiptString(item["type"])
 
 		switch itemType {
 		case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
@@ -125,8 +147,6 @@ func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []stri
 			continue
 		}
 
-		var role string
-		_ = json.Unmarshal(item["role"], &role)
 		if role == "" {
 			role = "user"
 		}

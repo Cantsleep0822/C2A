@@ -252,7 +252,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 	}
 	if firstResult >= 0 {
-		r.Results, r.ResultContext, r.ResultFollowup, err = nativeResults(input, responseItems, endpoint, claudeCode)
+		err = readNativeResults(&r, input, responseItems, endpoint, claudeCode)
 		if err != nil {
 			return r, &nativeResultValidationError{err}
 		}

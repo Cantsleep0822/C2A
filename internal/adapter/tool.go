@@ -24,6 +24,10 @@ func buildToolPrompt(messages []Message, tools []map[string]any, parallel bool) 
 			if message.Content != "" {
 				parts = append(parts, "System："+message.Content)
 			}
+		case "developer":
+			if message.Content != "" {
+				parts = append(parts, "Developer："+message.Content)
+			}
 		case "user":
 			if message.Content != "" {
 				parts = append(parts, "**User**: "+message.Content)
