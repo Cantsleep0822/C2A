@@ -24,17 +24,12 @@ type auditWriter struct {
 func (w *auditWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *auditWriter) Write(data []byte) (int, error) {
-	if w.Status() >= http.StatusBadRequest && w.body.Len() < 32768 {
+	if w.body.Len() < 32768 {
 		w.body.Write(data[:min(len(data), 32768-w.body.Len())])
 	}
 	return w.ResponseWriter.Write(data)
 }
-func (w *auditWriter) WriteString(data string) (int, error) {
-	if w.Status() >= http.StatusBadRequest && w.body.Len() < 32768 {
-		w.body.WriteString(data[:min(len(data), 32768-w.body.Len())])
-	}
-	return w.ResponseWriter.WriteString(data)
-}
+func (w *auditWriter) WriteString(data string) (int, error) { return w.Write([]byte(data)) }
 
 // Audit before authentication so malformed bodies, missing keys and unmatched
 // API routes are observable as well as failures inside the completion handler.
@@ -96,20 +91,13 @@ func APIAudit() gin.HandlerFunc {
 					Code   string `json:"code"`
 					Status int    `json:"status"`
 				} `json:"cause"`
-				ContinuationStatus    string `json:"continuation_status"`
-				ContinuationPhase     string `json:"continuation_phase"`
-				QuotaPhase            string `json:"quota_phase"`
-				RecoveryBlockedReason string `json:"recovery_blocked_reason"`
-				PreviousFailure       bool   `json:"previous_failure"`
+				ContinuationStatus string `json:"continuation_status"`
+				ContinuationPhase  string `json:"continuation_phase"`
+				QuotaPhase         string `json:"quota_phase"`
 			}
 			if json.Unmarshal(response.Error, &details) == nil {
 				entry.CauseCode, entry.CauseStatus = details.Cause.Code, details.Cause.Status
 				entry.ContinuationStatus, entry.ContinuationPhase, entry.QuotaPhase = details.ContinuationStatus, details.ContinuationPhase, details.QuotaPhase
-				if details.PreviousFailure || details.RecoveryBlockedReason != "" {
-					entry.NativeDiagnostics = &repository.NativeLogDiagnostics{
-						PreviousFailure: details.PreviousFailure, RecoveryBlockedReason: details.RecoveryBlockedReason,
-					}
-				}
 			}
 		} else {
 			entry.Error = "Request rejected before completion"
@@ -170,7 +158,7 @@ func APIAudit() gin.HandlerFunc {
 		}
 		entry.Error = utils.RedactMedia(entry.Error).(string)
 		slog.Warn("[HTTP] request rejected", "request_id", id, "source", entry.Source, "method", entry.Method, "path", entry.Path, "status", entry.StatusCode, "error", entry.Error)
-		repository.RecordAPICall(entry, nil)
+		repository.InsertAPILog(entry)
 	}
 }
 

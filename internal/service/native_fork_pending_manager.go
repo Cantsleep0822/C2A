@@ -13,7 +13,7 @@ import (
 func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSession, r NativeRequest, out NativeTurn, cause *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
 	out.UpstreamQuotaObserved = cause.IsUpstreamQuota()
 	if m.forkPending == nil || !m.forkPolicy.enabled || len(r.Results) != 1 || len(s.pendingCalls) != 1 ||
-		r.HasResultContext() || len(out.Blocks) > 0 || nativeHasContainer(s.metadata["container"]) || !s.parentKnown || len(s.serverPending) > 0 || ctx.Err() != nil {
+		r.ResultFollowup != "" || r.ResultContext != "" || len(out.Blocks) > 0 || nativeHasContainer(s.metadata["container"]) || !s.parentKnown || len(s.serverPending) > 0 || ctx.Err() != nil {
 		return out, cause
 	}
 	if _, ok := s.pendingCalls[r.Results[0].ID]; !ok {
@@ -58,7 +58,7 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			}
 		}
 		m.mu.Lock()
-		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now(), nativeAccountUse{})
+		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now())
 		if chooseErr == nil {
 			m.busy[accountID]++
 		}
@@ -103,7 +103,9 @@ func (m *NativeManager) recoverNativePending(ctx context.Context, s *nativeSessi
 			stream = candidate.Listen(streamCtx)
 			openedAccount, openedModel := accountID, s.model
 			events = readNativeEventsObserved(streamCtx, stream, nil, func(event nativeWireEvent) {
-				m.observeNativeQuota(openedAccount, openedModel, event)
+				if event.Type == "message_limit" {
+					m.quotas.observeMessageLimit(openedAccount, openedModel, event.MessageLimit, time.Now().UTC())
+				}
 			})
 			prefix, probeErr = m.awaitNativePendingOutput(probeCtx, s, candidate, parent, events)
 			if probeErr == nil {

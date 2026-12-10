@@ -16,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"claude2api"
 )
 
 // MCPConfig is supplied by the authenticated API caller. Credentials are only
@@ -63,7 +61,7 @@ func (t *nativeMCPTool) Call(ctx context.Context, arguments json.RawMessage) (an
 	if err != nil {
 		return nil, true, err
 	}
-	if len(result.Structured) > 0 && string(result.Structured) != "null" && !hasMCPStructuredText(result.Content, result.Structured) {
+	if len(result.Structured) > 0 && string(result.Structured) != "null" {
 		result.Content = append(result.Content, map[string]any{"type": "text", "text": string(result.Structured)})
 	}
 	// MCP resource links/embedded resources are not Anthropic content blocks.
@@ -80,37 +78,6 @@ func (t *nativeMCPTool) Call(ctx context.Context, arguments json.RawMessage) (an
 		result.Content = []map[string]any{}
 	}
 	return result.Content, result.IsError, nil
-}
-
-// MCP servers can include the structured result as plain text for older clients.
-// Keep that original block. Text with annotations can have a different audience.
-func hasMCPStructuredText(content []map[string]any, structured json.RawMessage) bool {
-	var canonical, candidate bytes.Buffer
-	for _, block := range content {
-		value, ok := block["text"].(string)
-		if !ok || block["type"] != "text" || len(block) != 2 {
-			continue
-		}
-		if value == string(structured) {
-			return true
-		}
-		value = strings.Trim(value, " \t\r\n")
-		if len(value) == 0 || value[0] != structured[0] {
-			continue
-		}
-		// Compare only JSON whitespace differences. Preserve quoted text,
-		// field order, repeated keys and the original numeric literals.
-		if canonical.Len() == 0 {
-			if err := json.Compact(&canonical, structured); err != nil {
-				return false
-			}
-		}
-		candidate.Reset()
-		if json.Compact(&candidate, []byte(value)) == nil && bytes.Equal(candidate.Bytes(), canonical.Bytes()) {
-			return true
-		}
-	}
-	return false
 }
 
 func publicMCPAddress(ip net.IP) bool {
@@ -170,7 +137,7 @@ func discoverMCP(ctx context.Context, cfg MCPConfig, client *http.Client) ([]map
 	var initialized struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": strings.TrimPrefix(strings.TrimSpace(claude2api.Version), "v")}}, &initialized); err != nil {
+	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": "1.3.0"}}, &initialized); err != nil {
 		return nil, nil, err
 	}
 	if initialized.ProtocolVersion != "" {
@@ -293,15 +260,11 @@ func (m *nativeMCP) rpc(ctx context.Context, method string, params any, result a
 		if len(envelope.Result) == 0 {
 			return true, fmt.Errorf("missing MCP result")
 		}
-		decoder := json.NewDecoder(bytes.NewReader(envelope.Result))
-		decoder.UseNumber()
-		return true, decoder.Decode(result)
+		return true, json.Unmarshal(envelope.Result, result)
 	}
-	const maxResponseBytes = 4 << 20
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		body := &io.LimitedReader{R: resp.Body, N: maxResponseBytes}
-		scanner := bufio.NewScanner(body)
-		scanner.Buffer(make([]byte, 4096), maxResponseBytes+1)
+		scanner := bufio.NewScanner(io.LimitReader(resp.Body, 4<<20))
+		scanner.Buffer(make([]byte, 4096), 1<<20)
 		var lines []string
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -315,13 +278,10 @@ func (m *nativeMCP) rpc(ctx context.Context, method string, params any, result a
 				lines = append(lines, strings.TrimPrefix(d, " "))
 			}
 		}
-		if body.N == 0 || scanner.Err() != nil {
-			return fmt.Errorf("MCP response too large or interrupted")
-		}
 		return fmt.Errorf("MCP stream ended without a matching result")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil || len(body) > maxResponseBytes {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil || len(body) > 4<<20 {
 		return fmt.Errorf("MCP response too large or interrupted")
 	}
 	done, err := decode(body)

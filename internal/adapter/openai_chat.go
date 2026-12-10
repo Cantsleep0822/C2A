@@ -82,12 +82,10 @@ type openAIChatRequest struct {
 }
 
 type openAIMessage struct {
-	Role          string           `json:"role"`
-	Content       json.RawMessage  `json:"content"`
-	ToolCalls     []openAIToolCall `json:"tool_calls"`
-	ToolCallID    string           `json:"tool_call_id"`
-	IsError       json.RawMessage  `json:"is_error,omitempty"`
-	NativeContent json.RawMessage  `json:"native_content"`
+	Role       string           `json:"role"`
+	Content    json.RawMessage  `json:"content"`
+	ToolCalls  []openAIToolCall `json:"tool_calls"`
+	ToolCallID string           `json:"tool_call_id"`
 }
 
 type openAIToolCall struct {
@@ -104,30 +102,13 @@ type openAIToolCall struct {
 }
 
 // normalizeMessages 归一化消息并抽出图片。
-func normalizeOpenAIChatMessages(msgs []openAIMessage, native bool) ([]Message, []string) {
+func normalizeOpenAIChatMessages(msgs []openAIMessage) ([]Message, []string) {
+	out := make([]Message, 0, len(msgs))
 	var images []string
-	historyStart := 0
-	if native {
-		for i := len(msgs) - 1; i > 0; i-- {
-			if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
-				historyStart = i
-				break
-			}
-		}
-	}
-	out := make([]Message, 0, len(msgs)-historyStart)
-	for i, m := range msgs {
-		if i < historyStart && !nativeInstructionRole(m.Role) {
-			continue
-		}
-		var text string
-		var imgs []string
-		// The native result parser preserves structured receipt content.
-		if !native || m.Role != "tool" {
-			text, imgs = flattenContent(m.Content)
-		}
+	for _, m := range msgs {
+		text, imgs := flattenContent(m.Content)
 		images = append(images, imgs...)
-		am := Message{Role: m.Role, Content: text, ToolCallID: m.ToolCallID, images: imgs}
+		am := Message{Role: m.Role, Content: text, ToolCallID: m.ToolCallID}
 		for _, tc := range m.ToolCalls {
 			if tc.Type == "custom" {
 				am.ToolCalls = append(am.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Custom.Name, Arguments: tc.Custom.Input})
@@ -150,20 +131,21 @@ func flattenContent(raw json.RawMessage) (string, []string) {
 		return "", nil
 	}
 	var s string
-	if raw[0] != '[' && json.Unmarshal(raw, &s) == nil {
+	if err := json.Unmarshal(raw, &s); err == nil {
 		return s, nil
 	}
 	var arr []map[string]any
 	if err := json.Unmarshal(raw, &arr); err != nil {
 		return "", nil
 	}
-	var texts []string
+	var sb strings.Builder
 	var images []string
 	for _, item := range arr {
 		switch item["type"] {
 		case "text":
 			if t, ok := item["text"].(string); ok {
-				texts = append(texts, t)
+				sb.WriteString(t)
+				sb.WriteString("\n\n")
 			}
 		case "image_url":
 			var source string
@@ -178,14 +160,14 @@ func flattenContent(raw json.RawMessage) (string, []string) {
 			}
 		}
 	}
-	return strings.Join(texts, "\n\n"), images
+	return strings.TrimRight(sb.String(), "\n"), images
 }
 
 func OpenAIChat(c *gin.Context) {
 	var req openAIChatRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiBindError(c, err)
+		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -193,11 +175,11 @@ func OpenAIChat(c *gin.Context) {
 		return
 	}
 	model := modelOrDefault(req.Model)
-	if useNative() {
-		serveNative(c, raw, "chat/completions", model, req.Stream, req.StreamOptions.IncludeUsage, &req)
+	if useNative(c, raw) {
+		serveNative(c, raw, "chat/completions", model, req.Stream, req.StreamOptions.IncludeUsage)
 		return
 	}
-	msgs, images := normalizeOpenAIChatMessages(req.Messages, false)
+	msgs, images := normalizeOpenAIChatMessages(req.Messages)
 
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, allowParallel(req.ParallelToolCalls), req.ToolChoice)

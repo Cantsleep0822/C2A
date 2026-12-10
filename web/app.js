@@ -7,35 +7,18 @@ function esc(s) {
   );
 }
 
-const usagePercent = new Intl.NumberFormat("zh-CN", {
-  style: "percent", maximumFractionDigits: 1,
-});
-
-function usageWindowView(account, key) {
-  const window = account.usage?.windows?.[key];
-  if (!window) return null;
-  const ratio = window.utilization;
-  const legacyMissing = !window.observed_at && window.status === "exceeded_limit" && ratio === 0;
-  const hasRatio = Number.isFinite(ratio) && ratio >= 0 && !legacyMissing;
-  const reset = window.resets_at > 0 ? new Date(window.resets_at * 1000) : null;
-  const pending = reset && Date.now() >= reset.getTime();
-  return {
-    ratio: hasRatio ? ratio : null,
-    percent: hasRatio ? usagePercent.format(ratio) : "未返回比例",
-    reset: reset ? `${fmtTime(reset).slice(5, 16)} 重置` : "重置时间未提供",
-    recorded: fmtTime(window.utilization_at || window.observed_at || account.usage_updated_at),
-    pending,
-  };
-}
-
 function usageWindowText(account, key) {
-  const view = usageWindowView(account, key);
-  if (!view) return "暂无记录";
-  return [
-    view.ratio === null ? view.percent : `已用 ${view.percent}`,
-    view.pending ? `${view.reset}，已到期，待更新` : view.reset,
-    view.recorded ? `记录于 ${view.recorded}` : "",
-  ].filter(Boolean).join("\n");
+  const window = account.usage?.windows?.[key];
+  if (!window) return "暂无记录";
+  const percent = new Intl.NumberFormat("zh-CN", {
+    style: "percent",
+    maximumFractionDigits: 1,
+  }).format(window.utilization);
+  const reset = new Date(window.resets_at * 1000);
+  const time = reset.toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+  return `已用 ${percent}\n${time} 重置${Date.now() >= reset.getTime() ? "\n已到重置时间，待更新" : ""}`;
 }
 
 function accountPlanText(plan) {
@@ -44,14 +27,16 @@ function accountPlanText(plan) {
 }
 
 function renderAccountUsage(account, key) {
-  const view = usageWindowView(account, key);
-  if (!view) return '<span class="account-usage-empty">暂无记录</span>';
-  const { ratio, percent, reset, recorded, pending } = view;
-  const tone = pending || ratio === null ? "pending" : ratio >= 1 ? "full" : ratio >= 0.8 ? "high" : "normal";
+  const window = account.usage?.windows?.[key];
+  if (!window) return '<span class="account-usage-empty">暂无记录</span>';
+  const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(window.utilization);
+  const reset = new Date(window.resets_at * 1000);
+  const pending = Date.now() >= reset.getTime();
+  const tone = pending ? "pending" : window.utilization >= 1 ? "full" : window.utilization >= 0.8 ? "high" : "normal";
+  const time = reset.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
   return `<div class="account-usage ${tone}">
-    <div class="account-usage-head"><strong>${esc(percent)}</strong><span title="${esc(reset)}">${pending ? "已到期，待更新" : esc(reset)}</span></div>
-    ${ratio === null ? "" : `<progress max="1" value="${ratio}" aria-label="${key === "5h" ? "5 小时" : "7 天"}已用 ${esc(percent)}"></progress>`}
-    ${recorded ? `<div class="account-usage-recorded" title="${esc(recorded)}">记录于 ${esc(recorded.slice(5))}</div>` : ""}
+    <div class="account-usage-head"><strong>${esc(percent)}</strong><time datetime="${reset.toISOString()}" title="${esc(`${time} 重置${pending ? "，已到重置时间，等待新对话更新用量" : ""}`)}">${pending ? "待更新" : `${esc(time)}重置`}</time></div>
+    <progress max="1" value="${window.utilization}" aria-label="${key === "5h" ? "5 小时" : "7 天"}已用 ${esc(percent)}${pending ? "，已到重置时间，待更新" : ""}"></progress>
   </div>`;
 }
 
@@ -118,7 +103,6 @@ function activeRateLimits(account) {
 
 function statusOf(a) {
   const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
-  if (credential === "organization_unavailable" || credential === "identity_mismatch") return "error";
   if (credential !== "expired" && activeRateLimits(a).length) return "limited";
   return credential || "unknown";
 }
@@ -146,8 +130,6 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
   }
 
   let ACCOUNTS = [];
-  let detailAccount = "";
-  let detailRequest = 0;
 
 let filterStatus = "all";
 let searchKw = "";
@@ -253,22 +235,9 @@ function confirmDialog(body, { title = "确认操作", okText = "确认删除" }
 
 function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
-  const status = statusOf(account);
-  let badge = statusBadge(status);
-  const credentialIssue = { organization_unavailable: "组织会籍不可用", identity_mismatch: "账号身份不匹配" };
-  const issue = credentialIssue[account.credential_status];
-  if (issue) return `<span class="account-limit">${badge}<small>${issue}</small></span>`;
-  if (limits.length && status === "limited") {
-    const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
-    badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
-  }
-  const operations = { conversation_creation: "建会话", thinking_settings: "思考设置" };
-  const denials = Object.entries(account.native_setup_denials || {}).filter(([operation, until]) =>
-    Object.hasOwn(operations, operation) && Date.parse(until) > Date.now());
-  if (!denials.length) return badge;
-  const label = denials.map(([operation]) => operations[operation]).join("、") + "被拒（403）";
-  const detail = denials.map(([operation, until]) => `${operations[operation]}暂停至 ${fmtTime(until)}`).join("\n");
-  return `<span class="account-limit">${badge}<small title="${esc(detail)}">${esc(label)}</small></span>`;
+  if (!limits.length || statusOf(account) === "expired") return statusBadge(statusOf(account));
+  const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
+  return `<span class="account-limit" title="${esc(rateLimitText(account))}">${statusBadge("limited")}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
 }
 
 function statusCounts() {
@@ -369,8 +338,8 @@ function renderTable() {
       <td class="mono">${esc(a.email)}</td>
       <td>${accountStatusBadge(a)}</td>
       <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
-      <td class="account-usage-cell">${renderAccountUsage(a, "5h")}</td>
-      <td class="account-usage-cell">${renderAccountUsage(a, "7d")}</td>
+      <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "5h")}</td>
+      <td class="account-usage-cell" title="${esc(a.usage_updated_at ? `记录于 ${fmtTime(a.usage_updated_at)}` : "")}">${renderAccountUsage(a, "7d")}</td>
       <td class="mono">${esc(fmtTime(a.created_at) || "—")}</td>
       <td>${esc(fmtSurvived(a.created_at))}</td>
       <td class="mono">${esc(fmtTime(a.updated_at) || "—")}</td>
@@ -420,7 +389,6 @@ function renderPager(total, totalPages) {
 function rerender() {
   renderStats();
   renderTable();
-  updateDetailUsage();
 }
 
 let accountsLoading = false;
@@ -450,7 +418,8 @@ async function loadAccounts() {
   }
 }
 
-// Visible account pages reload the most recent stored observations.
+// Recompute expiry locally. Refresh only the visible admin page, never as part
+// of API generation; avoid overlapping a slow dashboard request.
 setInterval(async () => {
   if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
   await loadAccounts();
@@ -616,7 +585,6 @@ async function deleteExpired() {
 async function openDetail(email) {
   const a = ACCOUNTS.find((x) => x.email === email);
   if (!a) return;
-  const request = ++detailRequest;
   const rows = [
     ["邮箱", a.email],
     [
@@ -627,6 +595,9 @@ async function openDetail(email) {
     ["套餐", accountPlanText(a.subscription_plan)],
     ["套餐可用模型", a.models?.length ? a.models.map((model) => model.id).join("、") : "请刷新账号"],
     ["模型记录时间", a.models_updated_at ? fmtTime(a.models_updated_at) : "暂无记录"],
+    ["5 小时用量", usageWindowText(a, "5h")],
+    ["7 天用量", usageWindowText(a, "7d")],
+    ["用量记录时间", a.usage_updated_at ? fmtTime(a.usage_updated_at) : "暂无记录"],
     ["调用限额", rateLimitText(a) || "未记录有效限额"],
     ["创建时间", fmtTime(a.created_at) || "—"],
     ["已存活", fmtSurvived(a.created_at)],
@@ -640,7 +611,6 @@ async function openDetail(email) {
   } catch (error) {
     rows.push(["累计用量", `读取失败：${error.message}`]);
   }
-  if (detailRequest !== request) return;
 
   const info = rows
     .map(
@@ -650,29 +620,11 @@ async function openDetail(email) {
     .join("");
 
   $("#detail-title").textContent = "账号详情";
-  detailAccount = email;
-  $("#detail-body").innerHTML = `
-    <div class="account-detail-usage">
-      <div><strong>5 小时用量</strong><div class="usage-window" data-usage-window="5h"></div></div>
-      <div><strong>7 天用量</strong><div class="usage-window" data-usage-window="7d"></div></div>
-    </div>
-    <div class="detail-info">${info}</div>`;
-  updateDetailUsage();
+  $("#detail-body").innerHTML = `<div class="detail-info">${info}</div>`;
   $("#detail-mask").classList.remove("hidden");
 }
 
-function updateDetailUsage() {
-  if (!detailAccount) return;
-  const a = ACCOUNTS.find((account) => account.email === detailAccount);
-  if (!a) return;
-  for (const node of $("#detail-body").querySelectorAll("[data-usage-window]")) {
-    node.textContent = usageWindowText(a, node.dataset.usageWindow);
-  }
-}
-
 function closeDetail() {
-  detailAccount = "";
-  detailRequest++;
   $("#detail-mask").classList.add("hidden");
 }
 
@@ -686,7 +638,6 @@ async function loadConfig() {
       const value = String(c[k] ?? CONFIG_DEFAULTS[k] ?? "");
       if (el.tomselect) el.tomselect.setValue(value, true);
       else el.value = value;
-      el.dataset.savedValue = el.value;
     }
   } catch (e) {
     showMsg("加载配置失败: " + e.message, "err");
@@ -694,22 +645,16 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
-  const interval = $("#cfg-status_check_interval_seconds");
-  if (!interval.reportValidity()) return;
   const patch = {};
   for (const k of CONFIG_FIELDS) {
     const el = $("#cfg-" + k);
-    if (el && el.value !== el.dataset.savedValue) {
-      patch[k] = el === interval ? el.valueAsNumber : el.value;
-    }
+    if (el) patch[k] = el.value;
   }
   const btn = $("#btn-cfg-save");
   btn.disabled = true;
   try {
-    if (Object.keys(patch).length) {
-      await api("/api/config", "POST", patch);
-      showMsg("设置已保存，即时生效", "ok");
-    }
+    await api("/api/config", "POST", patch);
+    showMsg("设置已保存，即时生效", "ok");
     await loadConfig();
   } catch (e) {
     showMsg("保存设置失败: " + e.message, "err");
@@ -1050,11 +995,8 @@ const logContinuationModes = {
 };
 
 const logTimelineStages = {
-  account_setup_denied: "账号准备阶段被上游拒绝",
-  tool_receiver_denied: "原会话回执接口拒绝访问",
   quota_observed: "已观察到上游限额",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
-  tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
   tool_timeout_verified: "已核实上游工具回执等待超时",
   native_fork_denied: "原生分叉权限不足，核验原会话证据",
   recovery_start: "恢复证据已整理",
@@ -1062,38 +1004,20 @@ const logTimelineStages = {
   reading_record: "上游生成已确认，等待读取记录",
   submitting_record: "正在提交恢复记录分页",
   recovery_page_accepted: "恢复记录分页已接收",
-  recovery_page_size_fallback: "上游拒绝合并回执，后续候选使用兼容分页",
-  recovery_web_tool_blocked: "续接流选中了未注册的网页工具",
   unavailable_tool_corrected: "已回报不可用工具，请求上游纠正",
-  duplicate_tool_not_executed: "已向上游报告重复动作未执行",
   pending_read_response_replayed: "已补发尚待回执的原读取工具响应",
-  pending_tool_response_transferred: "待交付工具转至匹配的非流式回退请求",
-  pending_tool_response_delivered: "非流式回退首次交付原工具调用",
   waiting_for_output: "上游已接收恢复回执",
   candidate_thinking: "开始收到候选思考块",
   candidate_content: "开始收到候选正文或工具块",
   candidate_verified: "候选输出已验证",
   candidate_unverified: "候选未通过验证",
   recovery_blocked: "证据续接未能启动或确认",
-  tool_result_system_update: "上游已接收本轮回执及追加系统消息",
-};
-
-const logSetupAccountChecks = {
-  account_check_session_rejected: "同账号查询返回 401",
-  account_check_forbidden: "同账号查询也被拒",
-  account_check_unconfirmed: "账号查询未能确认当前状态",
-  account_check_identity_mismatch: "查询返回的账号与入池记录不符",
-  account_check_organization_unconfirmed: "无法确认入池组织的会籍",
-  account_check_organization_matched: "账号身份和组织会籍匹配，准备操作被拒",
-  account_check_organization_missing: "账号结果未列出入池组织",
 };
 
 const logRecoveryReasons = {
   recovery_disabled: "部署配置未启用证据续接",
   request_cancelled: "请求已取消或超时",
   source_stop_unconfirmed: "无法确认原上游生成已停止",
-  web_tool_stop_pending: "已收到停止回执，等待会话记录更新",
-  web_tool_execution_unverified: "无法确认网页工具未执行或原回执尾部未改变",
   receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
   receipts_unavailable: "缺少已确认的工具回执",
   client_tool_pending: "仍有客户端工具等待回执",
@@ -1107,8 +1031,8 @@ const logRecoveryReasons = {
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
   recovery_task_unavailable: "缺少原任务内容",
-  recovery_request_limit: "原请求超过保留上限且恢复时原文已不可用",
-  recovery_receipts_limit: "工具回执超过保留大小或 128 条上限",
+  recovery_request_limit: "原请求超过 8 MiB 保留上限",
+  recovery_receipts_limit: "工具回执超过 8 MiB 或 128 条保留上限",
   recovery_request_invalid: "原请求无法完整解析",
   recovery_tool_call_unavailable: "缺少完整工具调用参数",
   receipt_source_mismatch: "最后回执与当前账号或会话不匹配",
@@ -1117,17 +1041,12 @@ const logRecoveryReasons = {
   recovery_record_invalid: "恢复记录无法完整解析",
   recovery_record_too_deep: "恢复记录嵌套过深",
   recovery_text_limit: "去除图片重复数据后，恢复文本仍超过 4 MiB",
-  recovery_media_limit: "去重后的原始图片超过 8 MiB 或 32 张上限",
+  recovery_media_limit: "恢复图片超过 8 MiB 或 32 张上限",
   recovery_media_unavailable: "缺少可迁移的原始图片内容",
   tool_timeout_unverified: "404 未能与原工具的上游超时记录匹配",
-  tool_timeout_source_active: "工具接收端已超时，原生成尚未确认停止",
-  tool_timeout_source_unstored: "停止后仍无法读取原助理消息",
-  tool_timeout_terminal_output: "接收端超时后原生成已结束，并留有后续输出",
-  tool_timeout_tail_unverified: "接收端超时后的内容或工具动作未能完整核实",
   source_snapshot_unavailable: "无法读取并验证原会话快照",
   source_branch_advanced: "原会话分支已推进，拒绝恢复旧状态",
   source_history_incomplete: "原会话历史或工具配对不完整",
-  source_recovery_record_invalid: "先前的恢复记录分页、回执或调用无法完整验证",
   source_state_not_portable: "原会话依赖无法验证的上游状态",
   source_media_not_portable: "原会话包含无法验证的附件或内容",
   source_media_unavailable: "原会话图片读取失败或超时",
@@ -1152,7 +1071,7 @@ function logNativeDetails(log) {
   if (!d) return "";
   const web = d.web_generation;
   const usage = d.reported_usage;
-  const taskKind = d.recovery_task_kind === "notification_marker" ? "由后台完成通知触发" : "由当前请求触发";
+  const taskKind = d.recovery_task_kind === "notification_marker" ? "任务字段以后台通知标记开头" : "任务字段来自请求文本";
   const counters = usage ? [
     ["input_tokens", "输入"], ["output_tokens", "输出"],
     ["cache_read_input_tokens", "缓存读取"], ["cache_creation_input_tokens", "缓存写入"],
@@ -1169,7 +1088,7 @@ function logNativeDetails(log) {
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
     ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张 · ${logNumbers.format(d.recovery_media_bytes)} 字节`, "去重后以原始图片块传递，未作为 Base64 文本") : ""}
-    ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时",native_recovery_web_tool_blocked:"续接后选中网页工具"})[d.recovery_cause] || d.recovery_cause) : ""}
+    ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时"})[d.recovery_cause] || d.recovery_cause) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }
 
@@ -1179,7 +1098,7 @@ function logNativeTimeline(log) {
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
     <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>相对请求开始</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
-      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
     </li>`).join("")}</ol>
   </section>`;
@@ -1335,7 +1254,7 @@ async function showLogDetail(id) {
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
-        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
+        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("本轮上游限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
         ${logMeta("总耗时", fmtSeconds(l.duration_ms), speed)}
         ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms)) : ""}
@@ -1359,11 +1278,7 @@ async function showLogDetail(id) {
 }
 
 function logOutcome(log) {
-  if (log.success && log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_transferred")) {
-    return "工具响应已转交";
-  }
   if (log.original_request_id) {
-    if (log.success) return log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_delivered") ? "回退已交付工具" : "已补发原响应";
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
   if (log.continuation_status === "paused") {
@@ -1426,7 +1341,7 @@ function renderLogResponse(log) {
     if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
-      const deliveryTitles = { returned: "已返回客户端", transferred: "交由非流式回退交付", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
+      const deliveryTitles = { returned: "已返回客户端", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
       const callViews = calls.map((b) => {
         const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
         const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;
@@ -1800,6 +1715,7 @@ function initPool(poolRoot) {
               <div><span class="pool-usage-label">5 小时用量</span>${renderAccountUsage(a, "5h")}</div>
               <div><span class="pool-usage-label">7 天用量</span>${renderAccountUsage(a, "7d")}</div>
             </div>
+            ${a.usage_updated_at ? `<div class="meta">记录于 ${esc(new Date(a.usage_updated_at).toLocaleString("zh-CN", { hour12: false }))}</div>` : ""}
             ${rateLimitText(a) ? `<div class="meta">${esc(rateLimitText(a))}</div>` : ""}
           </div>
           <div class="pool-card-foot">

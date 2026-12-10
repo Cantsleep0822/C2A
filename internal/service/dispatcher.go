@@ -149,6 +149,7 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			lease.ready = true
 		}
 
+		think := prompt.Thinking.Type != "disabled"
 		model := CanonicalModel(reqModel)
 
 		if acct.OrgUUID == "" {
@@ -182,14 +183,9 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			slog.Info("[API] 提示词过长，改用附件承载", "limit", s.MaxChatHistoryLength)
 		}
 
-		convID, err := client.CreateConversation(model, prompt.Thinking.Explicit)
+		convID, err := client.CreateConversation(model, think)
 		if err != nil {
 			recordFailure(email, err)
-			var failure *NativeError
-			if errors.As(err, &failure) && failure.NoRetry {
-				lease.Unlock()
-				return res, &CompletionError{StatusCode: res.StatusCode, Err: err}
-			}
 			if s.RemoveInvalidAccount && strings.Contains(err.Error(), "account_session_invalid") {
 				repository.DeleteAccount(email)
 				slog.Warn("[API] 会话失效，已立即移除账号", "email", email)

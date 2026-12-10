@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
@@ -12,7 +11,6 @@ import (
 	_ "image/png"
 	"io"
 	"math"
-	"slices"
 	"strings"
 )
 
@@ -62,37 +60,9 @@ func ToolArgumentField(parent map[string]any, key string) bool {
 // EstimateContentTokens excludes image encodings from text tokenization. It is
 // still an estimate: the website does not expose a Claude tokenizer contract.
 func EstimateContentTokens(value any) int {
-	images := 0
-	if blocks, ok := value.([]any); ok {
-		// Tool receipts have already been decoded. Estimate images before the
-		// JSON round trip below so it never copies their Base64 payloads.
-		var clean []any
-		for i, item := range blocks {
-			block, _ := item.(map[string]any)
-			if source, ok := APIImageSource(block); ok {
-				if clean == nil {
-					clean = slices.Clone(blocks)
-				}
-				images += EstimateImageTokens(source)
-				clean[i] = map[string]string{"type": "image"}
-			}
-		}
-		if clean != nil {
-			value = clean
-		}
-	}
-	var data []byte
-	switch v := value.(type) {
-	case string:
-		return EstimateTokens(v)
-	case json.RawMessage:
-		data = v
-	default:
-		var err error
-		data, err = json.Marshal(value)
-		if err != nil {
-			return 0
-		}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return 0
 	}
 	var decoded any
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -100,6 +70,7 @@ func EstimateContentTokens(value any) int {
 	if decoder.Decode(&decoded) != nil {
 		return 0
 	}
+	images := 0
 	var visit func(any) any
 	visit = func(value any) any {
 		switch v := value.(type) {
@@ -129,27 +100,22 @@ func EstimateContentTokens(value any) int {
 // Use a bounded vision approximation after scaling to the usual image
 // envelope. Unknown dimensions use a bounded estimate; no network fetch occurs.
 func EstimateImageTokens(source map[string]any) int {
+	const unknown = 1600
 	data, _ := source["data"].(string)
 	if source["type"] != "base64" || data == "" {
-		return 1600
+		return unknown
 	}
-	return estimateImageStream(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
-}
-
-func EstimateImageBytes(data []byte) int {
-	return estimateImageStream(bytes.NewReader(data))
-}
-
-func estimateImageStream(data io.Reader) int {
-	header := bufio.NewReaderSize(io.LimitReader(data, 256<<10), 1024)
-	prefix, _ := header.Peek(30)
-	w, h := webpDimensions(prefix)
-	if w == 0 || h == 0 {
-		config, _, _ := image.DecodeConfig(header)
-		w, h = config.Width, config.Height
+	header, err := io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)), 256<<10))
+	if err != nil {
+		return unknown
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(header))
+	w, h := cfg.Width, cfg.Height
+	if err != nil {
+		w, h = webpDimensions(header)
 	}
 	if w <= 0 || h <= 0 {
-		return 1600
+		return unknown
 	}
 	wf, hf := float64(w), float64(h)
 	scale := min(1.0, 1568/math.Max(wf, hf), math.Sqrt(1_150_000/(wf*hf)))

@@ -33,24 +33,17 @@ type ClaudeAccount struct {
 }
 
 func (account ClaudeAccount) UserInfo() *UserInfo {
-	return account.userInfoForOrganization("")
-}
-
-func (account ClaudeAccount) userInfoForOrganization(id string) *UserInfo {
 	info := &UserInfo{Email: account.EmailAddress, Models: []repository.AccountModel{}}
-	for _, membership := range account.Memberships {
-		organization := membership.Organization
-		if organization.UUID == "" || (id != "" && id != organization.UUID) {
-			continue
+	if len(account.Memberships) == 0 {
+		return info
+	}
+	organization := account.Memberships[0].Organization
+	info.OrgUUID = organization.UUID
+	info.SubscriptionPlan = organization.SubscriptionPlan
+	for _, model := range organization.Models {
+		if !model.Inactive {
+			info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
 		}
-		info.OrgUUID = organization.UUID
-		info.SubscriptionPlan = organization.SubscriptionPlan
-		for _, model := range organization.Models {
-			if !model.Inactive {
-				info.Models = append(info.Models, repository.AccountModel{ID: model.ID, Name: model.Name, Thinking: slices.Contains(model.PaprikaModes, "extended"), ContextWindow: model.HardLimit})
-			}
-		}
-		break
 	}
 	return info
 }
@@ -79,8 +72,7 @@ type SseEvent struct {
 type Prompt struct {
 	Thinking    ThinkingOptions
 	Text        string
-	Images      [][]byte
-	TaggedTools bool
+	Images      []string
 	RawRequest  json.RawMessage
 	ForceInline bool
 	MaxTokens   int

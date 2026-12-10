@@ -15,15 +15,11 @@ const nativePendingQuiesceAfter = 5 * time.Minute
 // Called with s.mu held. Network cleanup must not block pool/status requests.
 func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 	if !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery || s.closed || s.closedPending ||
-		s.pendingStopInFlight || s.events == nil || len(s.pending) != 1 || now.Sub(s.last) < nativePendingQuiesceAfter {
+		s.pendingStopInFlight || s.events == nil || len(s.pending) == 0 || now.Sub(s.last) < nativePendingQuiesceAfter {
 		return
 	}
 	if now.Before(s.nextPendingProbe) {
 		return
-	}
-	call, recorded := s.pendingCalls[s.lastClientCall]
-	if !recorded || !s.pending[call.ID] {
-		return // Without the original arguments the snapshot cannot prove a timeout.
 	}
 	if _, ok := s.backend.(nativeSnapshotReader); !ok {
 		return
@@ -40,28 +36,21 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		defer func() { s.pendingStopInFlight = false }()
-		if s.closed || s.closedPending || !s.pending[call.ID] || len(s.pending) != 1 || time.Since(s.last) < nativePendingQuiesceAfter {
+		if s.closed || s.closedPending || len(s.pending) == 0 || time.Since(s.last) < nativePendingQuiesceAfter {
 			return
 		}
 		// Read-only evidence and the stop each have their own bounded budget.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		snapshot, snapshotErr := readNativeRecoverySnapshot(ctx, s)
 		cancel()
-		if snapshotErr != nil {
+		if snapshotErr != nil || !s.pendingReceiverTimedOut(snapshot) {
 			return
 		}
-		_, reason := s.verifyToolTimeout(snapshot, call)
-		switch reason {
-		case nativeTimeoutSourceActive:
-			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-			err := aborter.Abort(ctx)
-			cancel()
-			if err != nil {
-				slog.Warn("[native] stale tool wait stop unconfirmed", "session", s.id)
-				return
-			}
-		case "": // Already terminal, with a verified timeout and no final answer.
-		default:
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		err := aborter.Abort(ctx)
+		cancel()
+		if err != nil {
+			slog.Warn("[native] stale tool wait stop unconfirmed", "session", s.id)
 			return
 		}
 		preserveNativeSource(s.backend)
@@ -72,10 +61,36 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 	}()
 }
 
+func (s *nativeSession) pendingReceiverTimedOut(snapshot *nativeForkSnapshot) bool {
+	branch, err := nativeForkBranch(snapshot, s.parent)
+	if err != nil || len(s.pending) != 1 {
+		return false
+	}
+	var blocks []NativeBlock
+	if json.Unmarshal(branch[len(branch)-1].Fields["content"], &blocks) != nil {
+		return false
+	}
+	matched := ""
+	for _, block := range blocks {
+		if call, ok := s.pendingCalls[block.ID]; ok && block.Type == "tool_use" &&
+			block.Name == call.Name && block.Field("tool_origin") != "first_party" && sameNativeRawJSON(block.Input, call.Input) {
+			if matched != "" {
+				return false
+			}
+			matched = call.ID
+		}
+		if matched != "" && block.Type == "tool_result" && block.Field("tool_use_id") == matched {
+			meta, _ := block.Field("meta").(map[string]any)
+			return block.Field("is_error") == true && meta["error_type"] == "client_tool_timeout"
+		}
+	}
+	return false
+}
+
 // Serve only an immutable response whose exact calls still await their first
 // receipt. Holding the session lock across delivery prevents a concurrent
 // continuation from consuming those calls halfway through the replay.
-func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, firstDelivery bool, deliver func() bool) bool {
+func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, deliver func()) bool {
 	m.mu.Lock()
 	s := m.sessions[turn.SessionID]
 	m.mu.Unlock()
@@ -92,12 +107,12 @@ func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, firstDe
 			continue
 		}
 		call, exists := s.pendingCalls[block.ID]
-		// Only a response held back from the original stream is eligible
-		// for first delivery. Replays after publication are read-only.
-		if !exists || (!firstDelivery && !s.transportReplayRead(call)) {
+		// A missing receipt cannot prove a side-effecting client action never
+		// ran. Automatic transport recovery is restricted to read-only calls.
+		if !exists || !s.transportReplayRead(call) {
 			return false
 		}
-		if !s.pending[block.ID] || call.Freeform || call.Name != block.Name || !sameNativeRawJSON(call.Input, block.Input) {
+		if !s.pending[block.ID] || !exists || call.Name != block.Name || !sameNativeRawJSON(call.Input, block.Input) {
 			return false
 		}
 		count++
@@ -105,38 +120,16 @@ func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, firstDe
 	if count != len(s.pending) {
 		return false
 	}
-	return deliver()
-}
-
-// MayReplayPendingRead is a cheap prefilter for the transport replay cache.
-// Delivery still checks the owner, live session, pending IDs, input and schema.
-func (turn NativeTurn) MayReplayPendingRead() bool {
-	if turn.StopReason != "tool_use" {
-		return false
-	}
-	found := false
-	for _, block := range turn.Blocks {
-		if block.Type != "tool_use" || block.WebInternal {
-			continue
-		}
-		if block.ToolBlocked || !block.transportReadCandidate() {
-			return false
-		}
-		found = true
-	}
-	return found
-}
-
-func (block NativeBlock) transportReadCandidate() bool {
-	return !block.Freeform && (block.Name == "Read" || block.Name == "Glob" || block.Name == "Grep")
+	deliver()
+	return true
 }
 
 func (s *nativeSession) transportReplayRead(block NativeBlock) bool {
-	if !block.transportReadCandidate() || s.managed[block.Name] != nil {
-		return false
-	}
 	if block.Name == "Read" {
 		return s.claudeCodeReplayTool(block) && claudeCodeReadArguments(block.Input)
+	}
+	if block.Freeform || s.managed[block.Name] != nil || (block.Name != "Glob" && block.Name != "Grep") {
+		return false
 	}
 	allowed := map[string]string{"pattern": "string", "path": "string"}
 	if block.Name == "Grep" {

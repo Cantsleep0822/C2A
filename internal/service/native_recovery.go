@@ -27,7 +27,6 @@ const (
 	nativeReceiptExpired          = "receiver_expired"
 	nativeContinuationOutputLimit = "after_output_limit"
 	nativeContinuationToolTimeout = "after_tool_timeout"
-	nativeContinuationWebTool     = "after_web_tool_blocked"
 )
 
 type nativeReceiptDelivery struct {

@@ -6,9 +6,6 @@ var textTokenizer = codec.NewCl100kBase()
 
 // EstimateTokens 使用 cl100k_base 参考分词估算文本，不代表 Claude 分词或计费用量。
 func EstimateTokens(text string) int {
-	if text == "" {
-		return 0
-	}
 	tokens, err := textTokenizer.Count(text)
 	if err != nil {
 		panic(err)

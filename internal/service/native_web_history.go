@@ -16,22 +16,6 @@ type nativeWebToolRecord struct {
 	Result *NativeBlock `json:"result,omitempty"`
 }
 
-// Retain the argument and result data without sending web display metadata
-// such as timestamps, progress updates or presentation fields to the model.
-func (r nativeWebToolRecord) evidence() nativeWebToolRecord {
-	call := NativeBlock{Type: r.Call.Type, ID: r.Call.ID, Name: r.Call.Name, Input: r.Call.Input}
-	if origin := r.Call.Extra["tool_origin"]; len(origin) > 0 {
-		call.Extra = map[string]json.RawMessage{"tool_origin": origin}
-	}
-	result := NativeBlock{Type: r.Result.Type, Name: r.Result.Name, Extra: make(map[string]json.RawMessage, 4)}
-	for _, key := range [...]string{"tool_use_id", "content", "is_error", "tool_origin"} {
-		if raw := r.Result.Extra[key]; len(raw) > 0 {
-			result.Extra[key] = raw
-		}
-	}
-	return nativeWebToolRecord{Call: call, Result: &result}
-}
-
 type nativeWebToolHistory struct {
 	Records   []nativeWebToolRecord `json:"records,omitempty"`
 	Truncated bool                  `json:"truncated,omitempty"`
@@ -90,12 +74,33 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 	paired := make(map[string]bool, len(h.Records))
 	for _, record := range h.Records {
 		call, result := record.Call, record.Result
-		if call.ID == "" || result == nil || result.Field("tool_use_id") != call.ID ||
-			(result.Name != "" && result.Name != call.Name) || nativeWebIncomplete(call) || nativeWebIncomplete(*result) {
+		if call.ID == "" || result == nil || call.ToolBlocked || result.Field("tool_use_id") != call.ID {
 			return "web_history_incomplete"
 		}
-		if reason := nativeWebRecordReason(call, *result); reason != "" {
-			return reason
+		// A complete create_file contains all of its file bytes in the input.
+		// Other sandbox tools may depend on processes, files or opaque handles
+		// not represented in their results; do not infer portability from stop.
+		if nativeWebNoopRecord(call, *result) || nativeWebPathRejected(call, *result) {
+			paired[call.ID] = true
+			continue
+		}
+		var input map[string]json.RawMessage
+		if call.Name != "create_file" || json.Unmarshal(call.Input, &input) != nil || input == nil {
+			return "web_tool_state_not_portable"
+		}
+		for key := range input {
+			if key != "path" && key != "file_text" && key != "description" {
+				return "web_tool_state_not_portable"
+			}
+		}
+		var path string
+		var content *string
+		if json.Unmarshal(input["path"], &path) != nil || path == "" ||
+			json.Unmarshal(input["file_text"], &content) != nil || content == nil {
+			return "web_history_incomplete"
+		}
+		if !nativeWebTextResult(*result) {
+			return "web_tool_result_not_text"
 		}
 		paired[call.ID] = true
 	}
@@ -105,92 +110,6 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		}
 	}
 	return ""
-}
-
-func nativeWebIncomplete(block NativeBlock) bool {
-	return block.ToolBlocked || block.Field("cut_off") == true || block.Field("truncated") == true
-}
-
-var nativePublicSkillTextPath = regexp.MustCompile(`^/mnt/skills/public/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:md|txt)$`)
-
-func nativeWebRecordReason(call, result NativeBlock) string {
-	if nativeWebNoopRecord(call, result) || nativeWebPathRejected(call, result) || nativeWebBashWorkdirRejected(call, result) {
-		return ""
-	}
-	// A complete create_file contains its text in the input. A view of a
-	// bundled public skill contributes only its captured read-only text.
-	var input map[string]json.RawMessage
-	if (call.Name != "create_file" && call.Name != "view") || json.Unmarshal(call.Input, &input) != nil || input == nil {
-		return "web_tool_state_not_portable"
-	}
-	for key := range input {
-		if key != "path" && key != "description" && (call.Name != "create_file" || key != "file_text") {
-			return "web_tool_state_not_portable"
-		}
-	}
-	var path string
-	if json.Unmarshal(input["path"], &path) != nil || path == "" {
-		return "web_history_incomplete"
-	}
-	if call.Name == "view" {
-		if call.Field("tool_origin") != "first_party" || result.Field("tool_origin") != "first_party" || !nativePublicSkillTextPath.MatchString(path) {
-			return "web_tool_state_not_portable"
-		}
-		if result.Field("is_error") != false {
-			return "web_history_incomplete"
-		}
-	} else {
-		var content *string
-		if json.Unmarshal(input["file_text"], &content) != nil || content == nil {
-			return "web_history_incomplete"
-		}
-	}
-	if !nativeWebTextResult(result) {
-		return "web_tool_result_not_text"
-	}
-	return ""
-}
-
-// A literal Windows drive path cannot be entered in this Linux sandbox.
-// Accept the recorded no-op only when a single command is gated by that
-// exact failed cd and the provider confirms the shell did nothing else.
-var nativeWebWorkdirCommand = regexp.MustCompile(`^cd[ \t]+([a-zA-Z]:/[a-zA-Z0-9_./-]+)[ \t]+&&[ \t]+node[ \t]+-e[ \t]+"(?:[^"\\$\x60\x00]|\\[^\x00])*"(?:[ \t]+&&[ \t]+node[ \t]+--check[ \t]+[a-zA-Z0-9_./-]+)?(?:[ \t]+&&[ \t]+echo[ \t]+[a-zA-Z0-9_]+)?[ \t]*$`)
-
-func nativeWebBashWorkdirRejected(call, result NativeBlock) bool {
-	if call.Name != "bash_tool" || call.Field("tool_origin") != "first_party" ||
-		result.Type != "tool_result" || result.Field("tool_origin") != "first_party" ||
-		result.Field("tool_use_id") != call.ID || nativeWebIncomplete(call) || nativeWebIncomplete(result) {
-		return false
-	}
-	var args struct {
-		Command     string `json:"command"`
-		Description string `json:"description"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(string(call.Input)))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&args) != nil {
-		return false
-	}
-	match := nativeWebWorkdirCommand.FindStringSubmatch(args.Command)
-	if match == nil {
-		return false
-	}
-	var content []struct{ Type, Text string }
-	if json.Unmarshal(result.Extra["content"], &content) != nil || len(content) != 1 || content[0].Type != "text" {
-		return false
-	}
-	var shell struct {
-		Code   *int    `json:"returncode"`
-		Stdout *string `json:"stdout"`
-		Stderr string  `json:"stderr"`
-	}
-	decoder = json.NewDecoder(strings.NewReader(content[0].Text))
-	decoder.DisallowUnknownFields()
-	if !json.Valid([]byte(content[0].Text)) || decoder.Decode(&shell) != nil || shell.Code == nil || shell.Stdout == nil {
-		return false
-	}
-	return *shell.Code == 1 && *shell.Stdout == "" &&
-		shell.Stderr == "/bin/bash: line 1: cd: "+match[1]+": No such file or directory\n"
 }
 
 // This exact first-party validation happens before opening the file. An

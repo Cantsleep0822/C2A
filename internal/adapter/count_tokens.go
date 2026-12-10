@@ -12,11 +12,7 @@ import (
 func CountTokens(c *gin.Context) {
 	var request anthropicRequest
 	_, err := bindRequest(c, &request)
-	if err != nil {
-		apiBindError(c, err)
-		return
-	}
-	if len(request.Messages) == 0 {
+	if err != nil || len(request.Messages) == 0 {
 		apiError(c, http.StatusBadRequest, "messages must be a nonempty array")
 		return
 	}

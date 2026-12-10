@@ -2,7 +2,6 @@ package handler
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -100,13 +99,11 @@ func importAccounts(items []string) <-chan importResult {
 				defer func() { <-sem }()
 				client := service.NewClaudeAI(key, config.Get().Proxy, key)
 				info, err := client.GetUserInfo()
-				if err != nil || info == nil || info.Email == "" || info.OrgUUID == "" {
+				if err != nil || info == nil || info.Email == "" {
 					slog.Warn("[导入] 查询账号信息失败", "err", err)
 					message := "查询账号信息失败"
-					if service.IsRejectedAccountSession(err) {
+					if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
 						message = "sessionKey 已失效或格式错误"
-					} else if err == nil && info != nil && info.Email != "" {
-						message = "账号未返回可确认的组织"
 					}
 					results <- importResult{err: message}
 					return
@@ -149,15 +146,8 @@ func AdminGetConfig(c *gin.Context) {
 
 func AdminUpdateConfig(c *gin.Context) {
 	var patch map[string]any
-	if err := c.ShouldBindJSON(&patch); err != nil || patch == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "配置必须是 JSON 对象"})
-		return
-	}
+	_ = c.ShouldBindJSON(&patch)
 	cfg, err := config.Update(patch)
-	if errors.Is(err, config.ErrInvalidStatusCheckInterval) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "配置保存失败"})
 		return

@@ -4,13 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -36,9 +34,6 @@ type nativeRequestEntry struct {
 	causeStatus                 int
 	terminal                    *service.NativeError
 	replay                      []byte
-	replayUsage                 repository.TextUsage
-	fallbackWaiters             int
-	fallbackDelivery            bool
 	done                        chan struct{}
 	expires                     time.Time // Zero while the request owns the admission.
 }
@@ -63,7 +58,7 @@ type nativeRequestAdmission struct {
 	entry    *nativeRequestEntry
 }
 
-func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoint string, input any) (nativeRequestKey, [32]byte, error) {
+func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string) (nativeRequestKey, [32]byte, error) {
 	var digest [32]byte
 	var key nativeRequestKey
 	claudeClient := isClaudeCodeClient(c)
@@ -74,28 +69,34 @@ func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoin
 			return key, digest, &service.NativeError{Status: http.StatusBadRequest, Code: "invalid_idempotency_key", Message: "Idempotency-Key must be a single value of 1 to 128 printable ASCII characters", NoRetry: true}
 		}
 		key.explicitID = id
-	} else if !claudeClient {
-		chat, ok := input.(*openAIChatRequest)
-		if !ok || !containsClaudeCodeSystemMessage(chat.Messages) {
-			return key, digest, nil
-		}
+	} else if !claudeClient && (endpoint != "chat/completions" || !service.IsClaudeCodeInstructions(string(raw))) {
+		return key, digest, nil
+	}
+
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		// The normal request parser supplies the validation error.
+		return nativeRequestKey{}, digest, nil
 	}
 	if key.explicitID == "" {
-		body = maps.Clone(body)
+		if !claudeClient && !containsClaudeCodeSystemMessage(body["messages"]) {
+			return key, digest, nil
+		}
 		// Claude Code can change delivery and maximum length during fallback.
 		// These fields do not change the native generation.
 		delete(body, "stream")
 		delete(body, "stream_options")
 		delete(body, "max_tokens")
 		delete(body, "max_completion_tokens")
-		if endpoint == "responses" {
-			delete(body, "max_output_tokens")
-		}
 		var thinking map[string]json.RawMessage
-		if raw := body["thinking"]; len(raw) > 0 && json.Unmarshal(raw, &thinking) == nil && thinking["display"] != nil {
+		if json.Unmarshal(body["thinking"], &thinking) == nil && thinking["display"] != nil {
 			delete(thinking, "display")
 			body["thinking"], _ = json.Marshal(thinking)
 		}
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nativeRequestKey{}, digest, err
 	}
 	h := sha256.New()
 	h.Write([]byte(c.GetHeader("X-Native-Session-ID")))
@@ -106,11 +107,7 @@ func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoin
 			h.Write([]byte{0})
 		}
 	}
-	// The digest lives only in this process. Encode into the hash to avoid
-	// allocating another complete canonical JSON copy for every CLI retry key.
-	if err := json.NewEncoder(h).Encode(body); err != nil {
-		return nativeRequestKey{}, digest, err
-	}
+	h.Write(data)
 	h.Sum(digest[:0])
 	key.owner, key.endpoint = nativeOwner(c), endpoint
 	if key.explicitID == "" {
@@ -123,7 +120,14 @@ func isClaudeCodeClient(c *gin.Context) bool {
 	return strings.HasPrefix(c.Request.UserAgent(), "claude-cli/") || c.GetHeader("X-Claude-Code-Session-ID") != ""
 }
 
-func containsClaudeCodeSystemMessage(messages []openAIMessage) bool {
+func containsClaudeCodeSystemMessage(raw json.RawMessage) bool {
+	var messages []struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &messages) != nil {
+		return false
+	}
 	// The Messages-to-Chat translation can omit Claude Code's session headers.
 	for _, message := range messages {
 		if (message.Role == "system" || message.Role == "developer") && service.IsClaudeCodeInstructions(string(message.Content)) {
@@ -156,11 +160,6 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 				Code: "native_request_already_processed", Message: "The original native request already ended. Inspect its result before starting new work.",
 				CauseCode: prior.cause, CauseStatus: prior.causeStatus,
 			}
-			if key.explicitID == "" {
-				// Claude Code probes thinking compatibility on 422. An
-				// automatic duplicate depends on the original generation.
-				failure.Status = http.StatusFailedDependency
-			}
 			switch {
 			case digest != prior.digest:
 				failure.Code = "native_idempotency_conflict"
@@ -169,6 +168,12 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 				failure.Code = "native_request_in_progress"
 				failure.Message = "The original native request is still running. Inspect that request before submitting again."
 			case prior.terminal != nil:
+				// Claude Code probes thinking compatibility on 400/422 and
+				// retries with a changed body. An automatic replay depends on
+				// the original generation, which has already been terminated.
+				if key.explicitID == "" {
+					failure.Status = http.StatusFailedDependency
+				}
 				failure.Message = fmt.Sprintf("Replay blocked for original request %s (%s, HTTP %d). %s", prior.requestID, prior.terminal.Code, prior.terminal.Status, prior.terminal.Message)
 				failure.CauseCode, failure.CauseStatus = prior.terminal.Code, prior.terminal.Status
 				failure.QuotaPhase, failure.QuotaRetryAt, failure.QuotaPaused = prior.terminal.QuotaPhase, prior.terminal.QuotaRetryAt, prior.terminal.QuotaPaused
@@ -197,63 +202,6 @@ func (a *nativeRequestAdmission) ready(sessionID string) {
 	a.registry.mu.Unlock()
 }
 
-func (r *nativeRequestRegistry) joinFallback(key nativeRequestKey, requestID string) func() {
-	r.mu.Lock()
-	entry := r.entries[key]
-	if entry == nil || entry.requestID != requestID || !entry.expires.IsZero() {
-		r.mu.Unlock()
-		return func() {}
-	}
-	entry.fallbackWaiters++
-	r.mu.Unlock()
-	return func() {
-		r.mu.Lock()
-		entry.fallbackWaiters--
-		r.mu.Unlock()
-	}
-}
-
-func (a *nativeRequestAdmission) hasFallbackWaiter() bool {
-	a.registry.mu.Lock()
-	defer a.registry.mu.Unlock()
-	return a.entry.fallbackWaiters > 0
-}
-
-// The stream has withheld every executable client-tool frame. Publish the
-// immutable turn to a matching JSON waiter, subject to the existing budget.
-func (a *nativeRequestAdmission) transferToolResponse(out service.NativeTurn, usage repository.TextUsage) bool {
-	if out.StopReason != "tool_use" {
-		return false
-	}
-	out.Blocks = service.PublicNativeBlocks(out.Blocks)
-	data, err := json.Marshal(out)
-	if err != nil || len(data) > nativeReplayLimit {
-		return false
-	}
-	r := a.registry
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if a.entry.fallbackWaiters == 0 || r.entries[a.key] != a.entry || len(a.entry.replay) != 0 ||
-		r.replayBytes+len(data) > nativeReplayBudget {
-		return false
-	}
-	a.entry.replay, a.entry.replayUsage, a.entry.fallbackDelivery = data, usage, true
-	r.replayBytes += len(data)
-	return true
-}
-
-func (r *nativeRequestRegistry) claimFallback(key nativeRequestKey, requestID string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry := r.entries[key]
-	if entry == nil || entry.requestID != requestID || !entry.fallbackDelivery || len(entry.replay) == 0 {
-		return false
-	}
-	r.replayBytes -= len(entry.replay)
-	entry.replay = nil
-	return true
-}
-
 func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service.NativeError, ran bool, now time.Time) {
 	r := a.registry
 	r.mu.Lock()
@@ -271,7 +219,7 @@ func (a *nativeRequestAdmission) finish(out service.NativeTurn, failure *service
 	if out.SessionID != "" {
 		a.entry.sessionID = out.SessionID
 	}
-	if failure == nil && len(a.entry.replay) == 0 && r.replayBytes < nativeReplayBudget && out.MayReplayPendingRead() {
+	if failure == nil && out.StopReason == "tool_use" && len(a.entry.replay) == 0 {
 		copy := out
 		copy.Blocks = service.PublicNativeBlocks(out.Blocks)
 		if data, err := json.Marshal(copy); err == nil && len(data) <= nativeReplayLimit && r.replayBytes+len(data) <= nativeReplayBudget {

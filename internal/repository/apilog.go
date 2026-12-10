@@ -5,68 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"sync"
 	"time"
 
 	"gorm.io/gorm"
 )
-
-const (
-	maxBackgroundLogWrites    = 4
-	maxBackgroundLogBodyBytes = 32 << 20
-)
-
-var apiLogWrites struct {
-	sync.Mutex
-	background, bodyBytes int
-	pending               sync.WaitGroup
-	closing               bool
-}
-
-// RecordAPICall accepts a finished audit record, with optional model usage.
-// At capacity the caller writes its own record. No handler or raw request
-// is queued, and detailed records keep their full redacted bodies on disk.
-func RecordAPICall(entry APILog, usage *UsageRecord) {
-	bodyBytes := len(entry.Request) + len(entry.Response)
-	apiLogWrites.Lock()
-	if db == nil || apiLogWrites.closing {
-		apiLogWrites.Unlock()
-		slog.Warn("[调用日志] 数据库未就绪或正在关闭，无法写入", "request_id", entry.RequestID, "endpoint", entry.Endpoint, "status", entry.StatusCode)
-		return
-	}
-	background := apiLogWrites.background < maxBackgroundLogWrites && bodyBytes <= maxBackgroundLogBodyBytes-apiLogWrites.bodyBytes
-	if background {
-		apiLogWrites.background++
-		apiLogWrites.bodyBytes += bodyBytes
-	}
-	apiLogWrites.pending.Add(1)
-	apiLogWrites.Unlock()
-	if entry.CreatedAt == "" {
-		entry.CreatedAt = nowUTC()
-	}
-	write := func() {
-		defer func() {
-			if background {
-				apiLogWrites.Lock()
-				apiLogWrites.background--
-				apiLogWrites.bodyBytes -= bodyBytes
-				apiLogWrites.Unlock()
-			}
-			apiLogWrites.pending.Done()
-		}()
-		InsertAPILog(entry)
-		if usage != nil {
-			if err := InsertUsage(*usage); err != nil {
-				slog.Error("[用量统计] 数据库写入失败", "request_id", entry.RequestID)
-			}
-		}
-	}
-	if background {
-		go write()
-	} else {
-		write()
-	}
-}
 
 // APILog 是 2api 调用日志。
 type APILog struct {
@@ -217,7 +159,7 @@ func InsertAPILog(l APILog) {
 	defer cancel()
 	if err := db.WithContext(ctx).Create(&l).Error; err != nil {
 		// Do not log a database URL/token or the raw request body.
-		slog.Error("[调用日志] 数据库写入失败", "request_id", l.RequestID, "endpoint", l.Endpoint, "status", l.StatusCode)
+		slog.Error("[调用日志] 数据库写入失败", "endpoint", l.Endpoint, "status", l.StatusCode)
 	}
 }
 

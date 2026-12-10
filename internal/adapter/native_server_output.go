@@ -18,7 +18,9 @@ func freeText(b service.NativeBlock) string {
 }
 
 func nativeBlockObject(b service.NativeBlock) gin.H {
-	obj := gin.H(b.JSONFields())
+	data, _ := json.Marshal(b)
+	var obj gin.H
+	_ = json.Unmarshal(data, &obj)
 	delete(obj, "web_tool_updates")
 	return obj
 }
@@ -148,24 +150,55 @@ func responseNativeItems(out service.NativeTurn) []gin.H {
 	return items
 }
 
-func chatServerHistoryID(messages []openAIMessage) string {
-	for i := len(messages) - 1; i >= 0; i-- {
-		msg := messages[i]
-		if msg.Role != "assistant" || len(msg.NativeContent) == 0 {
-			continue
+func serverHistoryID(body map[string]json.RawMessage, endpoint string) string {
+	last := ""
+	if endpoint == "messages" {
+		var messages []struct {
+			Role    string
+			Content json.RawMessage
 		}
-		var blocks []struct{ Type, ID string }
-		if json.Unmarshal(msg.NativeContent, &blocks) != nil {
-			continue
+		_ = json.Unmarshal(body["messages"], &messages)
+		for _, msg := range messages {
+			if msg.Role != "assistant" {
+				continue
+			}
+			var blocks []service.NativeBlock
+			_ = json.Unmarshal(msg.Content, &blocks)
+			for _, b := range blocks {
+				if b.Type == "server_tool_use" || b.Type == "mcp_tool_use" || b.Type == "tool_use" {
+					last = b.ID
+				}
+			}
 		}
-		for j := len(blocks) - 1; j >= 0; j-- {
-			block := blocks[j]
-			if block.ID != "" && (block.Type == "server_tool_use" || block.Type == "mcp_tool_use") {
-				return block.ID
+	} else if endpoint == "chat/completions" {
+		var messages []struct {
+			Role          string
+			NativeContent []service.NativeBlock `json:"native_content"`
+		}
+		_ = json.Unmarshal(body["messages"], &messages)
+		for _, msg := range messages {
+			if msg.Role != "assistant" {
+				continue
+			}
+			for _, block := range msg.NativeContent {
+				if block.Type == "server_tool_use" || block.Type == "mcp_tool_use" {
+					last = block.ID
+				}
+			}
+		}
+	} else if endpoint == "responses" {
+		var items []map[string]any
+		_ = json.Unmarshal(body["input"], &items)
+		for _, item := range items {
+			switch item["type"] {
+			case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
+				last = strValue(item["id"])
+			case "function_call", "custom_tool_call":
+				last = strValue(item["call_id"])
 			}
 		}
 	}
-	return ""
+	return last
 }
 
 // Server-executed calls are streamed as activity/results, never as client
@@ -235,19 +268,13 @@ func (n *nativeOutput) serverEvent(e service.NativeEvent) bool {
 	case "delta":
 		if b.Type == "mcp_tool_use" && e.Delta["type"] == "input_json_delta" {
 			n.response.emit("response.mcp_call_arguments.delta", gin.H{"output_index": n.toolIndexes[e.Index], "item_id": b.ID, "delta": e.Delta["partial_json"]})
-			if strValue(e.Delta["partial_json"]) != "" {
-				n.argumentsSent[e.Index] = true
-			}
 		}
 	case "stop":
 		item := responseServerItem(e.Block, "in_progress")
 		setNativeContainer(item, n.metadata)
 		n.items[e.Index] = item
 		if b.Type == "mcp_tool_use" {
-			if !n.argumentsSent[e.Index] && len(e.Block.Input) != 0 {
-				n.response.emit("response.mcp_call_arguments.delta", gin.H{"output_index": n.toolIndexes[e.Index], "item_id": b.ID, "delta": string(e.Block.Input)})
-			}
-			n.response.emit("response.mcp_call_arguments.done", gin.H{"output_index": n.toolIndexes[e.Index], "item_id": b.ID, "arguments": string(e.Block.Input)})
+			n.response.emit("response.mcp_call_arguments.done", gin.H{"output_index": n.toolIndexes[e.Index], "item_id": b.ID, "arguments": string(b.Input)})
 		}
 	}
 	return true

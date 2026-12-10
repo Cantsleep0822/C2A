@@ -194,7 +194,7 @@ Docker 守护进程在本机不可用，因此容器运行未测试；已提供 
 
 ## native.3 连接与思考等级
 
-后台“系统设置 → 连接诊断”可以分别检查隧道、数据库和上游账号接口。模型目录列出无 `-thinking` 后缀的 ID。Messages 使用 `output_config.effort`，Chat 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`。从 v1.4.5 起，未指定思考模式或档位的请求沿用网页默认值。显式选择思考模式或旧式 `-thinking` 别名但省略档位时沿用 `high`。五档 effort 原值转发，实际可用档位由网页模型和账号决定。等待工具回执时沿用原上游流的档位。
+后台“系统设置 → 连接诊断”现在可以分别检查隧道、数据库和上游账号接口。诊断不会进行模型生成。模型只列出无 `-thinking` 后缀的 ID，Messages 使用 `output_config.effort`，Chat 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`，默认 high。五档 effort 原值转发；真实网页后端接受情况仍需账号验证。正在等待工具结果的同一条上游流不能中途改等级。
 
 公网 Artifacts 默认保留官方隔离域名；如需私有沙箱反代，在 Render 配置 `WEB_UC_HOST` 为已通过 DNS/TLS 绑定到本服务的另一个域名。不要填写 localhost 或凭空构造 uc.*.onrender.com，也不要使用后台主域名作为沙箱。
 

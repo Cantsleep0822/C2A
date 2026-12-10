@@ -137,7 +137,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 				eligible = append(eligible, a)
 			}
 		}
-		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now(), nativeAccountUse{extended: r.Thinking.Explicit})
+		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now())
 		if chooseErr == nil {
 			m.busy[accountID]++
 		}
@@ -194,10 +194,10 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 		if errors.As(copyErr, &failure) {
 			reason = failure.Code
 			failed.UpstreamQuotaObserved = failed.UpstreamQuotaObserved || failure.IsUpstreamQuota()
-			if failure.IsUpstreamQuota() || failure.setupDenial != "" {
+			if failure.Code == "upstream_rate_limited" {
 				m.cooldownAfter(&nativeSession{account: accountID, model: s.model}, failure)
 			}
-			if (failure.NoRetry && failure.setupDenial == "") || failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
+			if failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
 				break
 			}
 		} else {
@@ -270,7 +270,6 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 	out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
 	m.adoptNativeCandidate(s, candidate)
 	s.system, s.tools, s.managed, s.freeform, s.thinking = r.System, r.Tools, r.Managed, r.Freeform, r.Thinking
-	s.priorSystems, s.lastResultSystemBytes = nil, 0
 	s.nextTools = nil
 	s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated =
 		candidate.receipts, candidate.receiptBytes, candidate.receiptToolBytes, candidate.receiptsTruncated

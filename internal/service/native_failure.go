@@ -101,7 +101,7 @@ func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason 
 	}
 	if ne.NoRetry {
 		failure.resultStatus = ne.Status
-		failure.turn = &NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: stopReason, NoModelUsage: true}
+		failure.turn = &NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), StopReason: stopReason}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
