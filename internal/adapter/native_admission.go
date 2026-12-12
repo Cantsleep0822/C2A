@@ -183,6 +183,12 @@ func (r *nativeRequestRegistry) admit(key nativeRequestKey, digest [32]byte, req
 				}
 				failure.Message = "Original request " + failure.OriginalRequestID + ". " + prior.terminal.Message
 				failure.PreviousFailure = true
+			case key.explicitID == "" && prior.causeStatus == 499 && prior.cause == "request_cancelled":
+				// Preserve the original cancellation in the client's fallback
+				// error. Delivery was uncertain, so it must not run again.
+				failure.OriginalRequestID = prior.requestID
+				failure.PreviousFailure = true
+				failure.Message = "Original request " + prior.requestID + " was cancelled before delivery could be confirmed (499). No new generation was started. Check the last local tool result before continuing."
 			}
 			return nil, *prior, failure
 		}

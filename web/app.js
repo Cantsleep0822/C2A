@@ -1085,6 +1085,8 @@ const logTimelineStages = {
   candidate_verified: "候选输出已验证",
   candidate_unverified: "候选未通过验证",
   recovery_blocked: "证据续接未能启动或确认",
+  web_shell_unverified: "网页沙箱 Bash 的执行状态无法确认，未在本地重放",
+  web_tool_unverified: "网页工具状态无法安全还原，未在本地重放",
   tool_result_system_update: "上游已接收本轮回执及追加系统消息",
 };
 
@@ -1119,7 +1121,7 @@ const logRecoveryReasons = {
   web_history_truncated: "网页工具历史超过保留上限",
   web_history_invalid: "网页工具历史配对异常",
   web_history_incomplete: "缺少完整网页工具调用或结果",
-  web_tool_state_not_portable: "网页工具依赖未验证的沙箱状态",
+  web_tool_state_not_portable: "无法确认网页沙箱状态可迁移，已暂停以防重复执行",
   web_tool_result_not_text: "网页工具结果包含不可迁移内容",
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
@@ -1173,6 +1175,36 @@ function logBufferedOutput(log) {
     log.continuation_mode === "tool_evidence" || log.continuation_mode === "native_fork" || log.continuation_mode === "same_conversation");
 }
 
+// Older gateways reported a read failure as a JSON error and defaulted
+// stream to false. The body was never parsed, so the mode is unknown.
+function logIngressFailure(log) {
+  const failure = log.native_diagnostics?.ingress?.failure;
+  if (failure) return failure;
+  if (!log.model && log.status_code === 400 && logErrorFields(log)?.message === "无效请求体: unexpected EOF") return "request_body_incomplete";
+  return "";
+}
+
+function logIngressDetails(log) {
+  const entry = log.native_diagnostics?.ingress;
+  if (!entry) return "";
+  const length = entry.declared_bytes < 0 ? "未声明长度" : `声明 ${logNumbers.format(entry.declared_bytes)} 字节`;
+  const received = `已读 ${logNumbers.format(entry.received_bytes)} 字节`;
+  const elapsed = entry.elapsed_ms < 1 ? "不足 1 ms" : `${logNumbers.format(entry.elapsed_ms)} ms`;
+  const read = entry.read_ms < 1 ? "不足 1 ms" : `${logNumbers.format(entry.read_ms)} ms`;
+  const start = new Date(entry.started_at);
+  const local = `${fmtTime(start)}.${String(start.getMilliseconds()).padStart(3, "0")}`;
+  return logMeta("网关开始处理", local, "浏览器本地时间，收到请求头后开始计时") +
+    logMeta("网关总耗时", elapsed, "从进入网关到处理结束，含请求体读取") +
+    logMeta("读取请求体", read, `${received} · ${length}`) +
+    (entry.failure ? logMeta("转发前终止", entry.failure, "未向模型提交本次请求") : "");
+}
+
+function logFirstFrame(log) {
+  const d = log.native_diagnostics;
+  const frame = d?.first_client_ms || log.first_token_ms;
+  return frame ? (d?.ingress?.before_native_ms ?? 0) + frame : 0;
+}
+
 function logNativeDetails(log) {
   const d = log.native_diagnostics;
   if (!d) return "";
@@ -1191,11 +1223,13 @@ function logNativeDetails(log) {
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
     ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "在上游执行，不是客户端工具调用") : ""}
-    ${d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
+    ${log.original_request_id && log.cause_code === "request_cancelled" ? logMeta("重复请求", "原连接中断，交付情况不确定", "本次未重新执行。请核对原请求编号及本地工具结果。") : d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
-    ${d.recovery_bytes ? logMeta("恢复证据大小", `${logNumbers.format(d.recovery_bytes)} 字节`, taskKind) : ""}
+    ${d.recovery_bytes ? logMeta("恢复记录正文", `${logNumbers.format(d.recovery_bytes)} 字节`, `${taskKind} · 含图片引用，不含图片数据`) : ""}
     ${d.recovery_accepted_pages ? logMeta("接手账号累计接收", `${logNumbers.format(d.recovery_accepted_pages)} 页`, "含最终未接手的账号。页数不代表实际计费量") : ""}
-    ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张 · ${logNumbers.format(d.recovery_media_bytes)} 字节`, "去重后以原始图片块传递，未作为 Base64 文本") : ""}
+    ${d.recovery_accepted_text_bytes ? logMeta("已确认接收的内容", `文本 ${logNumbers.format(d.recovery_accepted_text_bytes)} 字节 · 图片 ${logNumbers.format(d.recovery_accepted_images || 0)} 张`, "含页头、图片标签和重复接收的页面。未确认接收的页面不计。") : ""}
+    ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张${d.recovery_decoded_bytes ? ` · 原图 ${logNumbers.format(d.recovery_decoded_bytes)} 字节` : ""}`, `Base64 编码后 ${logNumbers.format(d.recovery_media_bytes)} 字节 · 按图片块传递`) : ""}
+    ${d.recovery_bytes ? logMeta("恢复用量说明", "读取的记录会进入模型上下文", "本地整理不调用模型。下方请求估算未单列内部读页费用，不能据此计算订阅扣量。") : ""}
     ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时",native_recovery_web_tool_blocked:"续接后选中网页工具"})[d.recovery_cause] || d.recovery_cause) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }
@@ -1204,7 +1238,7 @@ function logNativeTimeline(log) {
   const timeline = log.native_diagnostics?.timeline;
   if (!timeline?.length) return "";
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
-    <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>相对请求开始</span></div>
+    <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>从请求解析完毕开始计时</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
       <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
@@ -1270,12 +1304,13 @@ async function loadLogs() {
       .map((l) => {
         const output = l.output_tokens + (l.thinking_tokens ?? 0);
         const hasUsage = l.success || l.input_tokens > 0 || output > 0;
-        const first = l.native_diagnostics?.first_client_ms || l.first_token_ms;
+        const first = logFirstFrame(l);
         const firstTone = first === 0 ? "muted" : first <= 3000 ? "ok" : first <= 10000 ? "warn" : "err";
         const firstLabel = l.native_diagnostics?.first_client_ms ? "首个内容帧" : "首字";
         const kind = logRequestKinds[l.native_diagnostics?.request_kind];
         const outcome = logOutcome(l);
-        const durationTone = l.duration_ms === 0 ? "muted" : l.duration_ms <= 30000 ? "ok" : l.duration_ms <= 60000 ? "warn" : "err";
+        const total = l.native_diagnostics?.ingress?.elapsed_ms ?? l.duration_ms;
+        const durationTone = total === 0 ? "muted" : total <= 30000 ? "ok" : total <= 60000 ? "warn" : "err";
         const statusTone = l.success ? "ok" : l.original_request_id ? "warn" : "err";
         const error = logErrorMessage(l);
         return `<tr data-log-id="${l.id}" class="${statusTone === "err" ? "log-failed" : ""}">
@@ -1283,11 +1318,11 @@ async function loadLogs() {
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
-        <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
+        <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${logIngressFailure(l) ? "未解析" : l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
         <td class="log-tps">${logBufferedOutput(l) ? "缓冲" : l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
         <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
         <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
-        <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(first)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(l.duration_ms)}</b></span></td>
+        <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(first)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(total)}</b></span></td>
         <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(error)}">${error ? `<span class="log-error-preview">${esc(error)}</span>` : "查看详情"}</button></td>
       </tr>`;
       })
@@ -1343,7 +1378,7 @@ async function showLogDetail(id) {
     const l = data.log;
     const d = l.native_diagnostics;
     const result = l.transport_status_code ? `调用 ${l.status_code} · HTTP ${l.transport_status_code}` : `HTTP ${l.status_code || "—"}`;
-    const speed = logBufferedOutput(l) ? "缓冲交付" : l.tps > 0 ? `${l.tps.toFixed(1)} 估算 TPS` : "";
+    const speed = logBufferedOutput(l) ? "缓冲交付" : l.tps > 0 ? `${l.tps.toFixed(1)} 估算 TPS` : l.success && l.stream && l.first_token_ms && l.duration_ms - l.first_token_ms < 1000 ? "首帧后不足 1 秒，未估算速率" : "";
     $("#log-detail-title").innerHTML = `调用详情 <span>#${l.id}</span>`;
     $("#log-detail-body").innerHTML = `
       <div class="log-detail-meta">
@@ -1364,14 +1399,15 @@ async function showLogDetail(id) {
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
         ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
-        ${logMeta("总耗时", fmtSeconds(l.duration_ms), speed)}
-        ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms)) : ""}
-        ${d?.first_client_ms ? logMeta("首个客户端内容帧", fmtSeconds(d.first_client_ms)) : l.first_token_ms ? logMeta("首个网关输出", fmtSeconds(l.first_token_ms)) : ""}
-        ${l.first_upstream_ms ? logMeta("流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
+        ${logIngressDetails(l)}
+        ${!d?.ingress ? logMeta("总耗时", fmtSeconds(l.duration_ms), speed) : d.ingress.before_native_ms != null ? logMeta("解析后处理耗时", fmtSeconds(l.duration_ms), speed) : ""}
+        ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms), "从请求解析完毕开始计时") : ""}
+        ${logFirstFrame(l) ? logMeta(d?.first_client_ms ? "首个客户端内容帧" : "首个网关输出", fmtSeconds(logFirstFrame(l)), d?.ingress ? "含请求体读取和解析" : "") : ""}
+        ${l.first_upstream_ms ? logMeta("解析后流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
         ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
-        ${logMeta("日志用量来源", "网关估算", "上游报告的字段单独展示")}
+        ${logIngressFailure(l) ? "" : logMeta("日志用量来源", "网关估算", "列表输出含可见思考，模型输出区单列正文和工具")}
         ${logNativeDetails(l)}
       </div>
       ${logNativeTimeline(l)}
@@ -1386,9 +1422,18 @@ async function showLogDetail(id) {
 }
 
 function logOutcome(log) {
+  switch (logIngressFailure(log)) {
+    case "request_body_incomplete": return "请求体传输中断";
+    case "request_body_timeout": return "请求体读取超时";
+    case "request_cancelled": return "转发前取消";
+    case "request_body_too_large": return "请求体过大";
+    case "request_body_read_error": return "请求体读取失败";
+    case "invalid_request_json": return "请求格式错误";
+  }
   if (log.success && log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_transferred")) {
     return "工具响应已转交";
   }
+  if (!log.success && log.original_request_id && log.cause_code === "request_cancelled" && logErrorFields(log)?.code === "native_request_already_processed") return "原请求断开后重复提交";
   if (!log.success && log.native_diagnostics?.previous_failure) {
     if (log.continuation_phase === "after_tool_timeout") return "沿用工具超时暂停";
     if (log.quota_phase) return "沿用额度暂停";
@@ -1407,10 +1452,11 @@ function logOutcome(log) {
     if (log.quota_phase) return log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
     return "工具回执暂停";
   }
-  if (!log.success) return "失败";
+  if (!log.success) return log.status_code === 499 ? "连接已取消" : "失败";
   if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";
   if (log.continuation_status === "resumed") {
     const local = log.continuation_mode === "same_conversation";
+    if (log.stop_reason === "tool_use" && (log.continuation_phase === "after_tool_timeout" || log.native_diagnostics?.recovery_cause === "upstream_client_tool_timeout")) return "工具超时后续接成功";
     if (log.stop_reason === "tool_use") return local ? "原会话续接后返回工具调用" : "换号后返回工具调用";
     return local ? "原会话续接" : "换号续接";
   }

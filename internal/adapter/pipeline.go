@@ -41,37 +41,80 @@ type Runner interface {
 var runner Runner = service.Dispatcher{}
 
 func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
-	raw, err := readAPIRequestBody(c)
-	c.Set("api_request", raw)
-	if err == nil {
-		err = json.Unmarshal(raw, out)
+	start := time.Now()
+	ingress := &repository.RequestIngress{StartedAt: c.GetTime("api_started"), DeclaredBytes: c.Request.ContentLength}
+	if ingress.StartedAt.IsZero() {
+		ingress.StartedAt = start
 	}
-	return raw, err
+	c.Set("api_ingress", ingress)
+	raw, err := readAPIRequestBody(c)
+	ingress.ReadMs, ingress.ReceivedBytes = time.Since(start).Milliseconds(), len(raw)
+	if err == nil && ingress.DeclaredBytes > int64(len(raw)) {
+		err = io.ErrUnexpectedEOF
+	}
+	if err == nil {
+		err = c.Request.Context().Err()
+	}
+	if err != nil {
+		ingress.Failure = bodyFailureCode(err)
+		// Never parse, log or submit a partial request, even if a prefix
+		// happened to be valid JSON.
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, out); err != nil {
+		ingress.Failure = "invalid_request_json"
+		return nil, err
+	}
+	c.Set("api_request", raw)
+	return raw, nil
 }
 
 func readAPIRequestBody(c *gin.Context) ([]byte, error) {
 	r := c.Request
 	size := r.ContentLength
-	if r.Body == nil || size < 256<<10 || size > MaxAPIBodyBytes {
-		return c.GetRawData()
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
 	}
-	// Confirm that at least a quarter of a large body actually arrived before
-	// reserving its declared length. Read until EOF so chunking, read errors,
-	// and the router's MaxBytesReader still determine the real boundary.
-	prefix, err := io.ReadAll(io.LimitReader(r.Body, size/4))
-	if err != nil || int64(len(prefix)) < size/4 {
-		return prefix, err
+	if size > MaxAPIBodyBytes {
+		return nil, &http.MaxBytesError{Limit: MaxAPIBodyBytes}
 	}
+	var reader io.Reader = r.Body
+	ctrl := http.NewResponseController(c.Writer)
+	now := time.Now()
+	if ctrl.SetReadDeadline(now.Add(bodyIdleTimeout+bodyRenewInterval)) == nil {
+		reader = &idleBodyReader{body: r.Body, ctrl: ctrl, renewed: now}
+		defer ctrl.SetReadDeadline(time.Time{})
+	}
+	if size <= 0 {
+		return io.ReadAll(reader)
+	}
+	// A declared length alone should not reserve a multi-megabyte buffer.
+	// Collect a quarter in bounded segments, allocating only as bytes arrive.
+	// The segments are copied just once, including on a short read.
+	var segments [][]byte
+	remaining := size / 4
+	for size >= 256<<10 && remaining > 0 {
+		chunk := min(remaining, 256<<10)
+		part := bytes.NewBuffer(make([]byte, 0, int(chunk)+bytes.MinRead))
+		n, err := part.ReadFrom(io.LimitReader(reader, chunk))
+		segments = append(segments, part.Bytes())
+		if err != nil || n < chunk {
+			return bytes.Join(segments, nil), err
+		}
+		remaining -= n
+	}
+	// Keep the extra read to detect chunking errors. MaxBytesReader still
+	// enforces the actual size even when Content-Length is unknown.
 	b := bytes.NewBuffer(make([]byte, 0, int(size)+bytes.MinRead))
-	b.Write(prefix)
-	_, err = b.ReadFrom(r.Body)
+	for _, part := range segments {
+		b.Write(part)
+	}
+	_, err := b.ReadFrom(reader)
 	return b.Bytes(), err
 }
 
 func apiBindError(c *gin.Context, err error) {
-	var limit *http.MaxBytesError
-	if errors.As(err, &limit) {
-		apiError(c, http.StatusRequestEntityTooLarge, "请求体超过允许大小")
+	if handleBodyReadError(c) {
 		return
 	}
 	apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())

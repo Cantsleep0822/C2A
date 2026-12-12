@@ -121,6 +121,7 @@ type APILog struct {
 // NativeLogDiagnostics contains bounded metadata and excludes request content.
 // A nil value keeps logs written before these measurements distinguishable.
 type NativeLogDiagnostics struct {
+	Ingress               *RequestIngress      `json:"ingress,omitempty"`
 	RequestKind           string               `json:"request_kind,omitempty"`
 	Effort                string               `json:"effort,omitempty"`
 	EffortField           string               `json:"effort_field,omitempty"`
@@ -135,14 +136,29 @@ type NativeLogDiagnostics struct {
 	PreviousFailure       bool                 `json:"previous_failure,omitempty"`
 	RecoveryBytes         int                  `json:"recovery_bytes,omitempty"`
 	RecoveryMediaBytes    int                  `json:"recovery_media_bytes,omitempty"`
+	RecoveryDecodedBytes  int                  `json:"recovery_decoded_bytes,omitempty"`
 	RecoveryImages        int                  `json:"recovery_images,omitempty"`
 	RecoveryAcceptedPages int                  `json:"recovery_accepted_pages,omitempty"`
+	AcceptedTextBytes     int                  `json:"recovery_accepted_text_bytes,omitempty"`
+	AcceptedImages        int                  `json:"recovery_accepted_images,omitempty"`
 	RecoveryCause         string               `json:"recovery_cause,omitempty"`
 	RecoveryTaskKind      string               `json:"recovery_task_kind,omitempty"`
 	Timeline              []NativeLogMilestone `json:"timeline,omitempty"`
 	TerminalTool          string               `json:"terminal_tool,omitempty"`
 	TerminalWaitMs        int64                `json:"terminal_wait_ms,omitempty"`
 	ReportedUsage         map[string]int64     `json:"reported_usage,omitempty"`
+}
+
+// RequestIngress measures the client-facing HTTP request. The native
+// generation clock starts after binding and remains the basis for TPS.
+type RequestIngress struct {
+	StartedAt      time.Time `json:"started_at"`
+	ElapsedMs      int64     `json:"elapsed_ms"`
+	BeforeNativeMs *int64    `json:"before_native_ms,omitempty"`
+	ReadMs         int64     `json:"read_ms"`
+	DeclaredBytes  int64     `json:"declared_bytes"` // -1 when there is no Content-Length
+	ReceivedBytes  int       `json:"received_bytes"`
+	Failure        string    `json:"failure,omitempty"`
 }
 
 type NativeOutputLimit struct {

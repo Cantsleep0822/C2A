@@ -83,6 +83,11 @@ func compactNativeRecoveryHistory(value any, system string) {
 				delete(call, key)
 			}
 		}
+		// A display label that repeats the exact tool name carries no
+		// extra information. Keep timestamps and nontrivial descriptions.
+		if name, ok := call["name"].(string); ok && name != "" && call["message"] == name {
+			delete(call, "message")
+		}
 		addNativeRecoveryCopy(inputs, call["id"], call["name"], call["input"], "receipts")
 		addNativeRecoveryCopy(results, receipt["tool_use_id"], nil, recoveryResultValue(receipt["content"]), "receipts")
 	}
@@ -92,22 +97,27 @@ func compactNativeRecoveryHistory(value any, system string) {
 		kept := list[:0]
 		for i, message := range list {
 			object, _ := message.(map[string]any)
+			if cli && field == "messages" && i > 0 && object["role"] == "user" && len(object) == 2 {
+				prev, _ := list[i-1].(map[string]any)
+				id, _ := prev["tool_call_id"].(string)
+				if prev["role"] == "tool" && id != "" && results[id].section == "receipts" {
+					// The raw CLI transcript can still contain a transport
+					// counter even though the live result already omitted it.
+					if text, ok := object["content"].(string); ok && IsClaudeCodeBudgetReminder(text) {
+						continue
+					}
+					if redundantCLIImageEnvelope(prev, object, id, inputs[id], results[id]) {
+						setNativeRecoveryReference(prev, "content", "recovery_content_from", "receipts")
+						continue
+					}
+				}
+			}
 			if text, ok := object["content"].(string); ok && text != "" {
 				switch {
 				case i == 0 && object["role"] == "system" && system != "" && NativeSystemInstructions(text, cli) == system:
 					setNativeRecoveryReference(object, "content", "recovery_content_from", "active_system")
 				case object["role"] == "user" && text == task:
 					setNativeRecoveryReference(object, "content", "recovery_content_from", "task")
-				case cli && i > 0 && object["role"] == "user" && strings.Contains(text, "<total_tokens>"):
-					// Do not reintroduce CLI counters from the raw Chat history.
-					// Require the matching receipt and leave metadata-bearing
-					// messages, real reminders and user text intact.
-					prev, _ := list[i-1].(map[string]any)
-					id, _ := prev["tool_call_id"].(string)
-					if prev["role"] == "tool" && results[id].section == "receipts" &&
-						len(object) == 2 && IsClaudeCodeBudgetReminder(text) {
-						continue
-					}
 				}
 			}
 			kept = append(kept, message)
@@ -155,6 +165,45 @@ func compactNativeRecoveryHistory(value any, system string) {
 			record[field] = kept
 		}
 	}
+}
+
+// The Chat adapter represents a screenshot twice: a placeholder plus a
+// labelled user envelope, and the actual image in the tool receipt. Only
+// collapse the exact transport wrapper. The original request, image blocks,
+// order, errors, user text and authoritative receipt are never modified.
+func redundantCLIImageEnvelope(prev, msg map[string]any, id string, call, result nativeRecoveryCopy) bool {
+	if prev["content"] != "[The tool returned an image; it follows in the next message.]" ||
+		call.section != "receipts" || call.name == "" || result.section != "receipts" {
+		return false
+	}
+	if _, exists := prev["recovery_content_from"]; exists {
+		return false
+	}
+	blocks, _ := msg["content"].([]any)
+	images, _ := result.value.([]any)
+	if len(images) == 0 || (len(blocks) != len(images)+1 && len(blocks) != len(images)+2) {
+		return false
+	}
+	marker, _ := blocks[0].(map[string]any)
+	want := "[From the result of " + call.name + " (tool call " + id + "):]"
+	if len(marker) != 2 || marker["type"] != "text" || marker["text"] != want {
+		return false
+	}
+	if len(blocks) == len(images)+2 {
+		last, _ := blocks[len(blocks)-1].(map[string]any)
+		text, _ := last["text"].(string)
+		if len(last) != 2 || last["type"] != "text" || !IsClaudeCodeBudgetReminder(text) {
+			return false
+		}
+	}
+	for i, item := range images {
+		image, _ := item.(map[string]any)
+		ref, _ := image["image_id"].(string)
+		if image["type"] != "recovery_image_reference" || ref == "" || !reflect.DeepEqual(item, blocks[i+1]) {
+			return false
+		}
+	}
+	return true
 }
 
 func addNativeRecoveryCopy(copies map[string]nativeRecoveryCopy, rawID, rawName, value any, section string) {

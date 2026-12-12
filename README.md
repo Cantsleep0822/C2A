@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 `v1.4.9`。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 `v1.4.10`。[庭院 Ultracode 对账与修复](docs/ULTRACODE_2026-12-13.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 

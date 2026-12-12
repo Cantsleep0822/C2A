@@ -51,6 +51,9 @@ func APIAudit() gin.HandlerFunc {
 		c.Header("X-Request-ID", id)
 		c.Set("request_id", id)
 		started := time.Now()
+		if api && !mirror {
+			c.Set("api_started", started)
+		}
 		w := &auditWriter{ResponseWriter: c.Writer}
 		c.Writer = w
 		c.Next()
@@ -65,7 +68,8 @@ func APIAudit() gin.HandlerFunc {
 			slog.Debug("[HTTP] unsupported balance probe", "request_id", id, "path", c.Request.URL.Path)
 			return
 		}
-		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: time.Since(started).Milliseconds()}
+		finished := time.Now()
+		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: finished.Sub(started).Milliseconds(), CreatedAt: finished.UTC().Format(time.RFC3339)}
 		entry.RequestID = id
 		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
 		if mirror {
@@ -149,6 +153,15 @@ func APIAudit() gin.HandlerFunc {
 				if trace.BlockedUntil != "" {
 					entry.Error += "; retry_at=" + trace.BlockedUntil
 				}
+			}
+		}
+		if value, ok := c.Get("api_ingress"); ok {
+			if ingress, ok := value.(*repository.RequestIngress); ok {
+				if entry.NativeDiagnostics == nil {
+					entry.NativeDiagnostics = &repository.NativeLogDiagnostics{}
+				}
+				ingress.ElapsedMs = entry.DurationMs
+				entry.NativeDiagnostics.Ingress = ingress
 			}
 		}
 		if value, ok := c.Get("api_request"); ok {

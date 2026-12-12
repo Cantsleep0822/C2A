@@ -74,6 +74,8 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		// Count every accepted page, including failed candidates, even when
 		// the timeline itself has reached its display limit.
 		trace.details.RecoveryAcceptedPages++
+		trace.details.AcceptedTextBytes += event.AcceptedTextBytes
+		trace.details.AcceptedImages += event.AcceptedImages
 	}
 	if event.WebGeneration != nil {
 		trace.details.WebGeneration = event.WebGeneration
@@ -88,6 +90,7 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	if event.RecoveryBytes > 0 {
 		trace.details.RecoveryBytes = event.RecoveryBytes
 		trace.details.RecoveryMediaBytes = event.RecoveryMediaBytes
+		trace.details.RecoveryDecodedBytes = event.RecoveryDecodedBytes
 		trace.details.RecoveryImages = event.RecoveryImages
 		trace.details.RecoveryCause = event.RecoveryCause
 		trace.details.RecoveryTaskKind = event.RecoveryTaskKind

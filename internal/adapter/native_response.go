@@ -338,6 +338,13 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			}
 		}
 	}
+	// Parsing and validating a large receipt can outlast the client.
+	// Release the unstarted admission without opening another generation.
+	if ctx.Err() != nil {
+		err = &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Request cancelled before native dispatch"}
+		nativeAPIError(c, err)
+		return
+	}
 	ran = true
 	if stream {
 		out, err = runNativeWithHeartbeat(ctx, r, emit, func() {
@@ -462,7 +469,11 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		wire.finish(out, usage, includeUsage)
 		return
 	}
+	beforeWrite := len(c.Errors)
 	c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
+	if len(c.Errors) > beforeWrite || c.Request.Context().Err() != nil {
+		err = &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Native JSON response delivery could not be confirmed"}
+	}
 }
 
 var nativeHeartbeatInterval = 10 * time.Second
@@ -559,6 +570,14 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens,
 	}
 	diagnostics := timing.trace.snapshot()
+	if value, ok := c.Get("api_ingress"); ok {
+		if ingress, ok := value.(*repository.RequestIngress); ok {
+			ingress.ElapsedMs = finished.Sub(ingress.StartedAt).Milliseconds()
+			preparation := timing.started.Sub(ingress.StartedAt).Milliseconds()
+			ingress.BeforeNativeMs = &preparation
+			diagnostics.Ingress = ingress
+		}
+	}
 	diagnostics.RequestKind = nativeRequestKind(r.System)
 	diagnostics.Effort, diagnostics.EffortField = r.Thinking.Effort, r.Thinking.EffortField
 	diagnostics.OutputLimit = r.OutputLimit
@@ -656,7 +675,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		data, _ := json.Marshal(blocks)
 		entry.Response = utils.RedactMedia(string(data)).(string)
 	}
-	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 && !diagnostics.BufferedOutput {
+	// For short bursts a few milliseconds of scheduling jitter dominate
+	// the rate. Keep the actual timings and leave TPS unset in those cases.
+	if ms := entry.DurationMs - firstTokenMs; err == nil && firstTokenMs > 0 && ms >= 1000 && !diagnostics.BufferedOutput {
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
 	if c.GetBool("native_response_replayed") {

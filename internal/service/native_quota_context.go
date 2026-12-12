@@ -48,7 +48,21 @@ func (t *nativeQuotaContextReader) report(stage string) {
 	if stage == "waiting_for_output" {
 		t.receiptAccepted = true
 	}
-	t.observe.record(NativeObservation{Stage: stage, Attempt: t.attempt, Page: t.calls, Pages: len(t.pages)})
+	event := NativeObservation{Stage: stage, Attempt: t.attempt, Page: t.calls, Pages: len(t.pages)}
+	if stage == "recovery_page_accepted" && t.observe != nil && t.calls > 0 && t.calls <= len(t.pages) {
+		// Count what the receiver acknowledged, including headers, labels
+		// and repeated reads. Do not tokenize, decode or retain the payload.
+		for _, block := range t.pages[t.calls-1] {
+			switch block["type"] {
+			case "text":
+				text, _ := block["text"].(string)
+				event.AcceptedTextBytes += len(text)
+			case "image":
+				event.AcceptedImages++
+			}
+		}
+	}
+	t.observe.record(event)
 	if t.progress != nil {
 		t.progress(stage)
 	}
@@ -346,6 +360,20 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 	anchor := nativeQuotaTextAnchor(original.Blocks)
 	evidence, media, reason := nativeQuotaContextEvidence(s, original, anchor, r.OriginalRequest)
 	if reason != "" {
+		if reason == "web_tool_state_not_portable" && observe != nil {
+			// Diagnostic only. A shell failure does not prove which actions
+			// ran or make a sandbox transferable. Never log its command.
+			for _, record := range s.webHistory.Records {
+				if record.Result != nil && nativeWebRecordReason(record.Call, *record.Result) == reason {
+					kind := "web_tool_unverified"
+					if record.Call.Name == "bash_tool" {
+						kind = "web_shell_unverified"
+					}
+					observe.record(NativeObservation{Stage: kind})
+					break
+				}
+			}
+		}
 		blockQuotaContext(cause, observe, reason)
 		return original, false
 	}
@@ -382,7 +410,8 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			taskKind = "notification_marker"
 		}
 		observe.record(NativeObservation{Stage: "recovery_start", RecoveryBytes: len(evidence), RecoveryTaskKind: taskKind,
-			RecoveryMediaBytes: media.encodedBytes, RecoveryImages: len(media.blocks) / 2, RecoveryCause: cause.Code})
+			RecoveryMediaBytes: media.encodedBytes, RecoveryDecodedBytes: media.decodedBytes,
+			RecoveryImages: len(media.blocks) / 2, RecoveryCause: cause.Code})
 	}
 	attempts := 0
 	defer func() {
