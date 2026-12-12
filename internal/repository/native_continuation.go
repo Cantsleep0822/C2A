@@ -22,7 +22,16 @@ type NativeContinuation struct {
 	EnabledSettings     []string `gorm:"type:text;serializer:json"`
 	HasTools            bool
 	HasSystem           bool
+	PromptState         *NativePromptState `gorm:"type:text;serializer:json"`
 	ProtectedAfterQuota bool
+}
+
+// A retained conversation already contains its delivered instructions. Match
+// the caller's resubmitted prefix without persisting the instructions themselves.
+type NativePromptState struct {
+	SystemBytes  int    `json:"system_bytes"`
+	SystemSHA256 string `json:"system_sha256"`
+	ClientTools  bool   `json:"client_tools"`
 }
 
 func LoadNativeContinuation(parent context.Context, owner, sessionID, callID string) (*NativeContinuation, error) {
@@ -34,14 +43,18 @@ func LoadNativeContinuation(parent context.Context, owner, sessionID, callID str
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	query := db.WithContext(ctx).Where("owner = ?", owner)
-	if sessionID != "" {
-		query = query.Where("session_id = ?", sessionID)
-	} else {
-		query = query.Where("client_call_id = ? OR server_call_id = ?", callID, callID)
-	}
 	var matches []NativeContinuation
-	err := readWithRetry(ctx, func() error { return query.Limit(2).Find(&matches).Error })
+	err := readWithRetry(ctx, func() error {
+		// An executed GORM chain retains its error. Start a fresh SELECT on retry.
+		matches = nil
+		query := db.WithContext(ctx).Where("owner = ?", owner)
+		if sessionID != "" {
+			query = query.Where("session_id = ?", sessionID)
+		} else {
+			query = query.Where("client_call_id = ? OR server_call_id = ?", callID, callID)
+		}
+		return query.Limit(2).Find(&matches).Error
+	})
 	if err != nil || len(matches) != 1 {
 		return nil, err
 	}

@@ -19,6 +19,10 @@ import (
 var db *gorm.DB
 
 func CloseDB() error {
+	apiLogWrites.Lock()
+	apiLogWrites.closing = true
+	apiLogWrites.Unlock()
+	apiLogWrites.pending.Wait()
 	if db == nil {
 		return nil
 	}
@@ -86,7 +90,10 @@ func initDatabase(dialect gorm.Dialector, remote *sql.DB) error {
 		}
 		return fmt.Errorf("数据库迁移失败")
 	}
+	apiLogWrites.Lock()
 	db = conn
+	apiLogWrites.closing = false
+	apiLogWrites.Unlock()
 	_ = PruneNativeRecoveries(ctx)
 	return nil
 }

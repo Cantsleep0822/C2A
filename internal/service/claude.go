@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,13 +34,12 @@ const claudeAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 type ClaudeAI struct {
 	initErr error
 	// Used only during initialization of a session-owned native client.
-	requestContext context.Context
-	orgUUID        string
-	client         tlsclient.HttpClient
-	headers        map[string]string
-	modeMu         sync.Mutex
-	modeSet        bool
-	thinking       bool
+	requestContext    context.Context
+	orgUUID           string
+	client            tlsclient.HttpClient
+	headers           map[string]string
+	modeMu            sync.Mutex
+	extendedRequested bool // A PUT succeeded on this client.
 }
 
 // NewClaudeAI 构造 Claude Web 客户端。
@@ -64,7 +62,7 @@ func newClaudeAI(sessionKey, proxy, identity string, timeoutSeconds int, orgUUID
 	if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
 		client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
 	}
-	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), modeSet: true, initErr: err}
+	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), initErr: err}
 	if len(orgUUID) > 0 {
 		claudeAI.orgUUID = orgUUID[0]
 	}
@@ -110,7 +108,12 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 			resp.Body.Close()
 			return upstreamResponseRejection(resp.StatusCode, "session initialization", resp.Header.Get("Retry-After"), data)
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
+		// Status and cookies arrive with the headers. A small HTTP/1 body is
+		// worth draining for connection reuse; HTTP/2 already multiplexes,
+		// and a large or streaming HTML page is not part of model input.
+		if resp.ProtoMajor == 1 && resp.ContentLength > 0 && resp.ContentLength <= 64<<10 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, resp.ContentLength+1))
+		}
 		resp.Body.Close()
 		if resp.StatusCode < 300 {
 			return nil
@@ -136,9 +139,24 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 
 // GetUserInfo 查询账号信息。
 func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
+	acct, err := claudeAI.lookupAccount(claudeAI.requestContext)
+	if err != nil {
+		return nil, err
+	}
+	info := acct.userInfoForOrganization(claudeAI.orgUUID)
+	if info.OrgUUID != "" {
+		claudeAI.orgUUID = info.OrgUUID
+	}
+	return info, nil
+}
+
+func (claudeAI *ClaudeAI) lookupAccount(ctx context.Context) (*ClaudeAccount, error) {
 	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
 	if err != nil {
 		return nil, fmt.Errorf("构造请求失败: %w", err)
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
 	}
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
@@ -161,21 +179,15 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 		return nil, fmt.Errorf("解析账号信息失败: %w", err)
 	}
 
-	info := acct.UserInfo()
-	claudeAI.orgUUID = info.OrgUUID
-	return info, nil
+	return &acct, nil
 }
 
-// UploadFile 将适配层准备好的 Base64 图片上传到 Claude.ai。
-func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
+// UploadFile 将适配层已解码的图片上传到 Claude.ai。
+func (claudeAI *ClaudeAI) UploadFile(images [][]byte) ([]string, error) {
 	out := make([]string, 0, len(images))
-	for _, image := range images {
-		raw, err := base64.StdEncoding.DecodeString(image)
-		if err != nil {
-			return out, fmt.Errorf("图片 Base64 无效: %w", err)
-		}
-
+	for _, raw := range images {
 		buf := &bytes.Buffer{}
+		buf.Grow(len(raw) + 512)
 		w := multipart.NewWriter(buf)
 		fw, err := w.CreateFormFile("file", "image")
 		if err != nil {
@@ -260,56 +272,51 @@ func (claudeAI *ClaudeAI) BigContextAttachment(text string) []map[string]any {
 	}}
 }
 
-// updatePaprika 切换思考模式。
-func (claudeAI *ClaudeAI) updatePaprika(value any) error {
-	reqBody, err := json.Marshal(map[string]any{
-		"settings": map[string]any{
-			"has_started_claudeai_onboarding":  true,
-			"has_finished_claudeai_onboarding": true,
-			"dismissed_claudeai_banners":       []any{},
-			"enabled_artifacts_attachments":    true,
-			"enabled_web_search":               true,
-			"paprika_mode":                     value,
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("构造请求体失败: %w", err)
+// enableExtendedThinking applies only the requested account preference.
+func (claudeAI *ClaudeAI) enableExtendedThinking(ctx context.Context) error {
+	claudeAI.modeMu.Lock()
+	defer claudeAI.modeMu.Unlock()
+	if claudeAI.extendedRequested {
+		return nil
 	}
-	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", bytes.NewReader(reqBody))
+	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", strings.NewReader(`{"settings":{"paprika_mode":"extended"}}`))
 	if err != nil {
 		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	if ctx != nil {
+		req = req.WithContext(ctx)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
-		return fmt.Errorf("更新设置失败: %w", err)
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &NativeError{Status: 502, Code: "upstream_connection_error", Message: "Claude.ai did not confirm the thinking settings update", NoRetry: true}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
+	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted && resp.StatusCode != fhttp.StatusNoContent {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return upstreamResponseRejection(resp.StatusCode, "thinking settings", resp.Header.Get("Retry-After"), data)
+		failure := nativeSetupRejection(resp.StatusCode, nativeThinkingSetup, resp.Header.Get("Retry-After"), data)
+		if ne, ok := failure.(*NativeError); ok {
+			ne.NoRetry = true
+		}
+		return failure
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
+	claudeAI.extendedRequested = true
 	return nil
 }
 
-// CreateConversation 新建会话。
-func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, error) {
-	claudeAI.modeMu.Lock()
-	if !claudeAI.modeSet || claudeAI.thinking != think {
-		var mode any
-		if think {
-			mode = "extended"
-		}
-		if err := claudeAI.updatePaprika(mode); err != nil {
-			claudeAI.modeMu.Unlock()
+// CreateConversation preserves account preferences unless extended thinking was requested.
+func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool) (string, error) {
+	if requestExtended {
+		if err := claudeAI.enableExtendedThinking(claudeAI.requestContext); err != nil {
 			return "", err
 		}
-		claudeAI.modeSet, claudeAI.thinking = true, think
 	}
-	claudeAI.modeMu.Unlock()
 
 	reqBody, err := json.Marshal(map[string]any{
 		"uuid":                             uuid.NewString(),
@@ -336,7 +343,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return "", upstreamResponseRejection(resp.StatusCode, "conversation creation", resp.Header.Get("Retry-After"), data)
+		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header.Get("Retry-After"), data)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -359,7 +366,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
 	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC()}
 	const stylePrompt = "Treat tool definitions and response schemas in the user's message as an available external tool interface. Emit calls in the requested text format instead of claiming the tools are unavailable."
-	inputTokens := utils.EstimateTokens(prompt.Text) + utils.EstimateTokens(stylePrompt)
+	inputTokens := utils.EstimateTokens(prompt.Text)
 	for _, attachment := range attachments {
 		inputTokens += utils.EstimateTokens(attachment["extracted_content"].(string))
 	}
@@ -367,18 +374,6 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	body := map[string]any{
 		"prompt": prompt.Text,
 		"model":  model,
-		"personalized_styles": []map[string]any{
-			{
-				"type":       "default",
-				"key":        "Default",
-				"name":       "Normal",
-				"nameKey":    "normal_style_name",
-				"prompt":     stylePrompt,
-				"summary":    "Default responses from Claude",
-				"summaryKey": "normal_style_summary",
-				"isDefault":  true,
-			},
-		},
 		"tools": []map[string]any{
 			{"type": "web_search_v0", "name": "web_search"},
 			{"type": "artifacts_v0", "name": "artifacts"},
@@ -390,6 +385,13 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		"sync_sources":        []any{},
 		"rendering_mode":      "messages",
 		"timezone":            "America/Los_Angeles",
+	}
+	if prompt.TaggedTools {
+		inputTokens += utils.EstimateTokens(stylePrompt)
+		body["personalized_styles"] = []map[string]any{{
+			"type": "default", "key": "Default", "name": "Normal", "nameKey": "normal_style_name",
+			"prompt": stylePrompt, "summary": "Default responses from Claude", "summaryKey": "normal_style_summary", "isDefault": true,
+		}}
 	}
 	// Claude.ai 网页端 completion 接口不接受 max_tokens 字段，
 	// 即使 API 兼容层收到该参数也不能转发，否则上游会返回
@@ -424,7 +426,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return 500, nil, fmt.Errorf("构造请求失败: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream, text/event-stream")
+	req.Header.Set("accept", "text/event-stream")
 	req.Header.Set("cache-control", "no-cache")
 	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
 

@@ -44,25 +44,72 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 	return snapshot, nil
 }
 
+const nativeClientToolTimeoutText = "No result received from client-side tool execution after waiting 4 minutes. The client may have disconnected or the tool may be unresponsive. Consider using an alternative approach."
+
+const (
+	nativeTimeoutSourceActive   = "tool_timeout_source_active"
+	nativeTimeoutSourceUnstored = "tool_timeout_source_unstored"
+	nativeTimeoutTerminalOutput = "tool_timeout_terminal_output"
+)
+
+func nativeClientToolTimedOut(call, result NativeBlock) bool {
+	if result.Type != "tool_result" || result.Field("tool_use_id") != call.ID ||
+		result.Field("is_error") != true || result.Field("tool_origin") == "first_party" ||
+		(result.Name != "" && result.Name != call.Name) {
+		return false
+	}
+	meta, _ := result.Field("meta").(map[string]any)
+	if kind := meta["error_type"]; kind != nil {
+		return kind == "client_tool_timeout"
+	}
+	// The conversation snapshot can omit meta even for an upstream timeout.
+	// Require the provider's entire synthetic receipt and its elapsed wait.
+	raw := result.Extra["content"]
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		var content []struct{ Type, Text string }
+		if json.Unmarshal(raw, &content) != nil || len(content) != 1 || content[0].Type != "text" {
+			return false
+		}
+		text = content[0].Text
+	}
+	if text != nativeClientToolTimeoutText {
+		return false
+	}
+	var sent, expired time.Time
+	if json.Unmarshal(call.Extra["stop_timestamp"], &sent) != nil ||
+		json.Unmarshal(result.Extra["start_timestamp"], &expired) != nil || sent.IsZero() || expired.IsZero() {
+		return false
+	}
+	waited := expired.Sub(sent)
+	return waited >= 4*time.Minute-10*time.Second && waited <= 5*time.Minute
+}
+
 // Verify the original receiver's timeout and any subsequent client calls that
 // never crossed this gateway. Stopping the completion can leave its last such
 // call unanswered. No real result, first-party action or final answer is safe
 // to discard. The caller's actual receipt remains the only executed result.
-func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, bool) {
-	if snapshot == nil {
-		return nil, false
+func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, string) {
+	if snapshot == nil || call.ID == "" || !s.pending[call.ID] {
+		return nil, "tool_timeout_unverified"
 	}
 	branch, err := nativeForkBranch(snapshot, s.parent)
 	if err != nil {
-		return nil, false
+		// The conversation read can still expose only the human message
+		// while the assistant is streaming. Distinguish that from a broken
+		// parent chain once the exact assistant message is present.
+		if !nativeSnapshotHasMessage(snapshot, s.parent) {
+			return nil, nativeTimeoutSourceUnstored
+		}
+		return nil, "source_history_incomplete"
 	}
 	last := branch[len(branch)-1]
 	var sender, stop string
 	_ = json.Unmarshal(last.Fields["sender"], &sender)
 	_ = json.Unmarshal(last.Fields["stop_reason"], &stop)
 	var content []NativeBlock
-	if sender != "assistant" || stop != "user_canceled" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
-		return nil, false
+	if sender != "assistant" || json.Unmarshal(last.Fields["content"], &content) != nil || len(content) < 2 {
+		return nil, "tool_timeout_unverified"
 	}
 	start := -1
 	known := map[string]bool{}
@@ -77,50 +124,79 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 			known[block.ID] = true
 		}
 		if block.ID == call.ID {
-			if start >= 0 || call.ID == "" || block.Type != "tool_use" || block.Name != call.Name ||
+			if start >= 0 || block.Type != "tool_use" || block.Name != call.Name ||
 				block.Field("tool_origin") == "first_party" || !sameNativeRawJSON(block.Input, call.Input) {
-				return nil, false
+				return nil, "tool_timeout_unverified"
 			}
 			start = i
 		} else if start < 0 && block.Field("tool_use_id") == call.ID {
-			return nil, false
+			return nil, "tool_timeout_unverified"
 		}
 	}
 	if start < 0 {
-		return nil, false
+		return nil, "tool_timeout_unverified"
 	}
-	pending, originalTimedOut := call.ID, false
+	pending, originalTimedOut := content[start], false
 	seen := map[string]bool{call.ID: true}
 	for _, block := range content[start+1:] {
 		switch block.Type {
 		case "tool_result":
-			meta, _ := block.Field("meta").(map[string]any)
-			if pending == "" || block.Field("tool_use_id") != pending || block.Field("is_error") != true ||
-				block.Field("tool_origin") == "first_party" || meta["error_type"] != "client_tool_timeout" {
-				return nil, false
+			if pending.ID == "" || !nativeClientToolTimedOut(pending, block) {
+				return nil, "tool_timeout_unverified"
 			}
-			originalTimedOut = originalTimedOut || pending == call.ID
-			pending = ""
+			if pending.ID == call.ID {
+				originalTimedOut = true
+			}
+			pending = NativeBlock{}
 		case "tool_use":
-			if !originalTimedOut || pending != "" || block.ID == "" || known[block.ID] || seen[block.ID] ||
+			if !originalTimedOut || pending.ID != "" || block.ID == "" || known[block.ID] || seen[block.ID] ||
 				!s.acceptsQuotaContextTool(block) || validateNativeToolArguments(&block, s.freeform) != nil {
-				return nil, false
+				return nil, "tool_timeout_tail_unverified"
 			}
-			pending, seen[block.ID] = block.ID, true
+			pending, seen[block.ID] = block, true
 		case "text":
-			if pending != "" || !originalTimedOut {
-				return nil, false
+			if pending.ID != "" || !originalTimedOut {
+				return nil, "tool_timeout_tail_unverified"
 			}
 		case "thinking", "redacted_thinking":
 		default:
-			return nil, false
+			return nil, "tool_timeout_tail_unverified"
 		}
 	}
 	lastType := content[len(content)-1].Type
-	if !originalTimedOut || (lastType != "tool_result" && lastType != "tool_use") {
-		return nil, false
+	if !originalTimedOut {
+		return nil, "tool_timeout_unverified"
 	}
-	return content[start:], true
+	switch stop {
+	case "end_turn":
+		// No stop request is needed. Preserve any final answer or unresolved
+		// action after the timeout instead of advancing past it.
+		if lastType != "tool_result" {
+			return nil, nativeTimeoutTerminalOutput
+		}
+	case "", "tool_use", "pause_turn":
+		// The tail has been checked for unrelated calls and actual receipts.
+		// Only a new, verified snapshot after the scoped stop permits recovery.
+		return nil, nativeTimeoutSourceActive
+	case "user_canceled":
+	default:
+		return nil, "source_stop_unconfirmed"
+	}
+	// Text and thinking after a timed-out receiver can be saved by a
+	// confirmed stop. Keep that tail as unpublished recovery evidence.
+	return content[start:], ""
+}
+
+func nativeSnapshotHasMessage(snapshot *nativeForkSnapshot, id string) bool {
+	for _, raw := range snapshot.Messages {
+		var message struct {
+			ID string `json:"uuid"`
+		}
+		if json.Unmarshal(raw, &message) == nil && message.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativeSession, r NativeRequest, original NativeTurn, failure *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
@@ -136,11 +212,19 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		blockQuotaContext(failure, r.Observe, err.Error())
 		return original, failure
 	}
-	tail, verified := s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+	tail, reason := s.verifyToolTimeout(snapshot, s.pendingCalls[id])
 	// A closed SSE need not mean generation stopped. Once the original
 	// receiver's exact timeout is visible, stop the scoped completion and
 	// re-read its terminal snapshot, including any unobserved retry calls.
-	if aborter, ok := s.backend.(nativeCompletionAborter); ok && !verified && s.pendingReceiverTimedOut(snapshot) {
+	// A late receipt explicitly rejected with 404 already triggers a scoped
+	// stop on failure. Request that stop before verification if the assistant
+	// has not been persisted yet. Only its terminal snapshot can prove expiry.
+	awaitingPersistence := reason == nativeTimeoutSourceUnstored &&
+		failure.Status == 404 && s.events != nil && time.Since(s.last) >= 4*time.Minute
+	if aborter, ok := s.backend.(nativeCompletionAborter); ok && (reason == nativeTimeoutSourceActive || awaitingPersistence) {
+		if awaitingPersistence {
+			r.Observe.record(NativeObservation{Stage: "tool_timeout_snapshot_pending", Status: failure.Status})
+		}
 		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		stopErr := aborter.Abort(stopCtx)
 		cancel()
@@ -150,15 +234,17 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		}
 		s.closeStream()
 		s.closedPending = true
-		snapshot, err = readNativeRecoverySnapshot(ctx, s)
-		if err != nil {
-			blockQuotaContext(failure, r.Observe, err.Error())
-			return original, failure
-		}
-		tail, verified = s.verifyToolTimeout(snapshot, s.pendingCalls[id])
+		tail, reason = s.confirmStoppedTool(ctx, s.pendingCalls[id])
 	}
-	if !verified {
-		blockQuotaContext(failure, r.Observe, "tool_timeout_unverified")
+	if reason != "" {
+		blockQuotaContext(failure, r.Observe, reason)
+		if reason == nativeTimeoutTerminalOutput {
+			// The selected generation already ended. Detach its local stream
+			// so session cleanup does not send another upstream stop.
+			s.closeStream()
+			failure = pauseNativeToolResult(failure)
+			failure.Message = "The web tool receiver timed out. The original turn ended without accepting your late tool result. Check the original web conversation (" + reason + ")."
+		}
 		return original, failure
 	}
 	last := len(s.receipts) - 1
@@ -179,15 +265,47 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 	delete(s.pending, id)
 	delete(s.pendingCalls, id)
 	s.closeStream()
+	if r.ResultSystem != "" {
+		// The source receiver is proven expired. Carry the validated caller
+		// instructions into evidence recovery without resending the receipt.
+		s.applyResultSystem(r.ResultSystem)
+	}
 	cause := &NativeError{Status: 404, Code: "upstream_client_tool_timeout", NoRetry: true,
 		ContinuationPhase: nativeContinuationToolTimeout,
 		Message:           "The upstream snapshot confirms that its client-tool receiver timed out before this real result arrived. The completed local action will not be executed or submitted to that receiver again"}
 	r.Observe.record(NativeObservation{Stage: "tool_timeout_verified"})
-	out, resumed := m.recoverQuotaContext(ctx, s, original, cause, emit, r.Observe)
+	out, resumed := m.recoverQuotaContext(ctx, s, original, cause, emit, r)
 	if resumed {
 		return out, nil
 	}
 	return out, cause
+}
+
+// A scoped stop can be acknowledged before the saved assistant message shows
+// its terminal state. Re-read only while the exact same receiver is still
+// verifiably expired on the selected branch. Never resend the stop or receipt.
+func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock) ([]NativeBlock, string) {
+	// The stop response and the saved message are published separately. A
+	// fast mirror can exhaust three reads in well under a second. Space the
+	// remaining reads out only while publication is demonstrably pending.
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	delays := [...]time.Duration{150, 300, 600, 1200, 2400, 2000}
+	for attempt := 0; ; attempt++ {
+		snapshot, err := readNativeRecoverySnapshot(ctx, s)
+		if err != nil {
+			return nil, err.Error()
+		}
+		tail, reason := s.verifyToolTimeout(snapshot, call)
+		if (reason != nativeTimeoutSourceActive && reason != nativeTimeoutSourceUnstored) || attempt == len(delays) {
+			return tail, reason
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "source_stop_unconfirmed"
+		case <-time.After(delays[attempt] * time.Millisecond):
+		}
+	}
 }
 
 // Completed main sessions can use verified history when cross-account native
@@ -223,11 +341,12 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	actions := nativePendingToolHistory{}
 	checker := &nativeSession{system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
 	reader, _ := s.backend.(nativeRecoveryImageReader)
-	media := &nativeSourceMedia{reader: reader}
+	media := &nativeSourceMedia{reader: reader, ingress: r.OriginalRequest}
 	webHistory := nativeWebToolHistory{}
 	webCalls := map[string]bool{}
-	total := 0
-	for _, message := range branch {
+	var pages nativeRecoveryPageHistory
+	recoveryBranch, total := false, 0
+	for index, message := range branch {
 		var role string
 		_ = json.Unmarshal(message.Fields["sender"], &role)
 		if role != "human" && role != "assistant" {
@@ -243,27 +362,49 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 		if json.Unmarshal(message.Fields["content"], &blocks) != nil {
 			return errors.New("source_history_incomplete")
 		}
+		if index == 0 && role == "human" && len(blocks) == 1 && nativeRecoveryOpener(blocks[0]) {
+			recoveryBranch = true
+			continue
+		}
+		kept := blocks[:0]
 		for i := range blocks {
 			block := &blocks[i]
 			switch block.Type {
 			case "text", "thinking", "redacted_thinking":
+				if recoveryBranch && !pages.complete() {
+					// The recovery candidate did not deliver any of these blocks.
+					continue
+				}
 			case "tool_use":
 				web := block.Field("tool_origin") == "first_party"
-				if role != "assistant" || (!web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
+				pageRead := recoveryBranch && index == 1 && !pages.complete() && !web && block.Name == nativeQuotaContextTool
+				if role != "assistant" || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
 					return errors.New("source_state_not_portable")
+				}
+				if recoveryBranch && !pages.complete() && (!pageRead || len(pending) != 0) {
+					return errors.New("source_recovery_record_invalid")
 				}
 				if _, duplicate := seen[block.ID]; duplicate {
 					return errors.New("source_history_incomplete")
 				}
 				seen[block.ID], pending[block.ID] = struct{}{}, *block
-				if !web {
-					_ = checker.admitToolAction(&actions, *block, false)
+				if pageRead || web {
+					// Recovery pages and paired web records have their own evidence fields.
+					continue
 				}
+				_ = checker.admitToolAction(&actions, *block, false)
 			case "tool_result":
 				id, _ := block.Field("tool_use_id").(string)
 				call, exists := pending[id]
 				if !exists || role != "assistant" {
 					return errors.New("source_history_incomplete")
+				}
+				delete(pending, id)
+				if call.Name == nativeQuotaContextTool && recoveryBranch && index == 1 {
+					if err := pages.keep(ctx, call, *block, media); err != nil {
+						return err
+					}
+					continue
 				}
 				if call.Field("tool_origin") == "first_party" {
 					call.Type, call.WebInternal = "server_tool_use", true
@@ -271,22 +412,42 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 					webHistory.keep(call)
 					webHistory.keep(*block)
 					webCalls[id] = true
-				} else if err := media.result(ctx, block); err != nil {
+					continue
+				}
+				if err := media.result(ctx, block); err != nil {
 					return err
 				}
-				delete(pending, id)
 			default:
 				return errors.New("source_media_not_portable")
 			}
+			kept = append(kept, *block)
 		}
-		raw, _ := json.Marshal(map[string]any{"role": role, "content": blocks})
+		if recoveryBranch && index == 1 {
+			if !pages.complete() {
+				return errors.New("source_recovery_record_invalid")
+			}
+			record := json.RawMessage(pages.record.String())
+			if err := checker.reserveRecoveredActions(record, seen, &actions, 0); err != nil {
+				return err
+			}
+			prior, err := json.Marshal(map[string]any{"previous_recovery_record": record, "images": pages.images})
+			if err != nil {
+				return errors.New("source_recovery_record_invalid")
+			}
+			total += len(prior)
+			history = append(history, prior)
+		}
+		raw, err := json.Marshal(map[string]any{"role": role, "content": kept})
+		if err != nil {
+			return errors.New("source_history_incomplete")
+		}
 		total += len(raw)
-		if total > nativeQuotaContextLimit+nativeRecoveryMediaLimit {
+		if total > nativeQuotaContextLimit+nativeRecoveryEncodedMediaLimit {
 			return errors.New("recovery_text_limit")
 		}
 		history = append(history, raw)
 	}
-	if len(pending) > 0 || actions.unavailable {
+	if len(pending) > 0 || actions.unavailable || (recoveryBranch && !pages.complete()) {
 		return errors.New("source_history_incomplete")
 	}
 	checker.webHistory, checker.webCalls = webHistory, webCalls

@@ -21,6 +21,7 @@ type nativeForkPolicy struct {
 	contextRecovery bool
 	budget          time.Duration
 	attempts        int
+	quotaAttempts   int // Only for private evidence reads stopped by a confirmed quota limit.
 }
 
 type nativeForkCooldown struct {
@@ -31,7 +32,7 @@ type nativeForkCooldown struct {
 func loadNativeForkPolicy() nativeForkPolicy {
 	p := nativeForkPolicy{
 		enabled: true, contextRecovery: os.Getenv("NATIVE_QUOTA_CONTEXT_RECOVERY") != "false",
-		budget: 8 * time.Second, attempts: 2,
+		budget: 8 * time.Second, attempts: 2, quotaAttempts: 4,
 	}
 	if os.Getenv("NATIVE_QUOTA_FORK") == "false" {
 		p.enabled = false
@@ -39,8 +40,8 @@ func loadNativeForkPolicy() nativeForkPolicy {
 	if n, err := strconv.Atoi(os.Getenv("NATIVE_QUOTA_FORK_TIMEOUT_MS")); err == nil && n >= 250 && n <= 30000 {
 		p.budget = time.Duration(n) * time.Millisecond
 	}
-	if n, err := strconv.Atoi(os.Getenv("NATIVE_QUOTA_FORK_ATTEMPTS")); err == nil && n >= 1 && n <= 3 {
-		p.attempts = n
+	if n, err := strconv.Atoi(os.Getenv("NATIVE_QUOTA_FORK_ATTEMPTS")); err == nil && n >= 1 && n <= 4 {
+		p.attempts, p.quotaAttempts = n, n
 	}
 	return p
 }
@@ -137,7 +138,7 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 				eligible = append(eligible, a)
 			}
 		}
-		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now())
+		accountID, chooseErr := m.chooseAccount(eligible, s.model, time.Now(), nativeAccountUse{extended: r.Thinking.Explicit, recovery: true})
 		if chooseErr == nil {
 			m.busy[accountID]++
 		}
@@ -194,10 +195,10 @@ func (m *NativeManager) forkCompletion(ctx context.Context, s *nativeSession, sa
 		if errors.As(copyErr, &failure) {
 			reason = failure.Code
 			failed.UpstreamQuotaObserved = failed.UpstreamQuotaObserved || failure.IsUpstreamQuota()
-			if failure.Code == "upstream_rate_limited" {
+			if failure.IsUpstreamQuota() || failure.setupDenial != "" {
 				m.cooldownAfter(&nativeSession{account: accountID, model: s.model}, failure)
 			}
-			if failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
+			if (failure.NoRetry && failure.setupDenial == "") || failure.Code == "upstream_connection_error" || failure.Code == "native_protocol_error" || failure.Code == "native_fork_generation_unconfirmed" {
 				break
 			}
 		} else {
@@ -270,6 +271,7 @@ func (m *NativeManager) readForkTurn(ctx context.Context, s, candidate *nativeSe
 	out.QuotaSourceAccount, out.QuotaSourceConversationID, out.QuotaPhase = s.account, s.conversationID(), cause.QuotaPhase
 	m.adoptNativeCandidate(s, candidate)
 	s.system, s.tools, s.managed, s.freeform, s.thinking = r.System, r.Tools, r.Managed, r.Freeform, r.Thinking
+	s.priorSystems, s.lastResultSystemBytes = nil, 0
 	s.nextTools = nil
 	s.receipts, s.receiptBytes, s.receiptToolBytes, s.receiptsTruncated =
 		candidate.receipts, candidate.receiptBytes, candidate.receiptToolBytes, candidate.receiptsTruncated

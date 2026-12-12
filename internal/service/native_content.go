@@ -53,10 +53,40 @@ func (b NativeBlock) ReasoningText() string {
 	return strings.Join(parts, "\n\n")
 }
 
+type nativeBlockDeltas struct {
+	text, signature, input strings.Builder
+	summaries, citations   []any
+}
+
+func (p *nativeBlockDeltas) appendText(initial, delta string) string {
+	if p.text.Len() == 0 {
+		p.text.WriteString(initial)
+	}
+	p.text.WriteString(delta)
+	return p.text.String()
+}
+
+func (p *nativeBlockDeltas) finish(b *NativeBlock) {
+	if p.summaries != nil {
+		b.Set("summaries", p.summaries)
+	}
+	if p.citations != nil {
+		b.Set("citations", p.citations)
+	}
+	if p.text.Len() != 0 && b.WebInternal {
+		switch {
+		case nativeToolBlock(b.Type):
+			b.Set("web_progress_text", p.text.String())
+		case ServerResultType(b.Type) || b.Type == "tool_result":
+			b.Set("content", p.text.String())
+		}
+	}
+}
+
 // applyNativeDelta validates semantic deltas, and accepts additive web display
 // metadata without sending those unknown delta types to public API clients.
 // Unknown tool deltas fail closed: discarding one could corrupt executable input.
-func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Builder) (map[string]any, error) {
+func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *nativeBlockDeltas) (map[string]any, error) {
 	kind, ok := delta["type"].(string)
 	if !ok || kind == "" {
 		return nil, nativeProtocolError("content delta is missing its type")
@@ -70,51 +100,60 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 	}
 	switch kind {
 	case "text_delta":
-		if b.WebInternal && nativeToolBlock(b.Type) {
+		if b.WebInternal && (nativeToolBlock(b.Type) || ServerResultType(b.Type) || b.Type == "tool_result") {
 			value, err := readString("text", true)
 			if err != nil {
 				return nil, err
 			}
-			text, _ := b.Field("web_progress_text").(string)
-			b.Set("web_progress_text", text+value)
-			return nil, nil
-		}
-		if b.WebInternal && (ServerResultType(b.Type) || b.Type == "tool_result") {
-			value, err := readString("text", true)
-			if err != nil {
-				return nil, err
+			if partial.text.Len() == 0 {
+				field := "content"
+				if nativeToolBlock(b.Type) {
+					field = "web_progress_text"
+				}
+				text, _ := b.Field(field).(string)
+				partial.text.WriteString(text)
 			}
-			text, _ := b.Field("content").(string)
-			b.Set("content", text+value)
+			partial.text.WriteString(value)
 			return nil, nil
 		}
 		value, err := readString("text", b.Type == "text")
 		if err != nil {
 			return nil, err
 		}
-		b.Text += value
+		b.Text = partial.appendText(b.Text, value)
 	case "thinking_delta":
 		value, err := readString("thinking", b.Type == "thinking")
 		if err != nil {
 			return nil, err
 		}
-		b.Thinking += value
+		b.Thinking = partial.appendText(b.Thinking, value)
 	case "signature_delta":
 		value, err := readString("signature", b.Type == "thinking")
 		if err != nil {
 			return nil, err
 		}
-		b.Signature += value
+		if partial.signature.Len() == 0 {
+			partial.signature.WriteString(b.Signature)
+		}
+		partial.signature.WriteString(value)
+		b.Signature = partial.signature.String()
 	case "thinking_summary_delta":
 		if b.Type != "thinking" {
 			return nil, nativeProtocolError("thinking summary outside a thinking block")
 		}
 		// Observed web shape: {summary: {summary: "..."}}. Some
 		// versions supply a string instead. Unknown shapes remain metadata.
-		var summaries []any
-		_ = json.Unmarshal(b.Extra["summaries"], &summaries)
 		if summary, exists := delta["summary"]; exists {
-			b.Set("summaries", append(summaries, summary))
+			if partial == nil {
+				var summaries []any
+				_ = json.Unmarshal(b.Extra["summaries"], &summaries)
+				b.Set("summaries", append(summaries, summary))
+			} else {
+				if partial.summaries == nil {
+					_ = json.Unmarshal(b.Extra["summaries"], &partial.summaries)
+				}
+				partial.summaries = append(partial.summaries, summary)
+			}
 		}
 		return nil, nil
 	case "input_json_delta":
@@ -122,7 +161,7 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		if err != nil {
 			return nil, err
 		}
-		partial.WriteString(value)
+		partial.input.WriteString(value)
 	case "tool_use_block_update_delta":
 		if !nativeToolBlock(b.Type) {
 			return nil, nativeProtocolError("tool display update outside a tool block")
@@ -143,9 +182,10 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *strings.Bui
 		if b.Type != "text" || !ok || citation == nil {
 			return nil, nativeProtocolError("invalid citation delta")
 		}
-		var citations []any
-		_ = json.Unmarshal(b.Extra["citations"], &citations)
-		b.Set("citations", append(citations, citation))
+		if partial.citations == nil {
+			_ = json.Unmarshal(b.Extra["citations"], &partial.citations)
+		}
+		partial.citations = append(partial.citations, citation)
 	default:
 		if b.WebInternal {
 			// Sandbox progress is display data and is never executable client

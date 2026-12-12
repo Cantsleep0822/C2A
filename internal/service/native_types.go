@@ -12,6 +12,8 @@ import (
 	"claude2api/internal/repository"
 )
 
+const MaxNativeRequestBytes = 20 << 20
+
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
 	// Immutable ingress JSON is retained by reference for failure evidence.
@@ -22,15 +24,21 @@ type NativeRequest struct {
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
+	QuotedConversation                              bool
 	Owner, Model, ResumeID, HistoryID, Text, System string
-	Images                                          []string
+	Images                                          [][]byte
 	Tools                                           []map[string]any
 	ToolsProvided, SystemProvided                   bool
 	Results                                         []NativeResult
-	ResultContext, ResultFollowup                   string
+	ResultContext, ResultFollowup, ResultSystem     string
+	ResultInline                                    string // Trailing text in the same user message as the receipt.
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        NativeTextFormats
+}
+
+func (r *NativeRequest) HasResultContext() bool {
+	return r.ResultContext != "" || r.ResultInline != "" || r.ResultFollowup != "" || r.ResultSystem != ""
 }
 
 // A nil pattern marks an unconstrained custom tool with one string argument.
@@ -82,29 +90,42 @@ func (b *NativeBlock) UnmarshalJSON(data []byte) error {
 	for _, key := range []string{"type", "text", "id", "name", "input", "thinking", "signature"} {
 		delete(b.Extra, key)
 	}
+	if len(b.Extra) == 0 {
+		b.Extra = nil
+	}
 	return nil
 }
 
 func (b NativeBlock) MarshalJSON() ([]byte, error) {
-	type plain NativeBlock
-	data, err := json.Marshal(plain(b))
-	if err != nil {
-		return nil, err
-	}
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(data, &fields)
+	return json.Marshal(b.JSONFields())
+}
+
+// JSONFields retains undecoded values for tool inputs and optional metadata.
+func (b NativeBlock) JSONFields() map[string]any {
+	fields := make(map[string]any, len(b.Extra)+2)
 	for key, value := range b.Extra {
-		if _, exists := fields[key]; !exists {
-			fields[key] = value
-		}
+		fields[key] = value
 	}
-	if b.Type == "text" {
-		fields["text"], _ = json.Marshal(b.Text)
+	fields["type"] = b.Type
+	if b.Text != "" || b.Type == "text" {
+		fields["text"] = b.Text
 	}
-	if b.Type == "thinking" {
-		fields["thinking"], _ = json.Marshal(b.Thinking)
+	if b.ID != "" {
+		fields["id"] = b.ID
 	}
-	return json.Marshal(fields)
+	if b.Name != "" {
+		fields["name"] = b.Name
+	}
+	if len(b.Input) != 0 {
+		fields["input"] = b.Input
+	}
+	if b.Thinking != "" || b.Type == "thinking" {
+		fields["thinking"] = b.Thinking
+	}
+	if b.Signature != "" {
+		fields["signature"] = b.Signature
+	}
+	return fields
 }
 
 func (b *NativeBlock) Set(key string, value any) {
@@ -168,6 +189,8 @@ func (observer NativeObserver) record(event NativeObservation) {
 }
 
 type NativeTurn struct {
+	// This request failed before the model accepted any of its input.
+	NoModelUsage              bool `json:"-"`
 	ContinuationPhase         string
 	SessionID                 string
 	ConversationID            string
@@ -192,6 +215,21 @@ type NativeTurn struct {
 	unfinishedOutput          []int
 }
 
+// PlainCompletion has no tool delivery or side effect to protect on retry.
+func (turn NativeTurn) PlainCompletion() bool {
+	if turn.StopReason != "end_turn" || turn.TerminalTool != "" || turn.managedToolRan || turn.toolResultAccepted {
+		return false
+	}
+	for _, block := range turn.Blocks {
+		switch block.Type {
+		case "text", "thinking", "redacted_thinking":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 type NativeError struct {
 	RecoveryBlockedReason string
 	PreviousFailure       bool
@@ -209,6 +247,9 @@ type NativeError struct {
 	Details               map[string]int
 	upstreamLabel         string
 	upstreamValidation    []string
+	setupDenial           nativeSetupStage
+	setupAccountCheck     string
+	setupAccountRevision  time.Time
 	previousTurn          *NativeTurn
 	quotaHints            []repository.AccountRateLimit
 	quotaUsage            *repository.AccountUsage

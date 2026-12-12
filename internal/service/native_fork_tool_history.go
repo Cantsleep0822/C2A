@@ -7,7 +7,9 @@ import (
 	"strings"
 )
 
-const nativePendingToolHistoryLimit = 128
+// Long workflows can cross 128 small calls without approaching a byte
+// limit. The independent argument, receipt and final record caps still apply.
+const nativePendingToolHistoryLimit = 512
 
 // A cold checkpoint only indexes the last client and server calls. Keep the
 // identities exposed by the verified branch so earlier calls cannot be issued
@@ -75,10 +77,11 @@ type nativeToolAction struct {
 // Keep only fingerprints for client and managed calls in this completion.
 // A pending fork needs the history even when the candidate assigns a fresh ID.
 type nativePendingToolHistory struct {
-	actions     map[nativeToolAction]struct{}
-	observed    bool
-	unavailable bool
-	enforced    bool
+	actions         map[nativeToolAction]struct{}
+	observed        bool
+	unavailable     bool
+	enforced        bool
+	clientConfirmed bool
 }
 
 func (s *nativeSession) bufferToolDelivery(blockType string) bool {
@@ -90,8 +93,7 @@ func (s *nativeSession) admitToolAction(history *nativePendingToolHistory, block
 	if block.Type == "mcp_tool_use" && block.InternalName != "" {
 		name = block.InternalName
 	}
-	knownTool := s.claudeCodeReplayTool(block)
-	if knownTool && name == "Read" && claudeCodeReadArguments(block.Input) {
+	if block.Type == "tool_use" && block.transportReadCandidate() && IsClaudeCodeInstructions(s.system) && s.transportReplayRead(block) {
 		// A new call can observe a file after an intervening write. The caller
 		// still executes it, and call IDs are checked before reaching this point.
 		if !probe {
@@ -99,7 +101,8 @@ func (s *nativeSession) admitToolAction(history *nativePendingToolHistory, block
 		}
 		return nil
 	}
-	return history.admit(name, block.Input, probe, knownTool && name == "Bash")
+	guard := probe || history.enforced && !(history.clientConfirmed && block.Type == "tool_use")
+	return history.admit(name, block.Input, probe, guard, name == "Bash" && s.claudeCodeReplayTool(block))
 }
 
 // Trust the caller's registered Claude Code contract, never a claim supplied
@@ -159,8 +162,7 @@ func claudeCodeReadArguments(raw json.RawMessage) bool {
 
 // Probing a candidate must leave the source history untouched. After admission,
 // keep checking complete calls before delivering or executing them.
-func (h *nativePendingToolHistory) admit(name string, input json.RawMessage, probe, ignoreDescription bool) error {
-	enforce := h.enforced || probe
+func (h *nativePendingToolHistory) admit(name string, input json.RawMessage, probe, enforce, ignoreDescription bool) error {
 	if h.unavailable && !enforce {
 		return nil
 	}

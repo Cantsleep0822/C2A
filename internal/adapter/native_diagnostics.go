@@ -70,6 +70,10 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		return
 	case "recovery_blocked":
 		trace.details.RecoveryBlockedReason = event.Reason
+	case "recovery_page_accepted":
+		// Count every accepted page, including failed candidates, even when
+		// the timeline itself has reached its display limit.
+		trace.details.RecoveryAcceptedPages++
 	}
 	if event.WebGeneration != nil {
 		trace.details.WebGeneration = event.WebGeneration
@@ -89,8 +93,18 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		trace.details.RecoveryTaskKind = event.RecoveryTaskKind
 	}
 	const maxMilestones = 192
-	if len(trace.details.Timeline) >= maxMilestones && (event.Stage == "candidate_unverified" || event.Stage == "recovery_blocked") {
-		trace.details.Timeline = trace.details.Timeline[:maxMilestones-1]
+	if len(trace.details.Timeline) >= maxMilestones {
+		switch event.Stage {
+		case "candidate_unverified", "candidate_verified", "recovery_pool_unavailable", "recovery_attempts_exhausted", "recovery_blocked":
+			// Drop a repetitive intermediate page event before losing the
+			// actual reason or outcome of any candidate.
+			for i, item := range trace.details.Timeline {
+				if item.Stage == "submitting_record" || item.Stage == "recovery_page_accepted" {
+					trace.details.Timeline = slices.Delete(trace.details.Timeline, i, i+1)
+					break
+				}
+			}
+		}
 	}
 	if len(trace.details.Timeline) < maxMilestones {
 		trace.details.Timeline = append(trace.details.Timeline, repository.NativeLogMilestone{

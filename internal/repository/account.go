@@ -49,7 +49,7 @@ type AccountModel struct {
 	ContextWindow int    `json:"context_window"`
 }
 
-// AccountUsage 保存最近一次对话返回的额度窗口。
+// AccountUsage 保存每个额度窗口最近收到的数据。
 type AccountUsage struct {
 	Type         string                 `json:"type,omitempty"`
 	OverageInUse bool                   `json:"overageInUse,omitempty"`
@@ -57,9 +57,11 @@ type AccountUsage struct {
 }
 
 type UsageWindow struct {
-	Status      string  `json:"status"`
-	ResetsAt    int64   `json:"resets_at"`
-	Utilization float64 `json:"utilization"`
+	Status        string     `json:"status"`
+	ResetsAt      int64      `json:"resets_at,omitempty"`
+	Utilization   *float64   `json:"utilization,omitempty"`
+	ObservedAt    *time.Time `json:"observed_at,omitempty"`
+	UtilizationAt *time.Time `json:"utilization_at,omitempty"`
 }
 
 // LoadAccounts 读取全部账号。
@@ -134,6 +136,28 @@ func UpdateAccountContext(parent context.Context, email string, mutate func(*Acc
 	}
 	mutate(a)
 	return db.Omit("Usage", "UsageUpdatedAt", "Quota", "QuotaUpdatedAt").Save(a).Error == nil
+}
+
+// Apply only the account revision whose credentials were checked upstream.
+// Quota and usage updates have their own timestamps and are never overwritten.
+func SaveAccountValidation(parent context.Context, checked, result Account, remove bool) bool {
+	if db == nil || checked.ID == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	query := db.WithContext(ctx).Model(&Account{}).Where("id = ? AND updated_at = ?", checked.ID, checked.UpdatedAt)
+	if remove {
+		out := query.Delete(&Account{})
+		return out.Error == nil && out.RowsAffected == 1
+	}
+	fields := []string{"Status", "UpdatedAt"}
+	if result.Status == "active" {
+		fields = append(fields, "OrgUUID", "SubscriptionPlan", "Models", "ModelsUpdatedAt")
+	}
+	result.UpdatedAt = time.Now().UTC()
+	out := query.Select(fields).Updates(&result)
+	return out.Error == nil && out.RowsAffected == 1
 }
 
 func UpdateAccountQuota(email string, quota *AccountQuota, capturedAt time.Time) error {

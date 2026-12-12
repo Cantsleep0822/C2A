@@ -59,7 +59,10 @@ func doUpstream(client tlsclient.HttpClient, req *fhttp.Request) (*fhttp.Respons
 }
 
 func upstreamRejection(status int, stage string) error {
-	if status >= 300 && status < 400 {
+	if status < 300 {
+		return nativeError(502, "native_protocol_error", fmt.Sprintf("Claude.ai %s returned an unexpected HTTP status (%d)", stage, status))
+	}
+	if status < 400 {
 		return nativeError(502, "upstream_redirect", "Claude.ai "+stage+" redirected instead of returning an API response; check account authentication and proxy routing")
 	}
 	code := "native_upstream_rejected"
@@ -70,7 +73,7 @@ func upstreamRejection(status int, stage string) error {
 		message += "; refresh the account session"
 	case 403:
 		code = "upstream_access_denied"
-		message += "; check account access and Render outbound connectivity"
+		message += "; the upstream denied access to this operation"
 	case 429:
 		code = "upstream_rate_limited"
 		message += "; account quota or upstream rate limit reached"
@@ -103,6 +106,24 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 		}
 	}
 	return rejection
+}
+
+type nativeSetupStage string
+
+const (
+	nativeThinkingSetup     nativeSetupStage = "thinking_settings"
+	nativeConversationSetup nativeSetupStage = "conversation_creation"
+)
+
+func nativeSetupRejection(status int, stage nativeSetupStage, retryAfter string, data []byte) error {
+	err := upstreamResponseRejection(status, strings.ReplaceAll(string(stage), "_", " "), retryAfter, data)
+	if failure, ok := err.(*NativeError); ok && failure.Status == 403 &&
+		(failure.upstreamLabel == "permission_error" || failure.upstreamLabel == "permission_denied") {
+		// These two responses definitively reject account setup before a
+		// generation. Other 403s and ambiguous failures keep their own policy.
+		failure.setupDenial, failure.NoRetry = stage, true
+	}
+	return err
 }
 
 func nativeSetupError(err error, stage string) error {

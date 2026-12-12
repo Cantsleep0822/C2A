@@ -28,10 +28,15 @@ func OpenAIResponses(c *gin.Context) {
 	var req responsesRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiBindError(c, err)
 		return
 	}
-	msgs, images := normalizeResponseInput(req.Input)
+	model := modelOrDefault(req.Model)
+	if useNative() {
+		serveNative(c, raw, "responses", model, req.Stream, false, &req)
+		return
+	}
+	msgs, images, _ := normalizeResponseInput(req.Input, false)
 	if req.Instructions != "" {
 		msgs = append([]Message{{Role: "system", Content: req.Instructions}}, msgs...)
 	}
@@ -39,12 +44,6 @@ func OpenAIResponses(c *gin.Context) {
 		apiError(c, http.StatusBadRequest, "input 不能为空")
 		return
 	}
-	model := modelOrDefault(req.Model)
-	if useNative(c, raw) {
-		serveNative(c, raw, "responses", model, req.Stream, false)
-		return
-	}
-
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, true, req.ToolChoice)
 	if err != nil {
@@ -74,30 +73,64 @@ func OpenAIResponses(c *gin.Context) {
 	}
 }
 
-func normalizeResponseInput(raw json.RawMessage) ([]Message, []string) {
+func normalizeResponseInput(raw json.RawMessage, native bool) ([]Message, []string, []map[string]json.RawMessage) {
 	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return []Message{{Role: "user", Content: text}}, nil
+	if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &text) == nil {
+		return []Message{{Role: "user", Content: text}}, nil, nil
 	}
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
-		return nil, nil
+		return nil, nil, nil
+	}
+	// A native conversation resumes at its most recent structured call.
+	// Earlier instructions still apply, but decoding old message bodies
+	// would copy text and images that will never reach this turn.
+	historyStart := 0
+	if native {
+		for i := len(items) - 1; i > 0; i-- {
+			switch receiptString(items[i]["type"]) {
+			case "function_call", "custom_tool_call":
+				historyStart = i
+			case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
+				if receiptString(items[i]["id"]) != "" {
+					historyStart = i
+				}
+			}
+			if historyStart != 0 {
+				break
+			}
+		}
 	}
 	var msgs []Message
 	var images []string
-	for _, item := range items {
-		var itemType string
-		_ = json.Unmarshal(item["type"], &itemType)
+	for i, item := range items {
+		role := receiptString(item["role"])
+		if i < historyStart && !nativeInstructionRole(role) {
+			continue
+		}
+		itemType := receiptString(item["type"])
 
 		switch itemType {
+		case "web_search_call", "code_interpreter_call", "mcp_call", "native_server_tool_call":
+			if native {
+				var id string
+				_ = json.Unmarshal(item["id"], &id)
+				if id != "" {
+					msgs = append(msgs, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: id}}})
+				}
+				continue
+			}
 		case "function_call", "custom_tool_call":
 			// assistant 发起的工具调用历史。
 			var name, callID, arguments string
 			_ = json.Unmarshal(item["name"], &name)
 			_ = json.Unmarshal(item["call_id"], &callID)
-			_ = json.Unmarshal(item["arguments"], &arguments)
-			if itemType == "custom_tool_call" {
-				_ = json.Unmarshal(item["input"], &arguments)
+			if !native {
+				if itemType == "custom_tool_call" {
+					_ = json.Unmarshal(item["input"], &arguments)
+				} else {
+					_ = json.Unmarshal(item["arguments"], &arguments)
+				}
 			}
 			msgs = append(msgs, Message{
 				Role:      "assistant",
@@ -107,28 +140,28 @@ func normalizeResponseInput(raw json.RawMessage) ([]Message, []string) {
 		case "function_call_output", "custom_tool_call_output":
 			var callID, output string
 			_ = json.Unmarshal(item["call_id"], &callID)
-			_ = json.Unmarshal(item["output"], &output)
+			if !native {
+				_ = json.Unmarshal(item["output"], &output)
+			}
 			msgs = append(msgs, Message{Role: "tool", Content: output, ToolCallID: callID})
 			continue
 		}
 
-		var role string
-		_ = json.Unmarshal(item["role"], &role)
 		if role == "" {
 			role = "user"
 		}
 		content, imgs := flattenResponseContent(item["content"])
 		images = append(images, imgs...)
 		if content != "" || len(imgs) > 0 {
-			msgs = append(msgs, Message{Role: role, Content: content})
+			msgs = append(msgs, Message{Role: role, Content: content, images: imgs})
 		}
 	}
-	return msgs, images
+	return msgs, images, items
 }
 
 func flattenResponseContent(raw json.RawMessage) (string, []string) {
 	var text string
-	if json.Unmarshal(raw, &text) == nil {
+	if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &text) == nil {
 		return text, nil
 	}
 	var parts []map[string]any
@@ -160,13 +193,18 @@ func flattenResponseContent(raw json.RawMessage) (string, []string) {
 }
 
 func responseObject(id, model, status, text string, created int64) gin.H {
+	response := responseEnvelope(id, model, status, text, created)
+	response["output"] = []gin.H{{
+		"id": "msg_" + shortID(), "type": "message", "status": status,
+		"role": "assistant", "content": []gin.H{{"type": "output_text", "text": text, "annotations": []any{}}},
+	}}
+	return response
+}
+
+func responseEnvelope(id, model, status, text string, created int64) gin.H {
 	return gin.H{
 		"id": id, "object": "response", "created_at": created, "status": status,
 		"model": model, "error": nil, "incomplete_details": nil,
-		"output": []gin.H{{
-			"id": "msg_" + shortID(), "type": "message", "status": status,
-			"role": "assistant", "content": []gin.H{{"type": "output_text", "text": text, "annotations": []any{}}},
-		}},
 		"output_text":         text,
 		"parallel_tool_calls": true,
 		"tool_choice":         "auto", "tools": []any{},

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -123,12 +124,53 @@ func (q *accountQuotaTracker) blocked(a repository.Account, model string, now ti
 	return until
 }
 
+// Until a window resets, an older high reading is still a useful warning.
+// Never treat an old low reading as proof that plenty of quota remains.
+// Only the standard quota and capacity checks can exclude an account.
+func (q *accountQuotaTracker) recoveryUtilization(a repository.Account, model string, now time.Time) float64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	usage, at := a.Usage, time.Time{}
+	if a.UsageUpdatedAt != nil {
+		at = *a.UsageUpdatedAt
+	}
+	if entry := q.entries[a.Email]; entry != nil && !at.After(entry.usageAt) {
+		usage, at = entry.usage, entry.usageAt
+	}
+	highest, stale := -1.0, -1.0
+	if usage != nil {
+		for key, window := range usage.Windows {
+			scope, known := quotaScope(key)
+			if !known || !quotaApplies(scope, model) || window.Utilization == nil || window.ResetsAt <= now.Unix() {
+				continue
+			}
+			seen := usageWindowTime(window, at)
+			if window.UtilizationAt != nil {
+				seen = *window.UtilizationAt
+			}
+			if !seen.Before(now.Add(-15 * time.Minute)) {
+				highest = max(highest, *window.Utilization)
+			} else {
+				stale = max(stale, *window.Utilization)
+			}
+		}
+	}
+	if highest < 0 {
+		highest = 0.5
+	}
+	return min(1, max(highest, stale))
+}
+
 // Called under q.mu. Prefer newer in-memory observations over a stale SELECT,
 // including an empty snapshot which cleared expired backoff after success.
 func (q *accountQuotaTracker) visit(a repository.Account, now time.Time, add func(repository.AccountRateLimit)) {
 	var limits map[string]repository.AccountRateLimit
+	var limitsAt time.Time
 	if a.Quota != nil {
 		limits = a.Quota.Limits
+		if a.QuotaUpdatedAt != nil {
+			limitsAt = *a.QuotaUpdatedAt
+		}
 	}
 	usage, at := a.Usage, time.Time{}
 	if a.UsageUpdatedAt != nil {
@@ -136,7 +178,7 @@ func (q *accountQuotaTracker) visit(a repository.Account, now time.Time, add fun
 	}
 	if e := q.entries[a.Email]; e != nil {
 		if a.QuotaUpdatedAt == nil || !a.QuotaUpdatedAt.After(e.updated) {
-			limits = e.limits
+			limits, limitsAt = e.limits, e.updated
 		}
 		if !at.After(e.usageAt) {
 			usage, at = e.usage, e.usageAt
@@ -145,7 +187,11 @@ func (q *accountQuotaTracker) visit(a repository.Account, now time.Time, add fun
 	for _, limit := range limits {
 		add(limit)
 	}
-	visitUsageLimits(usage, at, now, add)
+	// Older database rows may have usage but no corresponding quota record.
+	// Current records already store limits from each window independently.
+	if limitsAt.IsZero() || at.After(limitsAt) {
+		visitUsageLimits(usage, at, now, add)
+	}
 }
 
 func (q *accountQuotaTracker) observeUsage(email string, usage *repository.AccountUsage, at time.Time) {
@@ -154,35 +200,103 @@ func (q *accountQuotaTracker) observeUsage(email string, usage *repository.Accou
 	}
 	q.mu.Lock()
 	e := q.entry(email)
-	if at.After(e.usageAt) {
-		for _, old := range usageLimits(e.usage, e.usageAt, at) {
-			key := quotaLimitKey(old)
-			if old.Until.After(e.limits[key].Until) {
-				e.limits[key] = old
+	merged, accepted, changed := mergeUsageWindows(e.usage, e.usageAt, usage, at)
+	if len(accepted) > 0 || at.After(e.usageAt) {
+		if e.updated.IsZero() || e.usageAt.After(e.updated) {
+			for _, old := range usageLimits(e.usage, e.usageAt, at) {
+				key := quotaLimitKey(old)
+				if old.Until.After(e.limits[key].Until) {
+					e.limits[key] = old
+					changed = true
+				}
 			}
 		}
-		e.usage, e.usageAt, e.dirty = usage, at, true
-		// A fresh quota snapshot can supersede an older usage observation, but
-		// cannot clear a later HTTP 429 from an in-flight generation.
-		for key, old := range e.limits {
-			_, present := usage.Windows[old.Window]
-			if old.Source == "usage_window" && present && at.After(old.ObservedAt) {
-				delete(e.limits, key)
-			}
-		}
-		for _, limit := range usageLimits(usage, at, at) {
+		// Clear a window only when this observation reports that window's
+		// status. Keep newer rejections and windows the reply did not include.
+		observed := &repository.AccountUsage{Type: usage.Type, OverageInUse: usage.OverageInUse, Windows: accepted}
+		freshLimits := make(map[string]repository.AccountRateLimit)
+		for _, limit := range usageLimits(observed, at, time.Now()) {
+			freshLimits[limit.Window] = limit
 			if old := e.limits["all"]; old.Source == "fallback" && at.After(old.ObservedAt) && (limit.Scope == "all" || e.lastModel != "" && quotaApplies(limit.Scope, e.lastModel)) {
 				delete(e.limits, "all")
-			}
-			key := quotaLimitKey(limit)
-			if old := e.limits[key]; limit.Until.After(old.Until) || old.Source == "fallback" {
-				e.limits[key] = limit
+				changed = true
 			}
 		}
+		for key, window := range accepted {
+			limitKey := "usage:" + key
+			old, exists := e.limits[limitKey]
+			if !at.After(old.ObservedAt) {
+				continue
+			}
+			if limit, limited := freshLimits[key]; limited {
+				e.limits[limitKey] = limit
+				changed = changed || !exists || old.Until != limit.Until || old.Scope != limit.Scope
+			} else if exists && (window.Status == "within_limit" || usage.Type == "within_limit" || usage.OverageInUse) {
+				delete(e.limits, limitKey)
+				changed = true
+			}
+		}
+		e.usage = merged
+		if at.After(e.usageAt) {
+			e.usageAt = at
+		}
+		e.dirty = e.dirty || changed
 		e.updated = quotaUpdatedAfter(e.updated, at)
 	}
 	q.mu.Unlock()
-	q.signal()
+	if changed {
+		q.signal()
+	}
+}
+
+func usageWindowTime(window repository.UsageWindow, fallback time.Time) time.Time {
+	if window.ObservedAt != nil {
+		return *window.ObservedAt
+	}
+	return fallback
+}
+
+func mergeUsageWindows(previous *repository.AccountUsage, previousAt time.Time, incoming *repository.AccountUsage, at time.Time) (*repository.AccountUsage, map[string]repository.UsageWindow, bool) {
+	merged := *incoming
+	merged.Windows = make(map[string]repository.UsageWindow)
+	changed := previous == nil
+	if previous != nil {
+		maps.Copy(merged.Windows, previous.Windows)
+		for key, window := range merged.Windows {
+			if window.ObservedAt == nil && !previousAt.IsZero() {
+				window.ObservedAt = &previousAt
+				// Older synthetic limit notices stored missing percentages as 0.
+				if window.Status == "exceeded_limit" && window.Utilization != nil && *window.Utilization == 0 {
+					window.Utilization = nil
+				}
+				merged.Windows[key] = window
+			}
+		}
+		if !at.After(previousAt) {
+			merged.Type, merged.OverageInUse = previous.Type, previous.OverageInUse
+		}
+		changed = merged.Type != previous.Type || merged.OverageInUse != previous.OverageInUse
+	}
+	accepted := make(map[string]repository.UsageWindow, len(incoming.Windows))
+	for key, window := range incoming.Windows {
+		old, exists := merged.Windows[key]
+		if exists && !at.After(usageWindowTime(old, previousAt)) {
+			continue
+		}
+		window.ObservedAt = &at
+		if window.Utilization == nil && old.Utilization != nil && window.ResetsAt > 0 && window.ResetsAt == old.ResetsAt {
+			window.Utilization = old.Utilization
+			recorded := usageWindowTime(old, previousAt)
+			if old.UtilizationAt != nil {
+				recorded = *old.UtilizationAt
+			}
+			window.UtilizationAt = &recorded
+		}
+		accepted[key], merged.Windows[key] = window, window
+		sameRatio := window.Utilization == nil && old.Utilization == nil || window.Utilization != nil && old.Utilization != nil && *window.Utilization == *old.Utilization
+		changed = changed || !exists || window.ResetsAt != old.ResetsAt || window.Status != old.Status || !sameRatio
+	}
+	return &merged, accepted, changed
 }
 
 func (q *accountQuotaTracker) observeMessageLimit(email, model string, data []byte, at time.Time) {
@@ -213,7 +327,7 @@ func (q *accountQuotaTracker) observeLimit(email, model string, hints []reposito
 	e := q.entry(email)
 	e.lastModel = model
 	// A preceding message_limit can already identify the exact affected model.
-	if len(hints) == 0 {
+	if len(hints) == 0 && (e.updated.IsZero() || e.usageAt.After(e.updated)) {
 		hints = usageLimits(e.usage, e.usageAt, now)
 	}
 	var until time.Time
@@ -431,9 +545,11 @@ func (q *accountQuotaTracker) probe(ctx context.Context) {
 			}
 			q.mu.Lock()
 			e := q.entry(email)
-			due := e.limits["all"].Source == "fallback" && time.Now().Before(e.limits["all"].Until) && time.Since(e.lastRefresh) >= time.Minute
+			now := time.Now()
+			backoff := e.limits["all"]
+			due := backoff.Source == "fallback" && now.Before(backoff.Until) && now.Sub(e.lastRefresh) >= time.Minute
 			if due {
-				e.lastRefresh = time.Now()
+				e.lastRefresh = now
 			}
 			q.mu.Unlock()
 			if due {
@@ -446,11 +562,11 @@ func (q *accountQuotaTracker) probe(ctx context.Context) {
 func (q *accountQuotaTracker) refreshUsage(parent context.Context, email string) {
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
-	a, err := repository.AccountByEmailContext(ctx, email)
-	if err != nil || !AccountUsable(a) || a.OrgUUID == "" {
+	account, err := repository.AccountByEmailContext(ctx, email)
+	if err != nil || !AccountUsable(account) || account.OrgUUID == "" {
 		return
 	}
-	client := NewClaudeAI(SessionKey(a), config.Get().Proxy, a.Email, a.OrgUUID)
+	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, account.Email, account.OrgUUID)
 	defer client.client.CloseIdleConnections()
 	client.requestContext = ctx
 	observed := time.Now().UTC()

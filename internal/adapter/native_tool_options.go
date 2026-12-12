@@ -1,11 +1,11 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"reflect"
 	"strings"
 
 	"claude2api/internal/service"
@@ -35,8 +35,9 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 		}
 		if family == "computer" {
 			for _, key := range []string{"display_width_px", "display_height_px"} {
-				n, ok := tool[key].(float64)
-				if !ok || n <= 0 {
+				value, ok := tool[key].(json.Number)
+				n, err := value.Float64()
+				if !ok || err != nil || n <= 0 {
 					return nil, fmt.Errorf("computer tool requires positive %s", key)
 				}
 			}
@@ -152,7 +153,7 @@ func equivalentCodeExecution(a, b map[string]any) bool {
 		return false
 	}
 	for key, value := range a {
-		if other, exists := b[key]; key != "type" && (!exists || !reflect.DeepEqual(value, other)) {
+		if other, exists := b[key]; key != "type" && (!exists || !service.EqualToolJSON(value, other)) {
 			return false
 		}
 	}
@@ -162,19 +163,16 @@ func equivalentCodeExecution(a, b map[string]any) bool {
 func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, endpoint string) ([]map[string]any, map[string]service.ManagedNativeTool, service.NativeTextFormats, error) {
 	var definitions []map[string]any
 	if raw := body["tools"]; len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &definitions); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&definitions); err != nil {
 			return nil, nil, nil, fmt.Errorf("tools must be an array")
 		}
 	}
-	var normal []map[string]any
-	for _, tool := range definitions {
-		if tool["type"] == "mcp" || tool["type"] == "mcp_toolset" {
-			continue
-		}
-		normal = append(normal, tool)
+	if raw := body["mcp_servers"]; len(definitions) == 0 && (len(raw) == 0 || string(raw) == "null") {
+		return nil, nil, nil, nil
 	}
-	raw, _ := json.Marshal(normal)
-	tools, freeform, err := nativeTools(raw)
+	tools, freeform, err := nativeTools(definitions)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -185,13 +183,14 @@ func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, en
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	names := map[string]bool{}
-	for _, tool := range append(tools, managedTools...) {
+	tools = append(tools, managedTools...)
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
 		name, _ := tool["name"].(string)
 		if strings.TrimSpace(name) == "" || names[name] {
 			return nil, nil, nil, fmt.Errorf("duplicate or empty tool name %q", name)
 		}
 		names[name] = true
 	}
-	return append(tools, managedTools...), managed, freeform, nil
+	return tools, managed, freeform, nil
 }

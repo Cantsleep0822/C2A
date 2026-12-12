@@ -19,7 +19,7 @@ var fetchImage = downloadImage
 
 func normalizeImageSource(source, mediaType string) string {
 	source = strings.TrimSpace(source)
-	if source == "" || strings.HasPrefix(strings.ToLower(source), "data:") || strings.HasPrefix(strings.ToLower(source), "http://") || strings.HasPrefix(strings.ToLower(source), "https://") {
+	if source == "" || hasImageURLPrefix(source, "data:") || hasImageURLPrefix(source, "http://") || hasImageURLPrefix(source, "https://") {
 		return source
 	}
 	if mediaType == "" {
@@ -28,24 +28,23 @@ func normalizeImageSource(source, mediaType string) string {
 	return "data:" + mediaType + ";base64," + source
 }
 
-func prepareImages(sources []string) ([]string, error) {
-	images := make([]string, 0, len(sources))
+func prepareImages(sources []string) ([][]byte, error) {
+	images := make([][]byte, 0, len(sources))
 	for _, source := range sources {
 		raw, err := imageBytes(source)
 		if err != nil {
 			return nil, err
 		}
-		images = append(images, base64.StdEncoding.EncodeToString(raw))
+		images = append(images, raw)
 	}
 	return images, nil
 }
 
 func imageBytes(source string) ([]byte, error) {
-	lower := strings.ToLower(source)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	if hasImageURLPrefix(source, "http://") || hasImageURLPrefix(source, "https://") {
 		return fetchImage(source)
 	}
-	if strings.HasPrefix(lower, "data:") {
+	if hasImageURLPrefix(source, "data:") {
 		header, payload, ok := strings.Cut(source, ",")
 		if !ok || !strings.Contains(strings.ToLower(header), ";base64") {
 			return nil, fmt.Errorf("图片 Data URI 格式错误")
@@ -57,6 +56,10 @@ func imageBytes(source string) ([]byte, error) {
 		return nil, fmt.Errorf("图片 Base64 无效: %w", err)
 	}
 	return validateImage(raw)
+}
+
+func hasImageURLPrefix(source, prefix string) bool {
+	return len(source) >= len(prefix) && strings.EqualFold(source[:len(prefix)], prefix)
 }
 
 func downloadImage(source string) ([]byte, error) {

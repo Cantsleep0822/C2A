@@ -23,9 +23,7 @@ func (embeddedSchemaLoader) Load(string) (any, error) {
 
 // The private web API only exposes tool schemas. For a standalone formatted
 // answer, use the same structured tool channel and validate before publication.
-func prepareNativeJSONOutput(raw json.RawMessage, endpoint string, r *service.NativeRequest) (*jsonschema.Schema, error) {
-	var body map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &body)
+func prepareNativeJSONOutput(body map[string]json.RawMessage, endpoint string, r *service.NativeRequest) (*jsonschema.Schema, error) {
 	format := body["response_format"]
 	if endpoint != "chat/completions" {
 		field := "output_config"

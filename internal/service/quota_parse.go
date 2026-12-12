@@ -147,7 +147,7 @@ func visitUsageLimits(usage *repository.AccountUsage, at, now time.Time, add fun
 		scope, known := quotaScope(key)
 		until := quotaTime(float64(window.ResetsAt), now)
 		if known && window.Status == "exceeded_limit" && !until.IsZero() {
-			add(repository.AccountRateLimit{Scope: scope, Until: until, ObservedAt: at, Source: "usage_window", Window: key})
+			add(repository.AccountRateLimit{Scope: scope, Until: until, ObservedAt: usageWindowTime(window, at), Source: "usage_window", Window: key})
 		}
 	}
 }
@@ -156,6 +156,18 @@ func visitUsageLimits(usage *repository.AccountUsage, at, now time.Time, add fun
 // cookies and prompts never become quota metadata or diagnostic messages.
 func responseQuotaHints(retryAfter string, data []byte, now time.Time) []repository.AccountRateLimit {
 	var limits []repository.AccountRateLimit
+	scopes := map[string]bool{}
+	unscoped := map[string]time.Time{"retry_after": retryAfterTime(retryAfter, now)}
+	record := func(scope, source string, end time.Time) {
+		if end.IsZero() {
+			return
+		}
+		if scope != "" {
+			limits = append(limits, repository.AccountRateLimit{Scope: scope, Until: end, ObservedAt: now, Source: source})
+		} else if end.After(unscoped[source]) {
+			unscoped[source] = end
+		}
+	}
 	var walk func(map[string]any, string, int)
 	walk = func(obj map[string]any, scope string, depth int) {
 		if depth > 8 || obj["overageInUse"] == true || obj["type"] == "within_limit" {
@@ -168,6 +180,7 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 		for key, raw := range windows {
 			window, ok := raw.(map[string]any)
 			if s, known := quotaScope(key); ok && known && window["status"] == "exceeded_limit" {
+				scopes[s] = true
 				before := len(limits)
 				walk(window, s, depth+1)
 				windowLimit = windowLimit || len(limits) > before
@@ -175,6 +188,11 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 		}
 		if resolved, ok := obj["resolved"].(map[string]any); ok && !windowLimit && resolved["status"] == "exceeded" {
 			if limit, ok := resolved["limit"].(map[string]any); ok {
+				if name, ok := limit["scope"].(string); ok && limit["is_active"] != false {
+					if s, known := quotaScope(name); known {
+						scopes[s] = true
+					}
+				}
 				usage := &repository.AccountUsage{Windows: map[string]repository.UsageWindow{}}
 				addResolvedUsageWindow(usage, limit, true, now)
 				hints := usageLimits(usage, now, now)
@@ -198,12 +216,12 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 				}
 			}
 		}
-		for _, field := range []string{"resets_at", "resetsAt", "reset_at", "resetAt", "reset"} {
-			if windowLimit {
-				break
-			}
-			if end := quotaTime(obj[field], now); !end.IsZero() {
-				limits = append(limits, repository.AccountRateLimit{Scope: scope, Until: end, ObservedAt: now, Source: "official_reset"})
+		if scope != "" {
+			scopes[scope] = true
+		}
+		if !windowLimit {
+			for _, field := range []string{"resets_at", "resetsAt", "reset_at", "resetAt", "reset"} {
+				record(scope, "official_reset", quotaTime(obj[field], now))
 			}
 		}
 		if value, ok := obj["retry_after"]; ok {
@@ -214,9 +232,7 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 			case float64:
 				text = strconv.FormatFloat(v, 'f', -1, 64)
 			}
-			if end := retryAfterTime(text, now); !end.IsZero() {
-				limits = append(limits, repository.AccountRateLimit{Scope: scope, Until: end, ObservedAt: now, Source: "retry_after"})
-			}
+			record(scope, "retry_after", retryAfterTime(text, now))
 		}
 		for _, key := range []string{"error", "details", "message_limit", "limit"} {
 			if child, ok := obj[key].(map[string]any); ok {
@@ -233,10 +249,19 @@ func responseQuotaHints(retryAfter string, data []byte, now time.Time) []reposit
 	}
 	var obj map[string]any
 	if len(data) <= 1<<20 && json.Unmarshal(data, &obj) == nil {
-		walk(obj, "all", 0)
+		walk(obj, "", 0)
 	}
-	if end := retryAfterTime(retryAfter, now); !end.IsZero() {
-		limits = append(limits, repository.AccountRateLimit{Scope: "all", Until: end, ObservedAt: now, Source: "retry_after"})
+	for _, hint := range limits {
+		scopes[hint.Scope] = true
+	}
+	// Explicit scope still applies when only the response header gives a delay.
+	if len(scopes) == 0 || scopes["all"] {
+		scopes = map[string]bool{"all": true}
+	}
+	for _, source := range []string{"retry_after", "official_reset"} {
+		for scope := range scopes {
+			record(scope, source, unscoped[source])
+		}
 	}
 	return limits
 }
@@ -265,17 +290,33 @@ func addResolvedUsageWindow(usage *repository.AccountUsage, limit map[string]any
 	}
 	end := quotaTime(limit["resets_at"], now)
 	percent, hasPercent := limit["percent"].(float64)
-	if end.IsZero() || !hasPercent && !exceeded {
+	hasPercent = hasPercent && percent >= 0
+	if !hasPercent && (!exceeded || end.IsZero()) {
 		return
 	}
-	status := "within_limit"
-	if exceeded || percent >= 100 {
-		status = "exceeded_limit"
-	}
 	// The explicit windows map is more precise than the summary.
-	if _, present := usage.Windows[key]; !present {
-		usage.Windows[key] = repository.UsageWindow{Status: status, ResetsAt: end.Unix(), Utilization: percent / 100}
+	if window, present := usage.Windows[key]; !present {
+		usage.Windows[key] = reportedUsageWindow(percent, hasPercent, end, exceeded)
+	} else if window.Utilization == nil && hasPercent && window.ResetsAt > 0 && window.ResetsAt == end.Unix() {
+		value := percent / 100
+		window.Utilization = &value
+		usage.Windows[key] = window
 	}
+}
+
+func reportedUsageWindow(percent float64, hasPercent bool, reset time.Time, exceeded bool) repository.UsageWindow {
+	window := repository.UsageWindow{Status: "within_limit"}
+	if exceeded || percent >= 100 {
+		window.Status = "exceeded_limit"
+	}
+	if !reset.IsZero() {
+		window.ResetsAt = reset.Unix()
+	}
+	if hasPercent {
+		value := percent / 100
+		window.Utilization = &value
+	}
+	return window
 }
 
 // The usage endpoint expresses utilization in percent; SSE windows use 0..1.
@@ -303,18 +344,10 @@ func parseAccountUsage(data []byte, now time.Time) *repository.AccountUsage {
 			Utilization *float64 `json:"utilization"`
 			ResetsAt    any      `json:"resets_at"`
 		}
-		if json.Unmarshal(raw[key], &window) != nil || window.Utilization == nil {
+		if json.Unmarshal(raw[key], &window) != nil || window.Utilization == nil || *window.Utilization < 0 {
 			continue
 		}
-		end := quotaTime(window.ResetsAt, now)
-		if end.IsZero() {
-			continue
-		}
-		status := "within_limit"
-		if *window.Utilization >= 100 {
-			status = "exceeded_limit"
-		}
-		usage.Windows[dest] = repository.UsageWindow{Status: status, ResetsAt: end.Unix(), Utilization: *window.Utilization / 100}
+		usage.Windows[dest] = reportedUsageWindow(*window.Utilization, true, quotaTime(window.ResetsAt, now), false)
 	}
 	if len(usage.Windows) == 0 {
 		return nil

@@ -113,9 +113,14 @@ func DeleteNativeSession(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool) {
+func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool, input any) {
 	started := time.Now()
-	key, digest, err := nativeAdmissionKey(c, raw, endpoint)
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		apiError(c, http.StatusBadRequest, "request body must be an object")
+		return
+	}
+	key, digest, err := nativeAdmissionKey(c, body, endpoint, input)
 	if err != nil {
 		nativeAPIError(c, err)
 		return
@@ -126,14 +131,20 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	admission, original, err := nativeRequests.admit(key, digest, c.GetString("request_id"), started, lookupOnly)
 	var admissionFailure *service.NativeError
 	if errors.As(err, &admissionFailure) && admissionFailure.Code == "native_request_in_progress" && original.done != nil {
+		if lookupOnly && (endpoint == "messages" || endpoint == "chat/completions") {
+			leave := nativeRequests.joinFallback(key, original.requestID)
+			defer leave()
+		}
 		// A proxy can retry a broken socket before the original response has
 		// finished. Join its outcome briefly; never open a second generation.
 		timer := time.NewTimer(30 * time.Second)
 		select {
 		case <-original.done:
-			_, original, err = nativeRequests.admit(key, digest, c.GetString("request_id"), time.Now(), true)
-			if err == nil {
+			_, finished, joinedErr := nativeRequests.admit(key, digest, c.GetString("request_id"), time.Now(), true)
+			if joinedErr == nil || finished.requestID != original.requestID {
 				err = admissionFailure
+			} else {
+				original, err = finished, joinedErr
 			}
 		case <-c.Request.Context().Done():
 			err = cancelledNativeStream()
@@ -151,7 +162,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		}
 		var priorFailure *service.NativeError
 		if errors.As(err, &priorFailure) && priorFailure.Code == "native_request_already_processed" &&
-			serveNativeReplay(c, raw, endpoint, model, stream, includeUsage, original, started) {
+			serveNativeReplay(c, raw, endpoint, model, stream, includeUsage, key, original, started) {
 			return
 		}
 		nativeAPIError(c, err)
@@ -164,13 +175,16 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	defer cancel()
 	var ran bool
 	var ready, toolID string
+	var deferredTool []service.NativeEvent
 	var wire *nativeOutput
 	var heartbeat *sseWriter
-	r, err := prepareNative(c, raw, endpoint, model)
+	var usage repository.TextUsage
+	usageComputed := false
+	r, err := prepareNative(c, raw, body, endpoint, model, input)
 	r.Observe = timing.trace.observe
 	var outputSchema *jsonschema.Schema
 	if err == nil {
-		outputSchema, err = prepareNativeJSONOutput(raw, endpoint, &r)
+		outputSchema, err = prepareNativeJSONOutput(body, endpoint, &r)
 	}
 	defer func() {
 		if timing.progress != nil {
@@ -192,7 +206,11 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			admission.finish(out, failure, ran, time.Now())
 		}
 		c.Set("api_logged", true)
-		logNative(c, raw, endpoint, model, stream, r, out, err, timing)
+		// Selecting an account alone does not submit input to the model.
+		if !usageComputed && (err == nil || out.Account != "" && !out.NoModelUsage) {
+			usage = nativeUsage(r, out)
+		}
+		logNative(c, raw, endpoint, model, stream, r, out, err, timing, usage)
 	}()
 	if err != nil {
 		failure := &service.NativeError{Status: 400, Code: "invalid_request_error", Message: err.Error()}
@@ -213,7 +231,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	c.Header("X-Tool-Protocol", "native-web")
 	c.Header("X-Usage-Source", "estimated")
-	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.ResultContext != "" || r.ResultFollowup != "" {
+	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.HasResultContext() {
 		c.Header("X-Tool-Compatibility", "gateway-bridge")
 	}
 	if outputSchema != nil {
@@ -239,7 +257,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			}
 			if writer != nil {
 				data, _ := json.Marshal(info)
-				writer.frame(": native_continuation " + string(data) + "\n\n")
+				writer.frame(append(append([]byte(": native_continuation "), data...), '\n', '\n'))
 				if writer.err != nil {
 					cancel()
 				}
@@ -289,7 +307,16 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				internalBlocks[e.Index] = e.Block.WebInternal
 				if !e.Block.WebInternal && e.Block.Type == "tool_use" {
 					toolID = e.Block.ID
+					if (endpoint == "messages" || endpoint == "chat/completions") && admission != nil && key.explicitID == "" &&
+						!e.Block.Freeform && admission.hasFallbackWaiter() {
+						deferredTool = append(deferredTool, e)
+						return
+					}
 				}
+			}
+			if len(deferredTool) > 0 && deferredTool[0].Index == e.Index {
+				deferredTool = append(deferredTool, e)
+				return
 			}
 			if internalBlocks[e.Index] {
 				return
@@ -321,7 +348,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			case "chat/completions":
 				wire.chat.send(gin.H{}, nil)
 			default:
-				heartbeat.frame(": ping\n\n")
+				heartbeat.frame([]byte(": ping\n\n"))
 			}
 			if heartbeat.err != nil {
 				cancel()
@@ -347,9 +374,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	if out.ContinuationMode != "" && !c.Writer.Written() {
 		c.Header("X-Native-Continuation-Mode", out.ContinuationMode)
 	}
-	var usage repository.TextUsage
-	if err == nil {
+	if err == nil && (!stream || endpoint != "chat/completions" || includeUsage || outputSchema != nil || len(deferredTool) != 0) {
 		usage = nativeUsage(r, out)
+		usageComputed = true
 	}
 	if err == nil && outputSchema != nil {
 		var answer string
@@ -361,7 +388,14 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	if err != nil {
 		var failure *service.NativeError
-		if errors.As(err, &failure) && (failure.IsUpstreamQuota() || failure.IsPaused()) {
+		if errors.As(err, &failure) && failure.Status == http.StatusConflict && failure.Code == "native_session_lost" &&
+			(isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)) {
+			// Claude Code retries 422 without thinking.display. That cannot restore
+			// a missing conversation, and resends the entire tool history.
+			lost := *failure
+			lost.Status, lost.NoRetry = http.StatusFailedDependency, true
+			err = &lost
+		} else if failure != nil && (failure.IsUpstreamQuota() || failure.IsPaused()) {
 			if stream && timing.firstUpstream != 0 && !failure.NoRetry {
 				terminal := *failure
 				terminal.NoRetry = true
@@ -388,8 +422,31 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		return
 	}
 	if stream {
+		if len(deferredTool) > 0 && admission.transferToolResponse(out, usage) {
+			// A waiting automatic JSON fallback gets the only executable
+			// delivery. Finish admission before signaling the old stream.
+			toolID = ""
+			timing.trace.observe(service.NativeObservation{Stage: "pending_tool_response_transferred"})
+			c.Set("native_response_transferred", true)
+			admission.finish(out, nil, ran, time.Now())
+			admission = nil
+			failure := &service.NativeError{Status: http.StatusFailedDependency, NoRetry: true,
+				Code: "native_response_transferred", Message: "This tool response is reserved for the matching non-streaming fallback request."}
+			if wire == nil && !c.Writer.Written() {
+				nativeAPIError(c, failure)
+			} else {
+				if wire == nil {
+					startOutput()
+				}
+				wire.fail(failure, out.SessionID)
+			}
+			return
+		}
 		if wire == nil {
 			startOutput()
+		}
+		for _, event := range deferredTool {
+			wire.event(event)
 		}
 		if outputSchema != nil {
 			wire.completeText(out.Blocks[0])
@@ -413,11 +470,8 @@ func cancelledNativeStream() *service.NativeError {
 func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit func(service.NativeEvent), heartbeat func()) (service.NativeTurn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type notification struct {
-		event    service.NativeEvent
-		consumed chan struct{}
-	}
-	events := make(chan notification)
+	events := make(chan service.NativeEvent)
+	consumed := make(chan struct{})
 	type result struct {
 		out service.NativeTurn
 		err error
@@ -426,13 +480,9 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 	run := runNative
 	go func() {
 		out, err := run(ctx, r, func(e service.NativeEvent) {
-			n := notification{e, make(chan struct{})}
 			select {
-			case events <- n:
-				select {
-				case <-n.consumed:
-				case <-ctx.Done():
-				}
+			case events <- e:
+				<-consumed // Event maps may be reused by the producer after delivery.
 			case <-ctx.Done():
 			}
 		})
@@ -441,16 +491,17 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 	ticker := time.NewTicker(nativeHeartbeatInterval)
 	defer ticker.Stop()
 	correlation := service.NativeTurn{SessionID: r.ResumeID}
+	deliver := func(e service.NativeEvent) {
+		defer func() { consumed <- struct{}{} }()
+		if e.Type == "ready" {
+			correlation.SessionID, correlation.Account, correlation.ConversationID = e.SessionID, e.Account, e.ConversationID
+		}
+		emit(e)
+	}
 	for {
 		select {
 		case e := <-events:
-			if e.event.Type == "ready" {
-				correlation.SessionID = e.event.SessionID
-				correlation.Account = e.event.Account
-				correlation.ConversationID = e.event.ConversationID
-			}
-			emit(e.event)
-			close(e.consumed)
+			deliver(e)
 		case v := <-done:
 			if ctx.Err() != nil && v.err == nil {
 				return v.out, cancelledNativeStream()
@@ -488,13 +539,14 @@ func (t nativeStreamTiming) firstVisible() int64 {
 	return first
 }
 
-func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream bool, r service.NativeRequest, out service.NativeTurn, err error, timing nativeStreamTiming) {
-	u := nativeUsage(r, out)
+func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream bool, r service.NativeRequest, out service.NativeTurn, err error, timing nativeStreamTiming, u repository.TextUsage) {
 	requestID := c.GetString("request_id")
 	firstTokenMs := timing.firstVisible()
+	finished := time.Now()
 	entry := repository.APILog{
-		Endpoint: endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200,
-		DurationMs: time.Since(timing.started).Milliseconds(), FirstTokenMs: firstTokenMs,
+		CreatedAt: finished.UTC().Format(time.RFC3339),
+		Endpoint:  endpoint, Model: model, Account: out.Account, Stream: stream, Success: err == nil, StatusCode: 200,
+		DurationMs: finished.Sub(timing.started).Milliseconds(), FirstTokenMs: firstTokenMs,
 		FirstUpstreamMs: timing.firstUpstream, FirstReasoningMs: timing.firstReasoning, FirstTextMs: timing.firstText, FirstToolMs: timing.firstTool,
 		InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, ThinkingTokens: &u.ThinkingTokens,
 	}
@@ -530,6 +582,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.ContinuationStatus = "resumed"
 	}
 	entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
+	if c.GetBool("native_response_transferred") && c.Writer.Status() != entry.StatusCode {
+		entry.TransportStatusCode = c.Writer.Status()
+	}
 	if err != nil {
 		entry.StatusCode = 502
 		entry.Error = "Native upstream request failed"
@@ -577,6 +632,8 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 				delivery := "observed"
 				if block.ToolBlocked {
 					delivery = "blocked"
+				} else if c.GetBool("native_response_transferred") {
+					delivery = "transferred"
 				} else if err == nil && out.StopReason == "tool_use" {
 					delivery = "returned"
 				}
@@ -591,34 +648,14 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	if ms := entry.DurationMs - firstTokenMs; firstTokenMs > 0 && ms > 0 && !diagnostics.BufferedOutput {
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
-	repository.InsertAPILog(entry)
 	if c.GetBool("native_response_replayed") {
+		repository.RecordAPICall(entry, nil)
 		return
 	}
-	if saveErr := repository.InsertUsage(repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u}); saveErr != nil {
-		slog.Error("[用量统计] 数据库写入失败", "request_id", c.GetString("request_id"))
-	}
-}
-
-func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.TextUsage {
-	tools, _ := json.Marshal(r.Tools)
-	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(r.ResultContext) + utils.EstimateTokens(string(tools))}
-	u.InputTokens += utils.EstimateTokens(r.ResultFollowup)
-	for _, result := range r.Results {
-		u.InputTokens += utils.EstimateContentTokens(result.Content)
-	}
-	for _, image := range r.Images {
-		u.InputTokens += utils.EstimateImageTokens(map[string]any{"type": "base64", "data": image})
-	}
-	for _, b := range out.Blocks {
-		u.OutputTokens += utils.EstimateTokens(b.Text) + utils.EstimateTokens(string(b.Input))
-		u.ThinkingTokens += utils.EstimateTokens(b.ReasoningText())
-	}
-	return u
+	repository.RecordAPICall(entry, &repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u})
 }
 
 func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, id string, created int64) gin.H {
-	out.Blocks = service.PublicNativeBlocks(out.Blocks)
 	if id == "" {
 		id = shortID()
 	}
@@ -638,29 +675,41 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 		}
 		return obj
 	case "chat/completions":
-		var texts []string
+		var text strings.Builder
 		var reasoning []string
+		var native []service.NativeBlock
 		calls := []gin.H{}
-		for _, b := range out.Blocks {
-			if b.Type == "thinking" && b.ReasoningText() != "" {
-				reasoning = append(reasoning, b.ReasoningText())
-			}
-			if b.Type == "text" {
-				texts = append(texts, b.Text)
-			}
-			if b.Type == "tool_use" {
+		for _, b := range service.PublicNativeBlocks(out.Blocks) {
+			switch b.Type {
+			case "thinking":
+				if progress := b.ReasoningText(); progress != "" {
+					reasoning = append(reasoning, progress)
+				}
+				if b.Signature != "" {
+					native = append(native, b)
+				}
+			case "text":
+				text.WriteString(b.Text)
+				if len(b.Extra["citations"]) != 0 {
+					native = append(native, b)
+				}
+			case "tool_use":
 				if b.Freeform {
 					calls = append(calls, gin.H{"id": b.ID, "type": "custom", "custom": gin.H{"name": b.Name, "input": freeText(b)}})
 				} else {
 					calls = append(calls, gin.H{"id": b.ID, "type": "function", "function": gin.H{"name": b.Name, "arguments": string(b.Input)}})
 				}
+			default:
+				native = append(native, b)
 			}
 		}
-		message := gin.H{"role": "assistant", "content": strings.Join(texts, "")}
+		message := gin.H{"role": "assistant", "content": text.String()}
 		if len(reasoning) > 0 {
 			message["reasoning_content"] = strings.Join(reasoning, "\n\n")
 		}
-		message["native_content"] = out.Blocks
+		if len(native) != 0 {
+			message["native_content"] = native
+		}
 		finish := "stop"
 		if len(calls) > 0 {
 			message["tool_calls"] = calls
@@ -671,24 +720,36 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 		}
 		return gin.H{"id": "chatcmpl-" + id, "object": "chat.completion", "created": created, "model": model, "choices": []gin.H{{"index": 0, "message": message, "finish_reason": finish}}, "usage": gin.H{"prompt_tokens": u.InputTokens, "completion_tokens": u.OutputTokens + u.ThinkingTokens, "total_tokens": u.InputTokens + u.OutputTokens + u.ThinkingTokens}}
 	default:
-		var text strings.Builder
-		for _, b := range out.Blocks {
-			if b.Type == "text" {
-				text.WriteString(b.Text)
-			}
-		}
-		obj := responseObject("resp_"+id, model, "completed", text.String(), created)
-		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
-			obj["status"] = "incomplete"
-			obj["incomplete_details"] = gin.H{"reason": "max_output_tokens"}
-		}
-		obj["output"] = responseNativeItems(out)
-		obj["native_content"] = out.Blocks
-		usage["total_tokens"] = u.InputTokens + u.OutputTokens + u.ThinkingTokens
-		obj["usage"] = usage
-		obj["parallel_tool_calls"] = false
-		return obj
+		return nativeResponsesObject(model, out, u, id, created, responseNativeItems(out))
 	}
+}
+
+func nativeResponsesObject(model string, out service.NativeTurn, u repository.TextUsage, id string, created int64, items []gin.H) gin.H {
+	var text strings.Builder
+	var signed []service.NativeBlock
+	for _, b := range out.Blocks {
+		if b.WebInternal {
+			continue
+		}
+		if b.Type == "text" {
+			text.WriteString(b.Text)
+		} else if b.Type == "redacted_thinking" || (b.Type == "thinking" && b.Signature != "") {
+			signed = append(signed, b)
+		}
+	}
+	obj := responseEnvelope("resp_"+id, model, "completed", text.String(), created)
+	if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
+		obj["status"] = "incomplete"
+		obj["incomplete_details"] = gin.H{"reason": "max_output_tokens"}
+	}
+	output := u.OutputTokens + u.ThinkingTokens
+	obj["usage"] = gin.H{"input_tokens": u.InputTokens, "output_tokens": output, "total_tokens": u.InputTokens + output}
+	obj["output"] = items
+	obj["parallel_tool_calls"] = false
+	if len(signed) != 0 {
+		obj["native_content"] = signed
+	}
+	return obj
 }
 
 type nativeOutput struct {
@@ -931,12 +992,11 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 		n.chat.finish(reason, u, includeUsage)
 		return
 	}
-	obj := nativeObject("responses", n.model, out, u, n.id, n.created)
 	items := make([]gin.H, len(n.items))
 	for key, item := range n.items {
 		items[n.toolIndexes[key]] = item
 	}
-	obj["output"] = items
+	obj := nativeResponsesObject(n.model, out, u, n.id, n.created, items)
 	event := "response.completed"
 	if obj["status"] == "incomplete" {
 		event = "response.incomplete"

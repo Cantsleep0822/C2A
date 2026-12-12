@@ -11,7 +11,7 @@
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
 | `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
-| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具，默认请求 `extended` | Claude.ai 决定每次调用的实际模式。程序化参数留在原描述符中 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | Claude.ai 决定每次调用的模式。程序化参数留在原描述符中 |
 | `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
 | `code_execution_YYYYMMDD` | 描述符透传；同名、同配置的多个版本选较新版本 | Claude 云端，支持代码、Bash、文本编辑、文件引用和容器结果 |
 | `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
@@ -38,23 +38,25 @@
 
 Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工具。`native.8` 允许在工具结果回传请求中新增工具、重排数组及修改工具描述、`cache_control`、`eager_input_streaming`；原调用 ID 和结果继续送到原 completion。新增定义会保存至下一次 completion，不能在已经启动的上游流中即时启用。
 
-活动工具的 schema、调用权限、执行器（客户端或远程 MCP）及 MCP 连接身份不能在等待结果期间被替换。此类变更返回 409 和 `x-should-retry:false`，需按原定义回传结果后在下一 completion 修改。省略 `tools` 继承会话工具；显式 `tools: []` 表示清空，在新 completion 生效。完整结束后的普通用户轮次可以替换工具和 system；已有上游流不替换 system。
+活动工具的 schema、调用权限、执行器（客户端或远程 MCP）及 MCP 连接身份在等待结果期间固定。此类变更返回 409 和 `x-should-retry:false`，需按原定义回传结果后在下一 completion 修改。省略 `tools` 继承会话工具，显式 `tools: []` 在新 completion 清空。完整结束后的普通用户轮次可以替换工具和 system。
 
 每次 API 生成有 20 分钟期限。成功交付工具后，上游连接留给后续回传，待回执/暂停会话空闲 60 分钟时回收，普通已完成会话仍为 5 分钟，并受上游自身的工具结果等待期限约束。此前的真实网页记录曾显示上游等待期限为 4 分钟，网关的本地期限不能保证上游连接持续存活。批准提示、断线、网关重启或 Render 休眠期间失去的活动流需要重新开始。
 
-已完成的回合立即释放生成名额。关闭「用完自动删会话」时，SQLite/Turso 保存 API 密钥摘要、原账号、网页会话、上游完成位置和最近的工具调用 ID。空闲回收、容量回收或重启后，普通追问凭历史工具 ID 或响应头 `X-Native-Session-ID` 重新打开同一网页会话。冷恢复的请求需要重新发送原来使用的 system 和工具定义，可在新回合显式变更它们。旧版本产生的会话缺少续接记录。上游可能删除会话、移除模型或使账号失效。
+已完成的回合立即释放生成名额。关闭「用完自动删会话」时，SQLite/Turso 保存 API 密钥摘要、原账号、网页会话、上游完成位置和最近的工具调用 ID。空闲回收、容量回收或重启后，普通追问凭历史工具 ID 或响应头 `X-Native-Session-ID` 重新打开同一网页会话。冷恢复时客户端仍需提供原 system 和工具定义，也可在新回合显式变更它们。从 `v1.4.2` 起，网关用已交付指令的长度及摘要核对前缀，匹配的内容沿用网页历史。带续接记录但缺少摘要的旧会话会重新发送调用方提供的指令。恢复仍取决于上游会话、模型及账号可用。
 
 后台调用详情的工具会话 ID、网页会话链接和本轮结束原因可将 API 请求与镜像历史对应。旧日志未记录这些字段，无法追补；若启用了完成后删除网页会话，历史链接也可能已失效。
 
-只读会话页直接读取工具输入、结果及失败详情。网关在当前进程中按 API 密钥保留 15 分钟的活动流失败原因。三个接口均用 422 报告已丢失或失败的会话与已消费的回执，暂时忙碌仍返回 409。
+只读会话页直接读取工具输入、结果及失败详情。网关在当前进程中按 API 密钥保留 15 分钟的活动流失败原因。三个接口默认用 422 报告已丢失或失败的会话与已消费的回执。识别出 Claude Code 的请求在原会话丢失时返回 424 `native_session_lost`，避免客户端重传历史探测思考协议。暂时忙碌仍返回 409。
 
 真实网页额度耗尽返回 `429 upstream_rate_limited`。若已发送流式内容，各协议通过自己的流错误事件报告。空结束时可以限时读取原网页会话，按本次助手消息的 `usage_limit` 确认额度错误。工具回执已提交且原流无法恢复时，返回 `422 native_session_failed` 或对应流内错误，保留 `cause.code/status`、`retryable:false` 和 `x-should-retry:false`，不给出重新提交该回执的 Retry-After。账号仍按真实限额截止时间恢复。失败记录有效期内，同一回执再次到达时保留失败原因，不再提交上游。
 
 Claude Code 的 `SubagentHandback` 和已识别契约的 Claude Agent SDK `StructuredOutput` 在本地交付报告后可结束该轮子代理运行。独立的协调者消息与成功回执一起到达时，网关先提交回执并停止原生成，然后以该消息开启同一网页会话的新回合。只有回执时继续读取原流。45 秒没有回执时，下一次清理会停止对应上游生成。StructuredOutput 要同时匹配客户端身份、工具名、对象 schema 和具体结束描述；普通同名工具保持通常等待期限。
 
-ultracode 插在消息序列中的 system/developer 内容单独作为指令处理，不遮住当前工具回执。识别出的 Claude 客户端的独立 `<total_tokens>数字 tokens left</total_tokens>` 行只作为计数元数据处理，真实指令仍保留并校验。
+网页接收器每次接受一份 `tool_result`。当前请求追加纯文本 system/developer 说明时，网关在最后一份回执的首个文本块中标明客户端上下文，原工具输出紧随其后。普通回执按原格式提交。同一条用户消息中跟在回执后的文字保留在回执之后。若受支持的终止型工具同时收到独立的新用户消息，当次追加的系统说明随新轮次发送一次。网页接收器的单一回执字段限制了可表达的角色优先级。
 
-显式 `is_error` 通过三种入口回传。Claude Code 转用 Chat Completions 时，工具输出可能只有文字。网关仅对已知的本地工具错误格式推断缺失的标志，显式字段优先。错误文本、调用 ID 与参数保留。
+网关在已识别的 Claude Code 系统指令中清理独立的 `<total_tokens>数字 tokens left</total_tokens>` 计数元数据，保留工具正文中的同形文本。已生效的旧指令继续校验，真实的旧指令改写及活动档位变化仍返回 409。Messages 的 `clear_at` 和结构化系统工具变更需要网页上游支持，当前会显式拒绝。
+
+三种入口均优先采用显式 `is_error`，包括 `false`。Claude Code 经 Chat Completions 或 Responses 转发时，回执可能只剩文字。网关按本轮工具名、调用 ID 和已知的本地错误格式识别缺失的标志。分类器拒绝和工具正文原样交付。
 
 ## Claude 服务端工具示例
 
@@ -75,7 +77,7 @@ ultracode 插在消息序列中的 system/developer 内容单独作为指令处�
 
 服务端调用不应要求客户端提交结果。网关会等待同一上游连接上的结果和最终回答。若上游返回 `pause_turn`，将返回的 assistant 内容追加到历史，并携带 `X-Native-Session-ID` 再请求；网关只允许真实暂停中的会话如此续接。上游返回的容器 ID 可以随同会话回传，不能跨会话使用。
 
-Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。OpenAI Responses 将可映射的搜索、打开网页、代码执行和 MCP 活动转成相应 output item，并保留 `native_content`。Chat Completions 使用同一扩展记录云端活动。
+Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。Responses 的搜索、打开网页、代码执行和 MCP 活动在对应的 output item 上提供 `native_content`。Chat Completions 通过 `native_content` 提供原始服务端活动和引用块，普通文字与客户端调用通过标准字段返回。
 
 网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
 
@@ -91,7 +93,7 @@ DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取�
 
 ### 网页搜索模式与思考强度
 
-`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。线上 #2100 在同一轮分别执行过 `standard` 和 `extended`。实测把 `mode` 加进网页工具声明会得到 400。#2106 通过既有指令通道设置偏好，实际执行了 `extended` 并抓取了对应的官方文档页。新版对直接浏览默认施加同一偏好。客户端可在 `web_search` 工具上给网关传 `"mode": "standard"` 进行覆盖，实际执行模式仍以每次调用日志中的 `input.mode` 为准。
+`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。客户端在 `web_search` 工具上显式传 `"mode": "standard"` 或 `"mode": "extended"` 时，网关只为该请求添加模式偏好。省略该字段时由 Claude.ai 自行选择。实际模式见调用日志中的 `input.mode`。
 
 搜索与抓取的定义和回包都保留结构化工具协议。模式偏好只影响模型选用工具时的参数，推理强度仍由 `reasoning.effort` 或 `output_config.effort` 控制。官方 Claude API 的程序化动态过滤有单独的 `allowed_callers` 契约，当前 Render 账号实测拒绝默认使用程序化调用的 `web_search_20260209` 声明。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
 
@@ -116,6 +118,8 @@ DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取�
 允许的键为 `web_search`、`web_fetch`、`code_execution`、`tool_search_tool_regex`、`tool_search_tool_bm25` 和 `advisor`。每项的 `type` 必填；`settings` 合并到该会话 PUT 请求。可选 `server_names` 是经实际网页事件确认的服务端子工具名列表，避免将云端子工具误当成客户端工具。该配置由部署者设置，上游拒绝时返回原生调用的错误。
 
 ## 远程 MCP
+
+同时收到 `content` 和 `structuredContent` 时，若无注释的文本块已包含同一份完整 JSON，网关向模型交付一份工具原文。比较允许 JSON 排版空白有差异。数字、字符串内容、键顺序、附加说明或注释有变化时保留两份信息。JSON 和 Streamable HTTP 的 SSE 结果均可在 4 MiB 的读取预算内返回。
 
 Responses 请求可使用：
 
