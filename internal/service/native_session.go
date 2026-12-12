@@ -56,6 +56,7 @@ type NativeManager struct {
 }
 
 type nativeFailure struct {
+	requestID             string
 	code, message         string
 	expires               time.Time
 	resultStatus          int
@@ -273,7 +274,7 @@ func (m *NativeManager) expire(now time.Time) {
 						continue
 					}
 					m.queueQuotaRecovery(s, quota)
-					m.rememberFailure(s, pauseNativeQuota(quota), nativeQuotaPausedStop)
+					m.rememberFailure(s, pauseNativeQuota(quota), nativeQuotaPausedStop, "")
 					s.closeStream()
 				} else if _, canRead := s.backend.(nativeSnapshotReader); dead && canRead && len(s.pending) > 0 &&
 					m.forkPolicy.enabled && m.forkPolicy.contextRecovery && idle <= ttl && !terminal {
@@ -287,7 +288,7 @@ func (m *NativeManager) expire(now time.Time) {
 					s.mu.Unlock()
 					continue
 				} else if s.events != nil || s.paused || s.closedPending {
-					m.rememberFailure(s, nativeError(409, code, message), "")
+					m.rememberFailure(s, nativeError(409, code, message), "", "")
 					if code == "native_terminal_tool_expired" {
 						slog.Info("[native] terminal tool receipt wait expired", "session", s.id, "wait_ms", idle.Milliseconds())
 					}
@@ -839,20 +840,23 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				}
 				if ne.Code == nativeRecoveryWebToolBlocked && !r.CloseAfterTurn && m.forkPolicy.enabled && m.forkPolicy.contextRecovery &&
 					!s.retriedRecoveryWebTool && out.toolResultAccepted {
-					if reason := s.prepareRecoveryAfterBlockedWebTool(ctx, out); reason == "" {
+					if reason := s.prepareRecoveryAfterBlockedWebTool(ctx, out, r.Observe); reason == "" {
 						failure.ContinuationPhase = nativeContinuationWebTool
 						original := out
 						original.Blocks = original.Blocks[:len(original.Blocks)-1]
-						resumed, ok := m.recoverQuotaContext(ctx, s, original, &failure, emit, r)
+						resumed, ok := m.resumeAfterBlockedWebTool(ctx, s, original, &failure, emit, r)
 						if ok {
 							out, err = resumed, nil
 							m.finishNativeTurn(ctx, s, false)
 							return
 						}
 						out.HandoffAttempts, out.HandoffMs = resumed.HandoffAttempts, resumed.HandoffMs
+						out.UpstreamQuotaObserved = resumed.UpstreamQuotaObserved
 					} else {
 						blockQuotaContext(&failure, r.Observe, reason)
 					}
+				} else if ne.Code == nativeRecoveryWebToolBlocked && s.retriedRecoveryWebTool {
+					blockQuotaContext(&failure, r.Observe, "web_tool_retry_exhausted")
 				}
 				m.retainQuotaRecovery(s, s.id, &failure, out.Blocks...)
 				err, out.StopReason = pauseNativeContinuation(&failure), nativeContinuationPausedStop
@@ -875,7 +879,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.saveCompleted(ctx, s)
 				return
 			}
-			m.rememberFailure(s, err, out.StopReason)
+			m.rememberFailure(s, err, out.StopReason, r.RequestID)
 			m.drop(s)
 		} else {
 			m.finishNativeTurn(ctx, s, r.CloseAfterTurn)
@@ -1320,7 +1324,7 @@ func sameJSON(a, b any) bool {
 }
 
 func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, error) {
-	if block.Type == "tool_use" {
+	if block.Type == "tool_use" || block.Type == "server_tool_use" {
 		block.ToolBlocked = true
 		out.Blocks = append(out.Blocks, block)
 	}
@@ -1336,7 +1340,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 			state.finish(&out.Blocks[index])
 		}
 		var failure *NativeError
-		if len(indexes) == 0 || !errors.As(err, &failure) || !failure.IsUpstreamQuota() {
+		if len(indexes) == 0 || !errors.As(err, &failure) || (!failure.IsUpstreamQuota() && failure.Code != nativeRecoveryWebToolBlocked) {
 			return
 		}
 		for _, index := range indexes {
@@ -1982,7 +1986,7 @@ func (m *NativeManager) CancelUndeliveredTool(owner, id, callID string) {
 	}
 	m.rememberFailure(s, closedToolStreamFailure(&NativeError{
 		Status: 409, Code: "native_tool_delivery_interrupted", Message: "The client connection closed during tool delivery",
-	}), "tool_use")
+	}), "tool_use", "")
 	m.drop(s)
 }
 

@@ -101,6 +101,13 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 	var context []string
 	var contextErr, resultErr error
 	contextBeforeLastResult, contextAtMessageEnd := 0, 0
+	addContext := func(text string) {
+		// A counter after a CLI receipt is transport metadata. Filter only
+		// whole user blocks here, never the contents of a tool result.
+		if text != "" && !(claudeCode && len(results) > 0 && service.IsClaudeCodeBudgetReminder(text)) {
+			context = append(context, text)
+		}
+	}
 	readContextBlock := func(kind string, raw json.RawMessage) {
 		if kind != "text" && kind != "input_text" {
 			contextErr = fmt.Errorf("media accompanying tool results must be inside the result or explicitly linked to its current tool call ID")
@@ -109,16 +116,14 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 		var text string
 		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
 			contextErr = fmt.Errorf("user text must be a string")
-		} else if text != "" {
-			context = append(context, text)
+		} else {
+			addContext(text)
 		}
 	}
 	readContext := func(raw json.RawMessage) {
 		var s string
 		if len(raw) > 0 && raw[0] != '[' && json.Unmarshal(raw, &s) == nil {
-			if s != "" {
-				context = append(context, s)
-			}
+			addContext(s)
 			return
 		}
 		var blocks []map[string]json.RawMessage

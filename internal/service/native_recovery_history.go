@@ -56,8 +56,6 @@ type nativeRecoveryCopy struct {
 // This runs after image extraction so inline media can match by content hash.
 func compactNativeRecoveryHistory(value any, system string) {
 	record, _ := value.(map[string]any)
-	messages, _ := record["messages"].([]any)
-	input, _ := record["input"].([]any)
 	task, _ := record["task"].(string)
 	inputs, results := map[string]nativeRecoveryCopy{}, map[string]nativeRecoveryCopy{}
 	verified, _ := record["verified_source_messages"].([]any)
@@ -89,7 +87,9 @@ func compactNativeRecoveryHistory(value any, system string) {
 		addNativeRecoveryCopy(results, receipt["tool_use_id"], nil, recoveryResultValue(receipt["content"]), "receipts")
 	}
 	cli := IsClaudeCodeInstructions(system)
-	for _, list := range [][]any{messages, input} {
+	for _, field := range []string{"messages", "input"} {
+		list, _ := record[field].([]any)
+		kept := list[:0]
 		for i, message := range list {
 			object, _ := message.(map[string]any)
 			if text, ok := object["content"].(string); ok && text != "" {
@@ -99,18 +99,18 @@ func compactNativeRecoveryHistory(value any, system string) {
 				case object["role"] == "user" && text == task:
 					setNativeRecoveryReference(object, "content", "recovery_content_from", "task")
 				case cli && i > 0 && object["role"] == "user" && strings.Contains(text, "<total_tokens>"):
-					// The Chat adapter can send the same counter after the tool
-					// and inside its receipt. Keep the verified heading once.
+					// Do not reintroduce CLI counters from the raw Chat history.
+					// Require the matching receipt and leave metadata-bearing
+					// messages, real reminders and user text intact.
 					prev, _ := list[i-1].(map[string]any)
 					id, _ := prev["tool_call_id"].(string)
-					parts, _ := results[id].value.([]any)
-					if prev["role"] == "tool" && results[id].section == "receipts" && len(parts) > 1 &&
-						recoveryResultValue(parts[:1]) == "User context:\n"+text+"\n\nTool output:" &&
-						nativeBudgetReminder.ReplaceAllString(text, "") == "" {
-						setNativeRecoveryReference(object, "content", "recovery_content_from", "preceding_tool_user_context")
+					if prev["role"] == "tool" && results[id].section == "receipts" &&
+						len(object) == 2 && IsClaudeCodeBudgetReminder(text) {
+						continue
 					}
 				}
 			}
+			kept = append(kept, message)
 			if object["role"] == "assistant" {
 				calls, _ := object["tool_calls"].([]any)
 				for _, item := range calls {
@@ -150,6 +150,9 @@ func compactNativeRecoveryHistory(value any, system string) {
 					}
 				}
 			}
+		}
+		if len(kept) != len(list) {
+			record[field] = kept
 		}
 	}
 }

@@ -248,8 +248,35 @@ func IsClaudeCodeInstructions(text string) bool {
 		strings.Contains(text, "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
 }
 
-var nativeBudgetMetadata = regexp.MustCompile(`^<total_tokens>[0-9]+ tokens left</total_tokens>$`)
 var nativeBudgetReminder = regexp.MustCompile(`(?m)^[\t ]*<system-reminder>[\t \r\n]*<total_tokens>[0-9]+ tokens left</total_tokens>[\t \r\n]*</system-reminder>[\t \r]*$`)
+
+func nativeBudgetMetadata(text string) bool {
+	n, ok := strings.CutPrefix(text, "<total_tokens>")
+	if !ok {
+		return false
+	}
+	n, ok = strings.CutSuffix(n, " tokens left</total_tokens>")
+	if !ok || n == "" {
+		return false
+	}
+	for i := range len(n) {
+		if n[i] < '0' || n[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Only a complete standalone CLI counter may be removed from a user block.
+// Mixed reminders can include directory changes or genuine instructions.
+func IsClaudeCodeBudgetReminder(text string) bool {
+	body, ok := strings.CutPrefix(strings.TrimSpace(text), "<system-reminder>")
+	if !ok {
+		return false
+	}
+	body, ok = strings.CutSuffix(body, "</system-reminder>")
+	return ok && nativeBudgetMetadata(strings.TrimSpace(body))
+}
 
 // Claude Code's counters are request metadata, including when they follow a
 // tool result. Leave all other instruction lines intact.
@@ -265,7 +292,7 @@ func NativeSystemInstructions(text string, claudeCode bool) string {
 	kept := lines[:0]
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "x-anthropic-billing-header:") || (claudeCode && nativeBudgetMetadata.MatchString(trimmed)) {
+		if strings.HasPrefix(trimmed, "x-anthropic-billing-header:") || (claudeCode && nativeBudgetMetadata(trimmed)) {
 			continue
 		}
 		kept = append(kept, line)

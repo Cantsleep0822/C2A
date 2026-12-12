@@ -88,13 +88,14 @@ func closedToolStreamFailure(ne *NativeError) *NativeError {
 
 // Keep only bounded diagnostic tombstones, never streams, credentials, tool
 // content or replayable work. A retry must not execute the same tool twice.
-func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason string) {
+func (m *NativeManager) rememberFailure(s *nativeSession, err error, stopReason, requestID string) {
 	var ne *NativeError
 	if !errors.As(err, &ne) {
 		return
 	}
 	failure := nativeFailure{
-		code: ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
+		requestID: requestID,
+		code:      ne.Code[:min(len(ne.Code), 128)], message: ne.Message[:min(len(ne.Message), 2048)], expires: time.Now().Add(nativeFailureTTL),
 		causeCode: ne.CauseCode, causeStatus: ne.CauseStatus, quotaPhase: ne.QuotaPhase, quotaRetryAt: ne.QuotaRetryAt, quotaPaused: ne.QuotaPaused,
 		continuationPaused: ne.ContinuationPaused, continuationPhase: ne.ContinuationPhase,
 		recoveryBlockedReason: ne.RecoveryBlockedReason,
@@ -138,7 +139,7 @@ func (m *NativeManager) previousFailure(owner, kind, id string, result bool) err
 			Status: f.resultStatus, Code: f.code, Message: f.message, NoRetry: true, previousTurn: f.turn,
 			CauseCode: f.causeCode, CauseStatus: f.causeStatus, QuotaPhase: f.quotaPhase, QuotaRetryAt: f.quotaRetryAt, QuotaPaused: f.quotaPaused,
 			ContinuationPaused: f.continuationPaused, ContinuationPhase: f.continuationPhase,
-			RecoveryBlockedReason: f.recoveryBlockedReason, PreviousFailure: true,
+			RecoveryBlockedReason: f.recoveryBlockedReason, PreviousFailure: true, OriginalRequestID: f.requestID,
 		}
 	}
 	message := "The previous native turn failed before saving a resumable point after " + f.code + ": " + f.message + ". Start a new conversation."

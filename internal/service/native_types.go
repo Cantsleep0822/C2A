@@ -19,6 +19,7 @@ type NativeRequest struct {
 	// Immutable ingress JSON is retained by reference for failure evidence.
 	// Recovery may read the conversation fields through a scoped tool result.
 	OriginalRequest                                 json.RawMessage               `json:"-"`
+	RequestID                                       string                        `json:"-"`
 	Observe                                         NativeObserver                `json:"-"`
 	OutputLimit                                     *repository.NativeOutputLimit `json:"-"`
 	Thinking                                        ThinkingOptions
@@ -231,6 +232,7 @@ func (turn NativeTurn) PlainCompletion() bool {
 }
 
 type NativeError struct {
+	OriginalRequestID     string
 	RecoveryBlockedReason string
 	PreviousFailure       bool
 	Status                int

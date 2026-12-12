@@ -48,6 +48,10 @@ func nativeAPIError(c *gin.Context, err error) {
 	var details map[string]int
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
+		if ne.PreviousFailure && ne.OriginalRequestID != "" {
+			c.Set("native_original_request_id", ne.OriginalRequestID)
+			c.Header("X-Native-Original-Request-ID", ne.OriginalRequestID)
+		}
 		status, code, message = nativeHTTPStatus(ne), ne.Code, ne.Message
 		typ, retryAfter, details = ne.APIType(), ne.RetryAfter, ne.Details
 	}
@@ -87,6 +91,9 @@ func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
 	}
 	if ne.PreviousFailure {
 		payload["previous_failure"] = true
+		if ne.OriginalRequestID != "" {
+			payload["original_request_id"] = ne.OriginalRequestID
+		}
 	}
 	if ne.IsPaused() {
 		payload["continuation_status"] = "paused"
@@ -181,6 +188,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var usage repository.TextUsage
 	usageComputed := false
 	r, err := prepareNative(c, raw, body, endpoint, model, input)
+	r.RequestID = c.GetString("request_id")
 	r.Observe = timing.trace.observe
 	var outputSchema *jsonschema.Schema
 	if err == nil {
@@ -555,7 +563,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	diagnostics.Effort, diagnostics.EffortField = r.Thinking.Effort, r.Thinking.EffortField
 	diagnostics.OutputLimit = r.OutputLimit
 	diagnostics.FirstClientMs = timing.firstClient
-	diagnostics.BufferedOutput = stream && (diagnostics.BufferedToolOutput || out.ContinuationMode == service.NativeQuotaContextMode ||
+	diagnostics.BufferedOutput = stream && (diagnostics.BufferedToolOutput || out.ContinuationMode == service.NativeQuotaContextMode || out.ContinuationMode == service.NativeWebToolResumeMode ||
 		out.ContinuationMode == "native_fork" || c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
 	diagnostics.ReportedUsage = reportedNativeUsage(out.Usage)
 	if err == nil && out.StopReason == "tool_use" && out.TerminalTool != "" {
@@ -591,6 +599,9 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
 			diagnostics.PreviousFailure = ne.PreviousFailure
+			if ne.PreviousFailure && ne.OriginalRequestID != "" {
+				entry.OriginalRequestID = ne.OriginalRequestID
+			}
 			if ne.RecoveryBlockedReason != "" {
 				diagnostics.RecoveryBlockedReason = ne.RecoveryBlockedReason
 			}
@@ -628,7 +639,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 			blocks = append(blocks, notice)
 		}
 		for _, block := range out.Blocks {
-			if block.Type == "tool_use" {
+			if block.Type == "tool_use" || block.ToolBlocked {
 				delivery := "observed"
 				if block.ToolBlocked {
 					delivery = "blocked"

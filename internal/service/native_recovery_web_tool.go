@@ -1,113 +1,284 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
+
+	"claude2api/internal/repository"
 )
 
-const nativeRecoveryWebToolBlocked = "native_recovery_web_tool_blocked"
+const (
+	nativeRecoveryWebToolBlocked = "native_recovery_web_tool_blocked"
+	NativeWebToolResumeMode      = "same_conversation"
+	webToolSnapshotPending       = "web_tool_snapshot_pending"
+	webToolStopPending           = "web_tool_stop_pending"
+)
+
+func (s *nativeSession) stopBlockedWebTool(ctx context.Context) bool {
+	aborter, ok := s.backend.(nativeCompletionAborter)
+	if !ok {
+		return false
+	}
+	preserveNativeSource(s.backend)
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := aborter.Abort(probe)
+	s.closeStream()
+	return err == nil
+}
 
 // Continue once if the scoped stop left the last accepted client receipt
 // intact and the source contains no web action or extra answer after it.
-func (s *nativeSession) prepareRecoveryAfterBlockedWebTool(ctx context.Context, out NativeTurn) string {
-	aborter, canStop := s.backend.(nativeCompletionAborter)
-	if !canStop || !s.parentKnown || s.quotaContextReader != nil || len(s.pending) != 0 ||
+func (s *nativeSession) prepareRecoveryAfterBlockedWebTool(ctx context.Context, out NativeTurn, observe NativeObserver) string {
+	if !s.parentKnown || s.parent == "" || s.quotaContextReader != nil || len(s.pending) != 0 ||
 		len(s.serverPending) != 0 || len(s.receipts) == 0 || len(out.Blocks) == 0 ||
+		s.receiptsTruncated || s.retriedRecoveryWebTool ||
 		nativeHasContainer(s.metadata["container"]) {
 		return "web_tool_execution_unverified"
 	}
 	blocked := out.Blocks[len(out.Blocks)-1]
+	for _, i := range out.unfinishedOutput {
+		if i < 0 || i >= len(out.Blocks)-1 || out.Blocks[i].Type != "text" || out.Blocks[i].WebInternal {
+			return "unfinished_tool_output"
+		}
+	}
 	receipt := s.receipts[len(s.receipts)-1]
 	delivery := receipt.Source
 	if receipt.Candidate != nil {
 		delivery = *receipt.Candidate
 	}
-	if !blocked.ToolBlocked || blocked.ID == "" || receipt.ID != s.lastClientCall || receipt.ToolCall == nil ||
-		receipt.ToolCall.Type != "tool_use" || delivery.Delivery != nativeReceiptAccepted ||
+	if !blocked.ToolBlocked || blocked.ID == "" || receipt.ID == "" || receipt.ID != s.lastClientCall || receipt.ToolCall == nil ||
+		receipt.ToolCall.Type != "tool_use" || receipt.ToolCall.ID != receipt.ID || delivery.Delivery != nativeReceiptAccepted ||
 		delivery.Account != s.account || delivery.ConversationID != s.conversationID() {
 		return "web_tool_execution_unverified"
 	}
-	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	preserveNativeSource(s.backend)
-	if err := aborter.Abort(probe); err != nil {
+	if !s.stopBlockedWebTool(ctx) {
 		return "source_stop_unconfirmed"
 	}
-	s.closeStream()
+	text := visibleResumeText(out.Blocks[:len(out.Blocks)-1])
+	var lastPending string
+	reader, _ := s.backend.(nativeRecoveryImageReader)
+	reason := s.waitForStoppedSnapshot(ctx, func(probe context.Context, snapshot *nativeForkSnapshot) (string, bool) {
+		reason := verifyBlockedWebToolSnapshot(probe, snapshot, s.parent, receipt, blocked.ID, text, reader)
+		pending := reason == webToolSnapshotPending || reason == webToolStopPending
+		if pending && reason != lastPending {
+			observe.record(NativeObservation{Stage: reason})
+			lastPending = reason
+		}
+		return reason, pending
+	})
+	if reason != "" {
+		return reason
+	}
+	s.retriedRecoveryWebTool = true
+	if s.contextToolIDs == nil {
+		s.contextToolIDs = map[string]struct{}{}
+	}
+	s.contextToolIDs[blocked.ID] = struct{}{}
+	observe.record(NativeObservation{Stage: "web_tool_stop_verified"})
+	return ""
+}
+
+// The accepted receipt and visible text are already in this conversation.
+// Reopen at the verified, stopped assistant once, without replaying a receipt,
+// re-uploading the recovery record or reserving a second completion slot.
+func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *nativeSession, original NativeTurn, cause *NativeError, emit func(NativeEvent), r NativeRequest) (NativeTurn, bool) {
+	fail := func(reason string) (NativeTurn, bool) {
+		blockQuotaContext(cause, r.Observe, reason)
+		return original, false
+	}
+	if ctx.Err() != nil {
+		return fail("request_cancelled")
+	}
+	select {
+	case <-m.stop:
+		return fail("manager_stopped")
+	default:
+	}
+	if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
+		return m.recoverQuotaContext(ctx, s, original, cause, emit, r)
+	}
+	history := quotaContextToolHistory(s)
+	if history.unavailable {
+		return fail("tool_history_unavailable")
+	}
+	// Continue suppresses duplicate system text on the retained branch. Only
+	// the client's own tools are eligible, never the private record reader.
+	request := NativeRequest{
+		Owner: s.owner, Model: s.model, Thinking: s.thinking, Continue: true, Observe: r.Observe,
+		Text: "Continue after the last client result and text above. Do not repeat completed actions or prior output. Use only registered client tools for the workspace.",
+	}
+	for _, tool := range s.tools {
+		if quotaContextClientTool(s, tool) {
+			request.Tools = append(request.Tools, tool)
+			if tool["name"] == "Bash" {
+				request.Text += " Use Bash for shell commands."
+			}
+		}
+	}
+	if len(request.Tools) == 0 {
+		return fail("required_tools_unavailable")
+	}
+	parent := s.parent
+	r.Observe.record(NativeObservation{Stage: "web_tool_resume_opening"})
+	if emit != nil {
+		emit(NativeEvent{Type: "handoff_progress", SessionID: s.id, ContinuationMode: NativeWebToolResumeMode,
+			Handoff: NativeHandoffProgress{Stage: "web_tool_resume_opening", Attempt: 1}})
+	}
+	probe, cancel := context.WithTimeout(ctx, m.forkPolicy.budget)
+	err := m.openNativeCandidate(probe, s, parent, request)
+	cancel()
+	if err != nil {
+		var ne *NativeError
+		// An ambiguous POST may already have started a generation. Only an
+		// explicit pre-generation rejection permits the existing evidence path.
+		if errors.As(err, &ne) && !ne.NoRetry && ctx.Err() == nil && (ne.IsUpstreamQuota() ||
+			ne.Code == "native_upstream_rejected" && (ne.Status == http.StatusBadRequest || ne.Status == http.StatusNotFound)) {
+			s.opening = false
+			s.closeStream()
+			if ne.IsUpstreamQuota() {
+				original.UpstreamQuotaObserved = true
+				m.cooldownAfter(s, ne)
+			}
+			r.Observe.record(NativeObservation{Stage: "web_tool_resume_rejected", Status: ne.Status})
+			return m.recoverQuotaContext(ctx, s, original, cause, emit, r)
+		}
+		return fail("web_tool_resume_unconfirmed")
+	}
+	s.closedBlocks = map[int]string{}
+	s.pendingForkTools = history
+	next, err := m.readTurn(ctx, s, NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID()}, nil, false, r.Observe)
+	if err != nil {
+		var ne *NativeError
+		if errors.As(err, &ne) {
+			if ne.Code == nativeRecoveryWebToolBlocked {
+				// Stop a second selection immediately, before saving diagnostics.
+				// This logical turn has already spent its single correction.
+				if !s.stopBlockedWebTool(ctx) {
+					return fail("source_stop_unconfirmed")
+				}
+				return fail("web_tool_retry_exhausted")
+			}
+			if ne.IsUpstreamQuota() {
+				original.UpstreamQuotaObserved = true
+				m.cooldownAfter(s, ne)
+			}
+			return fail(ne.Code)
+		}
+		return fail("web_tool_resume_unconfirmed")
+	}
+	if ctx.Err() != nil || !s.parentKnown || s.parent == parent || nativeHasContainer(next.Metadata["container"]) ||
+		(next.StopReason != "end_turn" && next.StopReason != "tool_use") {
+		return fail("web_tool_resume_unconfirmed")
+	}
+	overlap := repeatedResumePrefix(visibleResumeText(original.Blocks), next.Blocks)
+	answers, err := nativeContinuationAnswer(next.Blocks, overlap)
+	if err != nil {
+		return fail("web_tool_resume_unconfirmed")
+	}
+	next.Blocks = append(slices.Clone(original.Blocks), answers...)
+	next.ContinuationMode, next.ContinuationPhase = NativeWebToolResumeMode, nativeContinuationWebTool
+	next.toolResultAccepted = true
+	r.Observe.record(NativeObservation{Stage: "web_tool_resumed"})
+	emitNativeQuotaContext(next, original, emit)
+	return next, true
+}
+
+func visibleResumeText(blocks []NativeBlock) string {
+	if len(blocks) == 1 && blocks[0].Type == "text" && !blocks[0].WebInternal {
+		return blocks[0].Text
+	}
 	var text strings.Builder
-	for _, block := range out.Blocks[:len(out.Blocks)-1] {
+	for _, block := range blocks {
 		if block.Type == "text" && !block.WebInternal {
 			text.WriteString(block.Text)
 		}
 	}
-	for attempt := 0; ; attempt++ {
-		snapshot, err := readNativeRecoverySnapshot(probe, s)
-		if err != nil {
-			return err.Error()
-		}
-		reason := verifyBlockedWebToolSnapshot(snapshot, s.parent, receipt, blocked.ID, text.String())
-		if reason == "" {
-			s.retriedRecoveryWebTool = true
-			if s.contextToolIDs == nil {
-				s.contextToolIDs = map[string]struct{}{}
-			}
-			s.contextToolIDs[blocked.ID] = struct{}{}
-			return ""
-		}
-		if reason != "web_tool_stop_pending" || attempt == 2 {
-			return reason
-		}
-		select {
-		case <-probe.Done():
-			return "source_stop_unconfirmed"
-		case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
-		}
-	}
+	return text.String()
 }
 
-func verifyBlockedWebToolSnapshot(snapshot *nativeForkSnapshot, parent string, receipt nativeRecoveryReceipt, blockedID, text string) string {
+// A new generation can echo the interrupted sentence across several blocks.
+// Require a complete byte match without allocating a copy of the new output.
+func repeatedResumePrefix(text string, blocks []NativeBlock) string {
+	rest := text
+	for _, b := range blocks {
+		if b.Type != "text" || b.WebInternal {
+			continue
+		}
+		n := min(len(rest), len(b.Text))
+		if rest[:n] != b.Text[:n] {
+			break
+		}
+		rest = rest[n:]
+		if rest == "" {
+			return text
+		}
+	}
+	return ""
+}
+
+func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeForkSnapshot, parent string, receipt nativeRecoveryReceipt, blockedID, text string, reader nativeRecoveryImageReader) string {
 	if snapshot.Upgraded || nativeHasContainer(snapshot.Project) && string(snapshot.Project) != `""` {
 		return "source_state_not_portable"
 	}
 	branch, err := nativeForkBranch(snapshot, parent)
 	if err != nil {
+		// The first read can still contain just the recovery opener. Once
+		// the selected assistant exists, a broken chain is never transient.
+		if len(snapshot.Messages) == 0 || onlyRecoveryHuman(snapshot, parent) {
+			return webToolSnapshotPending
+		}
 		return "source_history_incomplete"
 	}
 	last := branch[len(branch)-1]
 	var sender, stop string
+	var truncated bool
 	_ = json.Unmarshal(last.Fields["sender"], &sender)
 	_ = json.Unmarshal(last.Fields["stop_reason"], &stop)
+	if sender != "assistant" || len(branch) < 2 || len(branch) != len(snapshot.Messages) ||
+		(last.Fields["truncated"] != nil && (json.Unmarshal(last.Fields["truncated"], &truncated) != nil || truncated)) {
+		return "source_history_incomplete"
+	}
+	if stop == "" && len(last.Fields["content"]) == 0 {
+		return webToolSnapshotPending
+	}
 	var blocks []NativeBlock
-	if sender != "assistant" || json.Unmarshal(last.Fields["content"], &blocks) != nil {
+	if json.Unmarshal(last.Fields["content"], &blocks) != nil {
 		return "source_history_incomplete"
 	}
 	call := *receipt.ToolCall
+	var result NativeBlock
 	sawCall, sawResult := false, false
 	for _, block := range blocks {
 		switch {
-		case block.ID == blockedID || block.Field("tool_use_id") == blockedID:
+		case block.ID == blockedID || block.Field("tool_use_id") == blockedID ||
+			block.Type == "server_tool_use" || block.Field("tool_origin") == "first_party":
 			return "web_tool_execution_unverified"
 		case block.ID == call.ID:
-			if sawCall || block.Type != call.Type || block.Name != call.Name ||
-				block.Field("tool_origin") == "first_party" || !sameNativeRawJSON(block.Input, call.Input) {
+			if sawCall || nativeWebIncomplete(block) || block.Type != call.Type || block.Name != call.Name ||
+				!sameNativeRawJSON(block.Input, call.Input) {
 				return "web_tool_execution_unverified"
 			}
 			sawCall = true
 		case block.Field("tool_use_id") == call.ID:
-			isError, _ := block.Field("is_error").(bool)
-			if !sawCall || sawResult || block.Type != "tool_result" || block.Field("tool_origin") == "first_party" ||
-				(block.Name != "" && block.Name != call.Name) || isError != receipt.IsError ||
-				len(block.Extra["content"]) == 0 || nativeWebIncomplete(block) || nativeClientToolTimedOut(call, block) {
+			isError, valid := block.Field("is_error").(bool)
+			if !sawCall || sawResult || block.Type != "tool_result" ||
+				(block.Name != "" && block.Name != call.Name) || !valid || isError != receipt.IsError ||
+				nativeWebIncomplete(block) || nativeClientToolTimedOut(call, block) {
 				return "web_tool_execution_unverified"
 			}
-			sawResult = true
+			result, sawResult = block, true
 		case sawCall:
 			switch block.Type {
 			case "thinking", "redacted_thinking":
 			case "text":
-				if !sawResult || !strings.HasPrefix(text, block.Text) {
+				if !sawResult || nativeWebIncomplete(block) || !strings.HasPrefix(text, block.Text) {
 					return "web_tool_execution_unverified"
 				}
 				text = text[len(block.Text):]
@@ -116,15 +287,65 @@ func verifyBlockedWebToolSnapshot(snapshot *nativeForkSnapshot, parent string, r
 			}
 		}
 	}
+	if (stop == "" || stop == "tool_use" || stop == "pause_turn") && (len(blocks) == 0 || sawCall) {
+		return webToolStopPending
+	}
 	if !sawResult || text != "" {
 		return "web_tool_execution_unverified"
 	}
-	switch stop {
-	case "user_canceled":
-		return ""
-	case "", "tool_use", "pause_turn":
-		return "web_tool_stop_pending"
-	default:
+	if stop != "user_canceled" {
 		return "source_stop_unconfirmed"
 	}
+	if !matchesStoppedReceipt(ctx, result, receipt, reader) {
+		return "web_tool_receipt_mismatch"
+	}
+	return ""
+}
+
+func onlyRecoveryHuman(snapshot *nativeForkSnapshot, parent string) bool {
+	if len(snapshot.Messages) != 1 {
+		return false
+	}
+	var head struct {
+		ID     string `json:"uuid"`
+		Parent string `json:"parent_message_uuid"`
+		Sender string `json:"sender"`
+	}
+	return json.Unmarshal(snapshot.Messages[0], &head) == nil && head.Sender == "human" &&
+		(snapshot.Leaf == "" || snapshot.Leaf == parent || snapshot.Leaf == head.ID) &&
+		head.ID != "" && head.ID != parent && (head.Parent == "" || head.Parent == "00000000-0000-4000-8000-000000000000")
+}
+
+// Compare the exact submitted receipt, including any user context. The web
+// transport also accepts a plain string as a single text block.
+func matchesStoppedReceipt(ctx context.Context, block NativeBlock, receipt nativeRecoveryReceipt, reader nativeRecoveryImageReader) bool {
+	got := block.Extra["content"]
+	if len(got) == 0 || string(got) == "null" || receipt.Content == nil {
+		return false
+	}
+	want, err := json.Marshal(webNativeResultContent(receipt.Content))
+	if err != nil {
+		return false
+	}
+	if got[0] == '"' {
+		var text string
+		if json.Unmarshal(got, &text) != nil {
+			return false
+		}
+		got, _ = json.Marshal(webNativeResultContent(text))
+	}
+	if sameNativeRawJSON(got, want) {
+		return true
+	}
+	// A saved image may have been replaced by a file reference. Only read
+	// it for an otherwise verified terminal snapshot and compare the bytes.
+	if reader == nil || !bytes.Contains(got, []byte(`"file_uuid"`)) || !bytes.Contains(want, []byte(`"image"`)) {
+		return false
+	}
+	media := nativeSourceMedia{reader: reader}
+	if media.result(ctx, &block) != nil {
+		return false
+	}
+	resolved, err := json.Marshal(webNativeResultContent(block.Field("content")))
+	return err == nil && sameNativeRawJSON(resolved, want)
 }

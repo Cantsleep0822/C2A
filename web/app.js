@@ -1027,6 +1027,7 @@ function fmtLogDuration(ms) {
 }
 
 const handoffStageTitles = {
+  web_tool_resume_opening: "等待原会话返回可验证的新内容",
   opening: "正在连接接手账号",
   reading_record: "等待接手账号读取恢复记录",
   submitting_record: "正在提交恢复记录分页",
@@ -1044,6 +1045,7 @@ const logRequestKinds = {
 };
 
 const logContinuationModes = {
+  same_conversation: "原网页会话内续接",
   tool_evidence: "证据续接 · 新网页会话",
   native_fork: "上游原生历史分支",
   native_pending_fork: "上游原生待回执分支",
@@ -1066,6 +1068,12 @@ const logTimelineStages = {
   recovery_pool_unavailable: "当前没有可接手的候选账号",
   recovery_attempts_exhausted: "本次换号已达到候选尝试上限",
   recovery_web_tool_blocked: "续接流选中了未注册的网页工具",
+  web_tool_snapshot_pending: "停止请求已确认，等待原助手消息保存",
+  web_tool_stop_pending: "原助手消息已保存，等待停止状态更新",
+  web_tool_stop_verified: "已核实原生成停止、工具回执和已发送正文",
+  web_tool_resume_opening: "从已核实的位置续接原网页会话",
+  web_tool_resume_rejected: "上游拒绝在原会话续接，转入证据核验",
+  web_tool_resumed: "原会话已续接并验证新增内容",
   unavailable_tool_corrected: "已回报不可用工具，请求上游纠正",
   duplicate_tool_not_executed: "已向上游报告重复动作未执行",
   pending_read_response_replayed: "已补发尚待回执的原读取工具响应",
@@ -1094,8 +1102,15 @@ const logRecoveryReasons = {
   recovery_disabled: "部署配置未启用证据续接",
   request_cancelled: "请求已取消或超时",
   source_stop_unconfirmed: "无法确认原上游生成已停止",
-  web_tool_stop_pending: "已收到停止回执，等待会话记录更新",
+  web_tool_snapshot_pending: "复查结束时仍未读到原助手消息",
+  web_tool_stop_pending: "复查结束时仍未确认原生成停止",
+  web_tool_resume_unconfirmed: "未能确认原会话生成了可安全交付的新内容",
+  web_tool_retry_exhausted: "原会话已纠正过一次，再次选中网页工具",
+  native_recovery_web_tool_blocked: "原会话续接时再次选中未注册的网页工具",
+  native_fork_tool_replay_blocked: "续接时拦截了已交付过的工具动作",
+  native_fork_tool_history_unavailable: "无法核实续接后的工具是否重复",
   web_tool_execution_unverified: "无法确认网页工具未执行或原回执尾部未改变",
+  web_tool_receipt_mismatch: "已保存的工具结果与已提交回执不一致或无法完整核实",
   receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
   receipts_unavailable: "缺少已确认的工具回执",
   client_tool_pending: "仍有客户端工具等待回执",
@@ -1155,7 +1170,7 @@ const logRecoveryReasons = {
 
 function logBufferedOutput(log) {
   return log.stream && (log.native_diagnostics?.buffered_output ||
-    log.continuation_mode === "tool_evidence" || log.continuation_mode === "native_fork");
+    log.continuation_mode === "tool_evidence" || log.continuation_mode === "native_fork" || log.continuation_mode === "same_conversation");
 }
 
 function logNativeDetails(log) {
@@ -1220,7 +1235,7 @@ async function loadLiveLogs(generation) {
         <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
-          ${s.handoff ? `<span>候选 ${Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
+          ${s.handoff ? `<span>${s.handoff.stage === "web_tool_resume_opening" ? "原会话" : "候选 " + Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
           ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于请求开始后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
         </div>
@@ -1374,17 +1389,18 @@ function logOutcome(log) {
   if (log.success && log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_transferred")) {
     return "工具响应已转交";
   }
+  if (!log.success && log.native_diagnostics?.previous_failure) {
+    if (log.continuation_phase === "after_tool_timeout") return "沿用工具超时暂停";
+    if (log.quota_phase) return "沿用额度暂停";
+    if (log.continuation_status === "paused") return "沿用续接暂停";
+    return "沿用原请求失败";
+  }
   if (log.original_request_id) {
     if (log.success) return log.native_diagnostics?.timeline?.some(entry => entry.stage === "pending_tool_response_delivered") ? "回退已交付工具" : "已补发原响应";
-    if (log.native_diagnostics?.previous_failure) {
-      if (log.continuation_phase === "after_tool_timeout") return "沿用工具超时暂停";
-      if (log.quota_phase) return "沿用额度暂停";
-      if (log.continuation_status === "paused") return "沿用续接暂停";
-      return "沿用原请求失败";
-    }
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
   if (log.continuation_status === "paused") {
+    if (log.cause_code === "native_recovery_web_tool_blocked") return "网页工具续接暂停";
     if (log.continuation_phase === "after_output_limit") return "输出上限续接暂停";
     if (log.continuation_phase === "after_tool_timeout") return "工具超时续接暂停";
     if (log.continuation_phase) return "接手后暂停";
@@ -1393,7 +1409,11 @@ function logOutcome(log) {
   }
   if (!log.success) return "失败";
   if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";
-  if (log.continuation_status === "resumed") return log.stop_reason === "tool_use" ? "换号后返回工具调用" : "换号续接";
+  if (log.continuation_status === "resumed") {
+    const local = log.continuation_mode === "same_conversation";
+    if (log.stop_reason === "tool_use") return local ? "原会话续接后返回工具调用" : "换号后返回工具调用";
+    return local ? "原会话续接" : "换号续接";
+  }
   if (log.native_diagnostics?.terminal_tool) return "已交付终止型工具";
   return log.stop_reason === "tool_use" ? "返回工具调用" : "成功";
 }
@@ -1448,7 +1468,7 @@ function renderLogResponse(log) {
       const callViews = calls.map((b) => {
         const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
         const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;
-        const title = b.type === "tool_use" ? deliveryTitles[delivery] : "服务端工具调用";
+        const title = b.type === "tool_use" || delivery === "blocked" ? deliveryTitles[delivery] : "服务端工具调用";
         return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
       }).join("");
       const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;

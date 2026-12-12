@@ -60,7 +60,7 @@ func (m *NativeManager) PauseRejectedResults(r NativeRequest, cause *NativeError
 	// Persist the failed input and already accepted receipts before releasing
 	// the session. drop sends the bounded, completion-scoped stop request.
 	m.retainQuotaRecovery(s, s.id, failure)
-	m.rememberFailure(s, failure, out.StopReason)
+	m.rememberFailure(s, failure, out.StopReason, r.RequestID)
 	m.drop(s)
 	return out, failure
 }

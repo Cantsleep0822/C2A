@@ -15,6 +15,10 @@ type nativeSnapshotReader interface {
 }
 
 func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeForkSnapshot, error) {
+	return s.recoverySnapshot(ctx, false)
+}
+
+func (s *nativeSession) recoverySnapshot(ctx context.Context, waitingForStop bool) (*nativeForkSnapshot, error) {
 	reader, ok := s.backend.(nativeSnapshotReader)
 	if !ok || !s.parentKnown {
 		return nil, errors.New("source_snapshot_unavailable")
@@ -26,6 +30,12 @@ func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeF
 		return nil, errors.New("source_snapshot_unavailable")
 	}
 	if snapshot.Leaf != "" && snapshot.Leaf != s.parent {
+		// Some reads still select the only human message until the stopped
+		// assistant is stored. Neither verifier can accept this as a terminal
+		// snapshot. All other leaf changes remain fatal.
+		if waitingForStop && onlyRecoveryHuman(snapshot, s.parent) {
+			return snapshot, nil
+		}
 		return nil, errors.New("source_branch_advanced")
 	}
 	// Some snapshots omit the selected leaf. Never recover an old parent that
@@ -285,24 +295,40 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 // its terminal state. Re-read only while the exact same receiver is still
 // verifiably expired on the selected branch. Never resend the stop or receipt.
 func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock) ([]NativeBlock, string) {
-	// The stop response and the saved message are published separately. A
-	// fast mirror can exhaust three reads in well under a second. Space the
-	// remaining reads out only while publication is demonstrably pending.
+	var tail []NativeBlock
+	reason := s.waitForStoppedSnapshot(ctx, func(_ context.Context, snapshot *nativeForkSnapshot) (string, bool) {
+		var why string
+		tail, why = s.verifyToolTimeout(snapshot, call)
+		return why, why == nativeTimeoutSourceActive || why == nativeTimeoutSourceUnstored
+	})
+	return tail, reason
+}
+
+// A scoped stop can be acknowledged before the assistant is published.
+// Only the verifier can identify a pending state. Never repeat the stop,
+// the receipt, or a generation while waiting for the terminal snapshot.
+func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(context.Context, *nativeForkSnapshot) (string, bool)) string {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	delays := [...]time.Duration{150, 300, 600, 1200, 2400, 2000}
 	for attempt := 0; ; attempt++ {
-		snapshot, err := readNativeRecoverySnapshot(ctx, s)
-		if err != nil {
-			return nil, err.Error()
+		if ctx.Err() != nil {
+			return "source_stop_unconfirmed"
 		}
-		tail, reason := s.verifyToolTimeout(snapshot, call)
-		if (reason != nativeTimeoutSourceActive && reason != nativeTimeoutSourceUnstored) || attempt == len(delays) {
-			return tail, reason
+		snapshot, err := s.recoverySnapshot(ctx, true)
+		if err != nil {
+			return err.Error()
+		}
+		reason, pending := verify(ctx, snapshot)
+		if ctx.Err() != nil {
+			return "source_stop_unconfirmed"
+		}
+		if !pending || attempt == len(delays) {
+			return reason
 		}
 		select {
 		case <-ctx.Done():
-			return nil, "source_stop_unconfirmed"
+			return "source_stop_unconfirmed"
 		case <-time.After(delays[attempt] * time.Millisecond):
 		}
 	}

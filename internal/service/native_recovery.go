@@ -147,7 +147,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	if cause.ContinuationPhase != "" {
 		phase = cause.ContinuationPhase
 	}
-	if phase == nativeQuotaAfterToolResult {
+	if phase == nativeQuotaAfterToolResult || phase == nativeContinuationWebTool {
 		delivery = nativeReceiptAccepted
 	} else if phase == nativeQuotaDuringGeneration && len(s.receipts) == 0 {
 		delivery = "not_applicable"
