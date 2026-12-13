@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"claude2api/internal/config"
@@ -303,44 +302,25 @@ func nativeAccountSetupDenials(account repository.Account, now time.Time) map[na
 	return operations
 }
 
-type NativeAccountStatus struct {
-	Email             string `json:"email"`
-	Reason            string `json:"reason"`
-	Message           string `json:"message"`
-	ActiveCompletions int    `json:"active_completions"`
-	RetryAfter        int    `json:"retry_after,omitempty"`
-}
-
 type NativePoolStatus struct {
-	Sessions          int                   `json:"sessions"`
-	MaxSessions       int                   `json:"max_sessions"`
-	MaxPerAccount     int                   `json:"max_per_account"`
-	ActiveCompletions int                   `json:"active_completions"`
-	WaitingTools      int                   `json:"waiting_tools"`
-	WaitingReceipts   int                   `json:"waiting_receipts"`
-	StaleToolWaits    int                   `json:"stale_tool_waits"`
-	Accounts          []NativeAccountStatus `json:"accounts"`
+	Sessions          int `json:"sessions"`
+	MaxSessions       int `json:"max_sessions"`
+	MaxPerAccount     int `json:"max_per_account"`
+	ActiveCompletions int `json:"active_completions"`
+	WaitingTools      int `json:"waiting_tools"`
+	WaitingReceipts   int `json:"waiting_receipts"`
+	StaleToolWaits    int `json:"stale_tool_waits"`
 }
 
 // Status is for the authenticated admin only. No cookies, tool arguments or
 // credentials are returned, and busy sessions never block dashboard navigation.
-func (m *NativeManager) Status(accounts []repository.Account) NativePoolStatus {
+func (m *NativeManager) Status() NativePoolStatus {
 	now := time.Now()
 	m.expire(now)
 	m.mu.Lock()
-	out := NativePoolStatus{Sessions: len(m.sessions), MaxSessions: m.maxSessions, MaxPerAccount: m.maxPerAccount, Accounts: []NativeAccountStatus{}}
+	out := NativePoolStatus{Sessions: len(m.sessions), MaxSessions: m.maxSessions, MaxPerAccount: m.maxPerAccount}
 	for _, n := range m.busy {
 		out.ActiveCompletions += n
-	}
-	labels := map[string]string{"ready": "可用", "unusable": "缺少凭据或记录为失效，请刷新", "models_unknown": "模型记录未同步，请刷新", "quota": "额度或速率限制，已暂停相关模型调度", "cooldown": "上游错误后的短暂冷却", "busy": "并发名额已占满"}
-	for _, a := range accounts {
-		reason, until := m.accountReason(a, "", now)
-		row := NativeAccountStatus{Email: a.Email, Reason: reason, Message: labels[reason], ActiveCompletions: m.busy[a.Email]}
-		if !until.IsZero() {
-			row.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
-			row.Message += fmt.Sprintf("，约 %d 秒后重试", row.RetryAfter)
-		}
-		out.Accounts = append(out.Accounts, row)
 	}
 	sessions := make([]*nativeSession, 0, len(m.sessions))
 	for _, s := range m.sessions {

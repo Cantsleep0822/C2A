@@ -196,6 +196,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var usage repository.TextUsage
 	usageComputed := false
 	r, err := prepareNative(c, raw, body, endpoint, model, input)
+	timing.trace.details.Effort = r.Thinking.Effort
 	r.RequestID = c.GetString("request_id")
 	r.Observe = timing.trace.observe
 	var outputSchema *jsonschema.Schema

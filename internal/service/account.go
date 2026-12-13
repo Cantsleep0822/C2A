@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,10 +17,13 @@ import (
 
 // PublicAccount 是前端账号视图。
 type PublicAccount struct {
+	ID                 uint                           `json:"id"`
+	Disabled           bool                           `json:"disabled"`
 	Email              string                         `json:"email"`
 	OrgUUID            string                         `json:"org_uuid"`
 	Status             string                         `json:"status,omitempty"`
 	CredentialStatus   string                         `json:"credential_status,omitempty"`
+	StatusReason       string                         `json:"status_reason,omitempty"`
 	SubscriptionPlan   string                         `json:"subscription_plan"`
 	CreatedAt          time.Time                      `json:"created_at"`
 	UpdatedAt          time.Time                      `json:"updated_at"`
@@ -44,8 +49,7 @@ const (
 )
 
 func AccountUsable(account *repository.Account) bool {
-	return SessionKey(account) != "" && account.Status != "expired" &&
-		account.Status != accountOrganizationUnavailable && account.Status != accountIdentityMismatch
+	return account != nil && !account.Disabled && account.Status == "active" && SessionKey(account) != ""
 }
 
 func IsRejectedAccountSession(err error) bool {
@@ -64,6 +68,35 @@ func accountStatusFromCheck(reason string) string {
 	default:
 		return ""
 	}
+}
+
+// Store a bounded diagnosis only. Never persist a raw upstream response or URL.
+func accountLookupReason(err error) string {
+	var failure *NativeError
+	var network net.Error
+	var syntax *json.SyntaxError
+	var shape *json.UnmarshalTypeError
+	switch {
+	case err == nil:
+		return "missing_identity"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &failure):
+		if failure.Code == "upstream_redirect" {
+			return "redirect"
+		}
+		if failure.Status >= 400 && failure.Status <= 599 {
+			return "http_" + strconv.Itoa(failure.Status)
+		}
+	case errors.As(err, &syntax), errors.As(err, &shape):
+		return "invalid_response"
+	case errors.As(err, &network):
+		if network.Timeout() {
+			return "timeout"
+		}
+		return "connection_failed"
+	}
+	return "lookup_failed"
 }
 
 func AccountByEmail(email string) *repository.Account {
@@ -103,7 +136,9 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 func (q *accountQuotaTracker) publicView(account *repository.Account, now time.Time) *PublicAccount {
 	limits := q.limits(*account, "", now)
 	status := account.Status
-	if AccountUsable(account) && len(limits) > 0 {
+	if account.Disabled {
+		status = "disabled"
+	} else if AccountUsable(account) && len(limits) > 0 {
 		status = "limited"
 	}
 	usage, usageAt := account.Usage, account.UsageUpdatedAt
@@ -114,10 +149,13 @@ func (q *accountQuotaTracker) publicView(account *repository.Account, now time.T
 	}
 	q.mu.RUnlock()
 	return &PublicAccount{
+		ID:               account.ID,
+		Disabled:         account.Disabled,
 		Email:            account.Email,
 		OrgUUID:          account.OrgUUID,
 		Status:           status,
 		CredentialStatus: account.Status,
+		StatusReason:     account.StatusReason,
 		SubscriptionPlan: account.SubscriptionPlan,
 		CreatedAt:        account.CreatedAt,
 		UpdatedAt:        account.UpdatedAt,
@@ -149,46 +187,60 @@ func StartAccountStatusMonitor() {
 	}()
 }
 
-func RefreshAccount(email string) (*repository.Account, bool) {
-	account := repository.AccountByEmail(email)
-	sessionKey := SessionKey(account)
-	if sessionKey == "" {
-		return nil, false
+func RefreshAccount(email string) (*repository.Account, bool, error) {
+	account, err := repository.AccountByEmailContext(context.Background(), email)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil
+	}
+	if err != nil || account.Disabled {
+		return account, false, err
+	}
+	if SessionKey(account) == "" {
+		return nil, false, nil
 	}
 
-	client := NewClaudeAI(sessionKey, config.Get().Proxy, email)
+	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, email)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	defer client.client.CloseIdleConnections()
 	client.requestContext = ctx
-	observed, err := client.lookupAccount(ctx)
-	check := nativeSetupAccountCheck(*account, account.OrgUUID, observed, err)
-	if status := accountStatusFromCheck(check); status != "" {
-		remove := status == "expired" && config.Get().RemoveInvalidAccount
-		saved := repository.SaveAccountValidation(ctx, *account, repository.Account{Status: status}, remove)
-		if saved && remove {
-			slog.Warn("[账号刷新] 会话失效，已移除账号", "email", account.Email)
-			return nil, true
-		}
-		return repository.AccountByEmail(account.Email), false
+	observed, lookupErr := client.lookupAccount(ctx)
+	result := accountValidationResult(*account, observed, lookupErr)
+	remove := IsRejectedAccountSession(lookupErr) && config.Get().RemoveInvalidAccount
+	// The lookup may have exhausted its timeout. Saving the observation gets
+	// its own bounded database deadline, including when the lookup timed out.
+	if !repository.SaveAccountValidation(context.Background(), *account, result, remove) {
+		return nil, false, errors.New("account validation could not be saved")
 	}
-	if err != nil || observed == nil || observed.EmailAddress == "" {
-		slog.Warn("[账号刷新] 查询失败，保留账号", "email", account.Email, "err", err)
-		if AccountUsable(account) {
-			repository.SaveAccountValidation(ctx, *account, repository.Account{Status: "error"}, false)
-		}
-		return repository.AccountByEmail(account.Email), false
+	if remove {
+		return nil, true, nil
 	}
-	info := observed.userInfoForOrganization(account.OrgUUID)
-	if info.OrgUUID == "" {
-		slog.Warn("[账号刷新] 组织信息不完整，保留当前校验状态", "email", account.Email)
-		return repository.AccountByEmail(account.Email), false
-	}
+	updated, err := repository.AccountByEmailContext(context.Background(), email)
+	return updated, false, err
+}
 
-	now := time.Now().UTC()
-	repository.SaveAccountValidation(ctx, *account, repository.Account{Status: "active", OrgUUID: info.OrgUUID,
-		SubscriptionPlan: info.SubscriptionPlan, Models: info.Models, ModelsUpdatedAt: &now}, false)
-	return repository.AccountByEmail(account.Email), false
+func accountValidationResult(account repository.Account, observed *ClaudeAccount, err error) repository.Account {
+	check := nativeSetupAccountCheck(account, account.OrgUUID, observed, err)
+	if status := accountStatusFromCheck(check); status != "" {
+		return repository.Account{Status: status, StatusReason: check}
+	}
+	if err == nil && observed != nil && observed.EmailAddress != "" {
+		info := observed.userInfoForOrganization(account.OrgUUID)
+		if info.OrgUUID != "" {
+			now := time.Now().UTC()
+			return repository.Account{Status: "active", OrgUUID: info.OrgUUID,
+				SubscriptionPlan: info.SubscriptionPlan, Models: info.Models, ModelsUpdatedAt: &now}
+		}
+		check = "missing_organization"
+	} else {
+		check = accountLookupReason(err)
+	}
+	// An inconclusive read does not invalidate a prior, more specific finding.
+	switch account.Status {
+	case "expired", accountIdentityMismatch, accountOrganizationUnavailable:
+		return repository.Account{Status: account.Status, StatusReason: account.StatusReason}
+	}
+	return repository.Account{Status: "error", StatusReason: check}
 }
 
 // AccountModels 按套餐筛选目录；Free 仅开放 Sonnet 和 Haiku。
@@ -252,7 +304,7 @@ func AccountSelectionLimit(account *repository.Account, model string) time.Time 
 
 func checkAccountStatuses() {
 	for _, account := range repository.LoadAccounts() {
-		if SessionKey(&account) == "" {
+		if account.Disabled || SessionKey(&account) == "" {
 			continue
 		}
 		RefreshAccount(account.Email)

@@ -16,6 +16,8 @@ type Account struct {
 	OrgUUID          string            `json:"org_uuid" gorm:"column:org_uuid"`
 	Cookies          map[string]string `json:"-" gorm:"serializer:json"`
 	Status           string            `json:"status,omitempty"`
+	StatusReason     string            `json:"status_reason,omitempty"`
+	Disabled         bool              `json:"disabled" gorm:"not null;default:false"`
 	SubscriptionPlan string            `json:"subscription_plan"`
 	CreatedAt        time.Time         `json:"created_at"`
 	UpdatedAt        time.Time         `json:"updated_at"`
@@ -117,7 +119,7 @@ func UpsertAccount(a *Account) error {
 	db := db.WithContext(ctx)
 	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "email"}},
-		DoUpdates: clause.AssignmentColumns([]string{"org_uuid", "cookies", "status", "subscription_plan", "updated_at", "models", "models_updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"org_uuid", "cookies", "status", "status_reason", "subscription_plan", "updated_at", "models", "models_updated_at"}),
 	}).Create(a).Error
 }
 
@@ -135,7 +137,10 @@ func UpdateAccountContext(parent context.Context, email string, mutate func(*Acc
 		return false
 	}
 	mutate(a)
-	return db.Omit("Usage", "UsageUpdatedAt", "Quota", "QuotaUpdatedAt").Save(a).Error == nil
+	// Never recreate a deleted account or overwrite an administrator's decision.
+	out := db.Model(&Account{}).Where("id = ? AND updated_at = ? AND disabled = ?", a.ID, a.UpdatedAt, false).
+		Select("*").Omit("ID", "Disabled", "Usage", "UsageUpdatedAt", "Quota", "QuotaUpdatedAt").Updates(a)
+	return out.Error == nil && out.RowsAffected == 1
 }
 
 // Apply only the account revision whose credentials were checked upstream.
@@ -146,12 +151,15 @@ func SaveAccountValidation(parent context.Context, checked, result Account, remo
 	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	query := db.WithContext(ctx).Model(&Account{}).Where("id = ? AND updated_at = ?", checked.ID, checked.UpdatedAt)
+	query := db.WithContext(ctx).Model(&Account{}).Where("id = ? AND updated_at = ? AND disabled = ?", checked.ID, checked.UpdatedAt, false)
 	if remove {
+		if result.Status != "expired" {
+			return false
+		}
 		out := query.Delete(&Account{})
 		return out.Error == nil && out.RowsAffected == 1
 	}
-	fields := []string{"Status", "UpdatedAt"}
+	fields := []string{"Status", "StatusReason", "UpdatedAt"}
 	if result.Status == "active" {
 		fields = append(fields, "OrgUUID", "SubscriptionPlan", "Models", "ModelsUpdatedAt")
 	}
@@ -205,21 +213,39 @@ func DeleteAccount(email string) int {
 	return int(res.RowsAffected)
 }
 
-// DeleteAccountsByStatus 按状态删除账号。
-func DeleteAccountsByStatus(statuses []string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	db := db.WithContext(ctx)
-	removed := make([]string, 0)
-	for _, a := range LoadAccounts() {
-		for _, s := range statuses {
-			if a.Status == s {
-				if db.Where("email = ?", a.Email).Delete(&Account{}).Error == nil {
-					removed = append(removed, a.Email)
-				}
-				break
-			}
-		}
+// ChangeAccounts applies a single statement to the selected database rows.
+// A manual hold is independent of credential checks, imports and usage updates.
+func ChangeAccounts(parent context.Context, ids []uint, action string) (int64, error) {
+	if db == nil || len(ids) == 0 {
+		return 0, fmt.Errorf("missing database or account selection")
 	}
-	return removed
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	query := db.WithContext(ctx).Model(&Account{}).Where("id IN ?", ids)
+	switch action {
+	case "disable", "restore":
+		disable := action == "disable"
+		query = query.Where("disabled = ?", !disable).UpdateColumn("disabled", disable)
+	case "delete":
+		query = query.Delete(&Account{})
+	case "delete_expired":
+		query = query.Where("status = ? AND disabled = ?", "expired", false).Delete(&Account{})
+	default:
+		return 0, fmt.Errorf("invalid account action")
+	}
+	return query.RowsAffected, query.Error
+}
+
+// Keep the legacy cleanup endpoint confined to currently expired, enabled rows.
+func DeleteExpiredAccounts(parent context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	var rows []Account
+	err := db.WithContext(ctx).Clauses(clause.Returning{Columns: []clause.Column{{Name: "email"}}}).
+		Where("status = ? AND disabled = ?", "expired", false).Delete(&rows).Error
+	emails := make([]string, 0, len(rows))
+	for _, row := range rows {
+		emails = append(emails, row.Email)
+	}
+	return emails, err
 }

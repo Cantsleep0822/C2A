@@ -480,7 +480,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 				failure.setupAccountCheck = nativeSetupAccountCheck(*account, client.orgUUID, observed, checkErr)
 				if status := accountStatusFromCheck(failure.setupAccountCheck); status != "" {
 					saveCtx, stopSave := context.WithTimeout(setupCtx, time.Second)
-					repository.SaveAccountValidation(saveCtx, *account, repository.Account{Status: status}, false)
+					repository.SaveAccountValidation(saveCtx, *account, repository.Account{Status: status, StatusReason: failure.setupAccountCheck}, false)
 					stopSave()
 				}
 			}

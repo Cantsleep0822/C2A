@@ -37,21 +37,23 @@ type nativeStreamProgress struct {
 }
 
 type nativeProgressSnapshot struct {
-	RequestID       string                         `json:"request_id"`
-	Endpoint        string                         `json:"endpoint"`
-	Model           string                         `json:"model"`
-	ElapsedMs       int64                          `json:"elapsed_ms"`
-	ToolStartMs     int64                          `json:"tool_start_ms,omitempty"`
-	ToolValidatedMs int64                          `json:"tool_validated_ms,omitempty"`
-	ThinkingMs      int64                          `json:"thinking_block_ms"`
-	Thinking        bool                           `json:"thinking"`
-	FirstSummaryMs  int64                          `json:"first_summary_ms,omitempty"`
-	LastSummaryMs   int64                          `json:"last_summary_ms,omitempty"`
-	SummaryUpdates  int                            `json:"summary_updates"`
-	LatestSummary   string                         `json:"latest_summary,omitempty"`
-	Handoff         *service.NativeHandoffProgress `json:"handoff,omitempty"`
-	HandoffMs       int64                          `json:"handoff_ms,omitempty"`
-	HandoffStageMs  int64                          `json:"handoff_stage_ms,omitempty"`
+	RequestID       string                          `json:"request_id"`
+	Endpoint        string                          `json:"endpoint"`
+	Model           string                          `json:"model"`
+	Effort          string                          `json:"effort,omitempty"`
+	WebGeneration   *repository.NativeWebGeneration `json:"web_generation,omitempty"`
+	ElapsedMs       int64                           `json:"elapsed_ms"`
+	ToolStartMs     int64                           `json:"tool_start_ms,omitempty"`
+	ToolValidatedMs int64                           `json:"tool_validated_ms,omitempty"`
+	ThinkingMs      int64                           `json:"thinking_block_ms"`
+	Thinking        bool                            `json:"thinking"`
+	FirstSummaryMs  int64                           `json:"first_summary_ms,omitempty"`
+	LastSummaryMs   int64                           `json:"last_summary_ms,omitempty"`
+	SummaryUpdates  int                             `json:"summary_updates"`
+	LatestSummary   string                          `json:"latest_summary,omitempty"`
+	Handoff         *service.NativeHandoffProgress  `json:"handoff,omitempty"`
+	HandoffMs       int64                           `json:"handoff_ms,omitempty"`
+	HandoffStageMs  int64                           `json:"handoff_stage_ms,omitempty"`
 }
 
 func trackNativeStream(requestID, endpoint, model string, started time.Time, trace *nativeCallTrace) *nativeStreamProgress {
@@ -168,10 +170,16 @@ func (p *nativeStreamProgress) finish() {
 }
 
 func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnapshot {
-	var toolStart, toolValidated int64
+	out := nativeProgressSnapshot{RequestID: p.requestID, Endpoint: p.endpoint, Model: p.model}
 	if p.trace != nil {
 		p.trace.mu.Lock()
-		toolStart, toolValidated = p.trace.details.ToolStartMs, p.trace.details.ToolValidatedMs
+		d := &p.trace.details
+		out.ToolStartMs, out.ToolValidatedMs = d.ToolStartMs, d.ToolValidatedMs
+		out.Effort = d.Effort
+		if d.WebGeneration != nil {
+			web := *d.WebGeneration
+			out.WebGeneration = &web
+		}
 		p.trace.mu.Unlock()
 	}
 	p.mu.Lock()
@@ -184,12 +192,9 @@ func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnaps
 	if !p.thinkingSince.IsZero() {
 		elapsed += now.Sub(p.thinkingSince)
 	}
-	out := nativeProgressSnapshot{
-		ToolStartMs: toolStart, ToolValidatedMs: toolValidated,
-		RequestID: p.requestID, Endpoint: p.endpoint, Model: p.model, ElapsedMs: now.Sub(p.started).Milliseconds(),
-		ThinkingMs: elapsed.Milliseconds(), Thinking: p.finished.IsZero() && !p.thinkingSince.IsZero(),
-		FirstSummaryMs: p.firstSummaryMs, LastSummaryMs: p.lastSummaryMs, SummaryUpdates: p.summaryUpdates,
-	}
+	out.ElapsedMs = now.Sub(p.started).Milliseconds()
+	out.ThinkingMs, out.Thinking = elapsed.Milliseconds(), p.finished.IsZero() && !p.thinkingSince.IsZero()
+	out.FirstSummaryMs, out.LastSummaryMs, out.SummaryUpdates = p.firstSummaryMs, p.lastSummaryMs, p.summaryUpdates
 	if !p.handoffSince.IsZero() {
 		handoff := p.handoff
 		out.Handoff, out.HandoffMs = &handoff, now.Sub(p.handoffSince).Milliseconds()

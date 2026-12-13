@@ -227,6 +227,9 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 		InputTokens: record.InputTokens, OutputTokens: record.OutputTokens, ThinkingTokens: &record.ThinkingTokens,
 		DurationMs: durationMs, FirstTokenMs: firstTokenMs,
 	}
+	if prompt.Thinking.Effort != "" {
+		log.NativeDiagnostics = &repository.NativeLogDiagnostics{Effort: prompt.Thinking.Effort, EffortField: prompt.Thinking.EffortField}
+	}
 	if generationMs := durationMs - firstTokenMs; generationMs > 0 {
 		log.TPS = float64(outputTokens) * 1000 / float64(generationMs)
 	}

@@ -39,7 +39,7 @@ function usageWindowText(account, key) {
 }
 
 function accountPlanText(plan) {
-  if (plan === "") return "未查询";
+  if (!plan) return "—";
   return plan === "claude_free" ? "Free" : plan;
 }
 
@@ -124,17 +124,53 @@ function activeSetupDenials(a) {
     Object.hasOwn(setupStages, stage) && Date.parse(until) > now);
 }
 
-function statusOf(a) {
-  const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
-  if (credential === "organization_unavailable" || credential === "identity_mismatch") return "error";
-  if (credential !== "expired" && activeRateLimits(a).length) return "limited";
-  if (credential === "active" && activeSetupDenials(a).length) return "denied";
-  return credential || "unknown";
+const accountLabels = {
+  active: "正常", limited: "限额", denied: "操作被拒", expired: "失效", error: "错误", disabled: "禁用",
+};
+
+function credentialOf(a) {
+  return a.credential_status || (a.status === "limited" ? "active" : a.status);
 }
 
-const accountLabels = {
-  active: "未见异常", limited: "限额", denied: "操作被拒", expired: "已失效", error: "错误", unknown: "未查询",
+const lookupReasons = {
+  timeout: "查询超时",
+  connection_failed: "连接失败",
+  invalid_response: "响应格式异常",
+  redirect: "查询被重定向",
+  missing_identity: "缺少账号信息",
+  missing_organization: "组织信息不全",
+  lookup_failed: "查询未完成",
+  http_403: "查询被拒（403）",
+  http_429: "查询受限（429）",
 };
+
+function credentialLabel(a) {
+  const status = credentialOf(a);
+  if (status === "expired") {
+    if (a.status_reason === "login_redirect_confirmed") return "两次跳转至登录页";
+    if (a.status_reason === "account_check_session_rejected") return "会话被拒（401）";
+    return "旧记录，原因未记录";
+  }
+  if (status === "identity_mismatch") return "账号身份不匹配";
+  if (status === "organization_unavailable") return "组织不可用";
+  if (a.has_session === false) return "缺少会话凭据";
+  if (status === "error") {
+    if (Object.hasOwn(lookupReasons, a.status_reason)) return lookupReasons[a.status_reason];
+    const match = /^http_([45]\d\d)$/.exec(a.status_reason);
+    return match ? `查询失败（${match[1]}）` : "查询失败，原因未记录";
+  }
+  return status === "active" ? "正常" : "状态待核实";
+}
+
+function statusOf(a) {
+  if (a.disabled || a.status === "disabled") return "disabled";
+  const credential = credentialOf(a);
+  if (credential === "expired") return "expired";
+  if (credential !== "active" || a.has_session === false) return "error";
+  if (activeRateLimits(a).length) return "limited";
+  if (activeSetupDenials(a).length) return "denied";
+  return "active";
+}
 
 function rateLimitText(account) {
   return activeRateLimits(account).map((limit) => {
@@ -158,9 +194,11 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
     });
   }
 
-  let ACCOUNTS = [];
-  let detailAccount = "";
-  let detailRequest = 0;
+const selectedAccounts = new Set();
+let ACCOUNTS = [];
+let changingAccounts = false;
+let detailAccount = "";
+let detailRequest = 0;
 
 let filterStatus = "all";
 let searchKw = "";
@@ -230,37 +268,20 @@ function showMsg(text, kind = "") {
   );
 }
 
-function confirmDialog(body, { title = "确认操作", okText = "确认删除" } = {}) {
-  return new Promise((resolve) => {
-    const mask = $("#confirm-mask");
-    $("#confirm-title").textContent = title;
-    $("#confirm-body").textContent = body;
-    $("#confirm-ok").textContent = okText;
-    mask.classList.remove("hidden");
-
-    const cleanup = (result) => {
-      mask.classList.add("hidden");
-      $("#confirm-ok").removeEventListener("click", onOk);
-      $("#confirm-cancel").removeEventListener("click", onCancel);
-      mask.removeEventListener("click", onMask);
-      document.removeEventListener("keydown", onKey);
-      resolve(result);
-    };
-    const onOk = () => cleanup(true);
-    const onCancel = () => cleanup(false);
-    const onMask = (e) => {
-      if (e.target === mask) cleanup(false);
-    };
-    const onKey = (e) => {
-      if (e.key === "Escape") cleanup(false);
-      else if (e.key === "Enter") cleanup(true);
-    };
-
-    $("#confirm-ok").addEventListener("click", onOk);
-    $("#confirm-cancel").addEventListener("click", onCancel);
-    mask.addEventListener("click", onMask);
-    document.addEventListener("keydown", onKey);
-    $("#confirm-ok").focus();
+function confirmDialog(body, { title = "确认操作", okText = "确认删除", danger = true } = {}) {
+  const dialog = $("#confirm-mask");
+  if (dialog.open) return Promise.resolve(false);
+  $("#confirm-title").textContent = title;
+  $("#confirm-body").textContent = body;
+  const accept = $("#confirm-ok");
+  accept.textContent = okText;
+  accept.className = danger ? "btn btn-danger-solid" : "btn btn-primary";
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    accept.onclick = () => dialog.close("confirm");
+    $("#confirm-cancel").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
   });
 }
 
@@ -268,12 +289,15 @@ function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
   const status = statusOf(account);
   let badge = statusBadge(status);
-  const credentialIssue = { organization_unavailable: "组织会籍不可用", identity_mismatch: "账号身份不匹配" };
-  const issue = credentialIssue[account.credential_status];
-  if (issue) return `<span class="account-limit">${badge}<small>${issue}</small></span>`;
+  if (status === "error" || status === "disabled" || status === "expired") {
+    const reason = credentialLabel(account);
+    if (status === "disabled" && reason === "正常") return badge;
+    const prior = status === "disabled" ? (credentialOf(account) === "expired" ? "失效 · " : "错误 · ") : "";
+    return `<span class="account-limit">${badge}<small>${prior}${esc(reason)}</small></span>`;
+  }
   if (limits.length && status === "limited") {
     const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
-    badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
+    badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until).slice(5, 16))} 到期</small></span>`;
   }
   const denials = activeSetupDenials(account);
   if (!denials.length) return badge;
@@ -282,45 +306,49 @@ function accountStatusBadge(account) {
   return `<span class="account-limit">${badge}<small title="${esc(detail)}">${esc(label)}</small></span>`;
 }
 
-function statusCounts() {
-  const c = {
-    all: ACCOUNTS.length,
-    active: 0,
-    denied: 0,
-    limited: 0,
-    expired: 0,
-    error: 0,
-    unknown: 0,
-  };
-  for (const a of ACCOUNTS) {
-    const st = statusOf(a);
-    if (c[st] === undefined) c.unknown++;
-    else if (st !== "all") c[st]++;
-  }
-  return c;
-}
-
 function renderStats() {
-  const c = statusCounts();
-  $("#stats").innerHTML =
-    `<span>账号 <b>${c.all}</b></span>` +
-    `<span>未见异常 <b>${c.active}</b></span>` +
-    `<span>操作被拒 <b>${c.denied}</b></span>` +
-    `<span>限额 <b>${c.limited}</b></span>` +
-    `<span>失效 <b>${c.expired}</b></span>` +
-    `<span>错误 <b>${c.error}</b></span>` +
-    `<span>未查询 <b>${c.unknown}</b></span>`;
-
-  for (const k of Object.keys(c)) {
-    const el = $("#cnt-" + k);
-    if (el) el.textContent = c[k];
+  const counts = Object.fromEntries(Object.keys(accountLabels).map(key => [key, 0]));
+  for (const account of ACCOUNTS) counts[statusOf(account)]++;
+  counts.all = ACCOUNTS.length;
+  for (const [key, count] of Object.entries(counts)) $("#cnt-" + key).textContent = count;
+  $("#btn-del-expired").disabled = changingAccounts || !counts.expired;
+  const note = $("#account-status-note");
+  note.textContent = {
+    error: "校验出错，尚不能确认会话失效。这些账号已暂停调用，不会被“删除失效”清理。",
+    expired: "会话校验返回 401 或连续两次跳回登录页。这些账号已停止调用。“删除失效”会移除整个分组的记录。",
+    disabled: "手动禁用的账号不参与调用或定时检查。恢复只解除禁用，原校验结果仍然有效。",
+    denied: "上游拒绝了特定操作。这条记录只描述操作权限，不能据此认定会话失效。",
+  }[filterStatus] || "";
+  note.classList.toggle("hidden", !note.textContent);
+  for (const button of $("#status-tabs").querySelectorAll(".tab")) {
+    const active = button.dataset.status === filterStatus;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
   }
 }
 
 function statusBadge(status) {
-  status = status || "unknown";
-  const label = accountLabels[status] || status;
-  return `<span class="badge ${status}">${esc(label)}</span>`;
+  return `<span class="badge ${esc(status)}">${esc(accountLabels[status])}</span>`;
+}
+
+function renderCapacity(capacity) {
+  const panel = $("#account-capacity");
+  panel.replaceChildren();
+  if (!capacity) {
+    panel.textContent = "暂无运行数据";
+    return;
+  }
+  const values = [
+    ["进行中", capacity.active_completions, "正在生成回答或处理工具流"],
+    ["等待工具", capacity.waiting_tools, "等待工具返回结果的会话"],
+    ["待补回执", capacity.waiting_receipts, "连接已结束，仍在等待回执的会话"],
+    ["会话", `${capacity.sessions ?? 0} / ${capacity.max_sessions ?? "—"}`, "当前会话数与会话上限"],
+  ];
+  panel.innerHTML = values.map(([label, value, hint]) =>
+    `<span title="${hint}">${label}<b>${esc(value ?? 0)}</b></span>`).join("");
+  if (capacity.stale_tool_waits > 0) {
+    panel.innerHTML += `<small>${Number(capacity.stale_tool_waits)} 个工具等待超过 5 分钟</small>`;
+  }
 }
 
 function fmtSurvived(t) {
@@ -343,85 +371,95 @@ function filteredAccounts() {
   return ACCOUNTS.filter((a) => {
     if (filterStatus !== "all" && statusOf(a) !== filterStatus) return false;
     if (kw) {
-      const hay = String(a.email || "").toLowerCase();
+      const hay = `${a.email || ""} ${a.org_uuid || ""}`.toLowerCase();
       if (!hay.includes(kw)) return false;
     }
     return true;
   });
 }
 
+function selectedRows() {
+  return ACCOUNTS.filter(a => selectedAccounts.has(a.id));
+}
+
+function updateAccountSelection(rows = filteredAccounts()) {
+  const selected = selectedRows();
+  const disabled = selected.filter(a => a.disabled).length;
+  const checks = [...$("#acc-body").querySelectorAll(".account-check")];
+  for (const check of checks) {
+    check.checked = selectedAccounts.has(Number(check.value));
+    check.disabled = changingAccounts;
+    check.closest("tr").classList.toggle("selected", check.checked);
+  }
+  const checked = checks.filter(c => c.checked).length;
+  const all = $("#account-check-all");
+  all.disabled = changingAccounts || !checks.length;
+  all.checked = checked > 0 && checked === checks.length;
+  all.indeterminate = checked > 0 && checked < checks.length;
+  $("#account-batch").classList.toggle("hidden", !selected.length);
+  $("#account-selected").textContent = `已选 ${selected.length} 个账号`;
+  const selectAll = $("#account-select-filtered");
+  selectAll.classList.toggle("hidden", rows.length <= selected.length);
+  selectAll.textContent = `选择全部 ${rows.length} 个匹配账号`;
+  $("#account-disable").disabled = changingAccounts || selected.length === disabled;
+  $("#account-restore").disabled = changingAccounts || !disabled;
+  $("#account-delete").disabled = changingAccounts || !selected.length;
+  $("#account-clear").disabled = selectAll.disabled = changingAccounts;
+  for (const button of $("#acc-body").querySelectorAll(".act-del")) button.disabled = changingAccounts;
+}
+
 function renderTable() {
   const body = $("#acc-body");
   const rows = filteredAccounts();
-
-  if (!ACCOUNTS.length) {
-    body.innerHTML = `<tr><td colspan="10" class="empty">暂无账号</td></tr>`;
-    $("#pager").innerHTML = "";
-    return;
-  }
-  if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="10" class="empty">没有符合条件的账号</td></tr>`;
-    $("#pager").innerHTML = "";
-    return;
-  }
-
+  // Keep selections across pages, never across changes to the result set.
+  const matching = new Set(rows.map(a => a.id));
+  for (const id of selectedAccounts) if (!matching.has(id)) selectedAccounts.delete(id);
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
-  if (curPage > totalPages) curPage = totalPages;
+  curPage = Math.min(curPage, totalPages);
   const start = (curPage - 1) * pageSize;
   const pageRows = rows.slice(start, start + pageSize);
 
-  body.innerHTML = pageRows
-    .map((a, i) => `<tr data-email="${esc(a.email)}">
-      <td>${start + i + 1}</td>
-      <td class="mono">${esc(a.email)}</td>
+  body.innerHTML = pageRows.map(a => {
+    const updated = fmtTime(a.updated_at);
+    return `<tr data-email="${esc(a.email)}" data-id="${a.id}">
+      <td><input class="account-check" type="checkbox" value="${a.id}" aria-label="选择 ${esc(a.email)}"></td>
+      <td><span class="account-email mono" title="${esc(a.email)}">${esc(a.email)}</span>
+        <small class="account-meta">${esc(accountPlanText(a.subscription_plan))} · 已添加 ${esc(fmtSurvived(a.created_at))}</small></td>
       <td>${accountStatusBadge(a)}</td>
-      <td><span class="account-plan" title="${esc(a.subscription_plan)}">${esc(accountPlanText(a.subscription_plan))}</span></td>
       <td class="account-usage-cell">${renderAccountUsage(a, "5h")}</td>
       <td class="account-usage-cell">${renderAccountUsage(a, "7d")}</td>
-      <td class="mono">${esc(fmtTime(a.created_at) || "—")}</td>
-      <td>${esc(fmtSurvived(a.created_at))}</td>
-      <td class="mono">${esc(fmtTime(a.updated_at) || "—")}</td>
+      <td class="mono" title="${esc(updated)}">${esc(updated.slice(5, 16) || "—")}</td>
       <td>
-        <button class="btn-sm act-refresh">刷新</button>
         <button class="btn-sm act-detail">详情</button>
+        <button class="btn-sm act-refresh"${a.disabled ? ' disabled title="禁用期间不检查账号"' : ""}>刷新</button>
         <button class="btn-sm btn-danger act-del">删除</button>
       </td>
-    </tr>`)
-    .join("");
-
-  renderPager(rows.length, totalPages);
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty">${ACCOUNTS.length ? "没有符合条件的账号" : "暂无账号"}</td></tr>`;
+  updateAccountSelection(rows);
+  renderPager($("#pager"), rows.length, curPage, pageSize);
 }
 
-function renderPager(total, totalPages) {
-  const pager = $("#pager");
-  if (totalPages <= 1) {
-    pager.innerHTML = `<span class="pager-info">共 ${total} 条</span>`;
-    return;
-  }
-  const btn = (label, page, disabled, active) =>
-    `<button class="page-btn${active ? " active" : ""}" data-page="${page}"${disabled ? " disabled" : ""}>${label}</button>`;
-
-  const pages = [];
-  const add = (p) => {
-    if (!pages.includes(p) && p >= 1 && p <= totalPages) pages.push(p);
+function renderPager(pager, total, page, size) {
+  const last = Math.max(1, Math.ceil(total / size));
+  const button = (label, target, disabled = false) => {
+    const current = target === page;
+    return `<button class="page-btn${current ? " active" : ""}" data-page="${target}"${current ? ' aria-current="page"' : ""}${disabled ? " disabled" : ""}>${label}</button>`;
   };
-  add(1);
-  add(2);
-  for (let p = curPage - 1; p <= curPage + 1; p++) add(p);
-  add(totalPages - 1);
-  add(totalPages);
-  pages.sort((a, b) => a - b);
-
-  let html = btn("上一页", curPage - 1, curPage === 1, false);
-  let prev = 0;
-  for (const p of pages) {
-    if (prev && p - prev > 1) html += `<span class="page-gap">…</span>`;
-    html += btn(p, p, false, p === curPage);
-    prev = p;
+  let html = "";
+  if (last > 1) {
+    const pages = new Set([1, 2, page - 1, page, page + 1, last - 1, last]);
+    html = button("上一页", page - 1, page === 1);
+    let prev = 0;
+    for (const p of [...pages].sort((a, b) => a - b)) {
+      if (p < 1 || p > last) continue;
+      if (p - prev > 1) html += '<span class="page-gap">…</span>';
+      html += button(p, p);
+      prev = p;
+    }
+    html += button("下一页", page + 1, page === last);
   }
-  html += btn("下一页", curPage + 1, curPage === totalPages, false);
-  html += `<span class="pager-info">共 ${total} 条 · ${curPage}/${totalPages} 页</span>`;
-  pager.innerHTML = html;
+  pager.innerHTML = html + `<span class="pager-info">共 ${total} 条${last > 1 ? ` · ${page}/${last} 页` : ""}</span>`;
 }
 
 function rerender() {
@@ -435,36 +473,36 @@ function rerender() {
   updateDetailUsage();
 }
 
-let accountsLoading = false;
+let accountsRequest = 0;
 let nextStatusExpiry = Infinity;
 async function loadAccounts() {
-  if (accountsLoading) return;
-  accountsLoading = true;
+  const request = ++accountsRequest;
+  $("#btn-refresh").disabled = true;
   try {
     const data = await api("/api/accounts");
+    if (request !== accountsRequest) return;
     checkDashboardRevision(data.web_revision);
     ACCOUNTS = data.accounts || [];
     rerender();
-    const capacity = data.native;
-    if (capacity) {
-      $("#account-capacity").textContent = `活动生成 / 工具流 ${capacity.active_completions} · 等待工具结果 ${capacity.waiting_tools} · 连接已关闭、等待迟到回执 ${capacity.waiting_receipts || 0}${capacity.stale_tool_waits ? ` · 等待超过 5 分钟 ${capacity.stale_tool_waits}` : ""} · 每账号最多 ${capacity.max_per_account} 路 · 会话 ${capacity.sessions}/${capacity.max_sessions}`;
-      if (!ACCOUNTS.length) $("#account-capacity").textContent += " · 请先导入账号";
-      const issues = (capacity.accounts || []).filter((a) => a.reason !== "ready");
-      if (issues.length) $("#account-capacity").textContent += " · " + issues.map((a) => `${a.email}：${a.message}`).join("；");
-    }
+    renderCapacity(data.native);
+    $("#stats").textContent = `更新于 ${fmtTime(new Date()).slice(11)}`;
   } catch (e) {
-    $("#acc-body").innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}。点击刷新重试。</td></tr>`;
-    $("#account-capacity").textContent = "账号状态未能读取，不能据此判断账号是否可用。";
-    showMsg("加载账号失败: " + e.message, "err");
+    if (request !== accountsRequest) return;
+    $("#stats").textContent = ACCOUNTS.length ? "刷新失败，显示上次结果" : "读取失败";
+    if (!ACCOUNTS.length) {
+      $("#acc-body").innerHTML = `<tr><td colspan="7" class="empty">${esc(e.message)}。请刷新列表重试。</td></tr>`;
+    }
+    showMsg("加载账号失败：" + e.message, "err");
   } finally {
-    accountsLoading = false;
+    if (request === accountsRequest) $("#btn-refresh").disabled = false;
   }
 }
 
-// Visible account pages reload the most recent stored observations.
-setInterval(async () => {
-  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden")) return;
-  await loadAccounts();
+// Only reload the visible list. A later explicit refresh supersedes an older read.
+setInterval(() => {
+  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden") ||
+      changingAccounts || $("#btn-refresh").disabled || $("#confirm-mask").open) return;
+  loadAccounts();
 }, 30000);
 setInterval(() => {
   if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden") || Date.now() < nextStatusExpiry) return;
@@ -500,7 +538,7 @@ async function loadAccountModels() {
 
 function refreshAccountsPage() {
   loadAccounts();
-  loadAccountModels();
+  if ($("#model-list-panel").open) loadAccountModels();
 }
 
 function setProgress(id, completed, total, text = `${completed}/${total}`) {
@@ -552,7 +590,9 @@ async function refreshAccount(email, button) {
   try {
     const r = await api("/api/accounts/refresh", "POST", { email });
     await loadAccounts();
-    showMsg(r.removed ? `已移除 ${email}` : `已更新 ${email}`, "ok");
+    const status = r.account && statusOf(r.account);
+    const failed = status === "expired" || status === "error";
+    showMsg(r.removed ? `已移除失效账号 ${email}` : `${email} · ${accountLabels[status]}${failed ? " · " + credentialLabel(r.account) : ""}`, failed ? "err" : "ok");
   } catch (e) {
     showMsg("刷新失败: " + e.message, "err");
   } finally {
@@ -562,64 +602,80 @@ async function refreshAccount(email, button) {
 }
 
 async function refreshAllAccounts() {
-  const btn = $("#btn-refresh-all"), count = ACCOUNTS.length;
+  const btn = $("#btn-refresh-all");
+  const accounts = ACCOUNTS.filter(a => !a.disabled);
+  const count = accounts.length;
   if (!count) return showMsg("当前没有可刷新的账号", "ok");
   btn.disabled = true;
   btn.textContent = "刷新中…";
   let completed = 0;
   setProgress("#refresh-all-progress", 0, count);
   try {
-    const results = await Promise.allSettled(ACCOUNTS.map(async (a) => {
+    const results = await Promise.allSettled(accounts.map(async (a) => {
       try { return await api("/api/accounts/refresh", "POST", { email: a.email }); }
       finally { setProgress("#refresh-all-progress", ++completed, count); }
     }));
-    const failed = results.filter((r) => r.status === "rejected").length;
-    setProgress("#refresh-all-progress", count, count, failed ? `完成，失败 ${failed}` : "刷新完成");
+    const failed = results.filter(r => r.status === "rejected").length;
+    const errors = results.filter(r => r.value?.account && statusOf(r.value.account) === "error").length;
+    const expired = results.filter(r => r.value?.removed || r.value?.account && statusOf(r.value.account) === "expired").length;
     await loadAccounts();
-    showMsg(failed ? `刷新完成：成功 ${count - failed}，失败 ${failed}` : `已刷新 ${count} 个账号`, failed ? "err" : "ok");
+    showMsg(`已检查 ${count - failed} 个账号 · 错误 ${errors} · 失效 ${expired}${failed ? ` · 未完成 ${failed}` : ""}`, failed ? "err" : "ok");
   } catch (e) {
     showMsg("一键刷新失败: " + e.message, "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = "一键刷新";
+    btn.textContent = "刷新全部状态";
+    $("#refresh-all-progress").classList.add("hidden");
   }
 }
 
-async function deleteOne(email) {
-  const ok = await confirmDialog(`确认删除账号 ${email} ？`, {
-    title: "删除账号",
+async function changeAccounts(action, accounts = null) {
+  if (changingAccounts) return;
+  const targets = (accounts ?? selectedRows()).filter(a => {
+    if (action === "disable") return !a.disabled;
+    if (action === "restore") return a.disabled;
+    if (action === "delete_expired") return statusOf(a) === "expired";
+    return action === "delete";
   });
-  if (!ok) return;
-  try {
-    await api("/api/delete", "POST", { email });
-    await loadAccounts();
-    showMsg(`已删除 ${email}`, "ok");
-  } catch (e) {
-    showMsg("删除失败: " + e.message, "err");
+  if (!targets.length) return;
+  const ids = targets.map(a => a.id);
+  if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) {
+    return showMsg("账号信息不完整，请刷新页面后重试", "err");
   }
-}
-
-async function deleteExpired() {
-  const n = statusCounts().expired;
-  if (!n) {
-    showMsg("当前没有失效账号", "ok");
-    return;
-  }
-  const ok = await confirmDialog(
-    `确认删除全部 ${n} 个失效账号？此操作不可撤销。`,
-    { title: "一键删除失效账号" },
-  );
+  const [label, hint] = {
+    disable: ["禁用", "后续请求和定时检查将跳过这些账号。已开始的请求不会被中断。"],
+    restore: ["恢复", "只解除手动禁用。错误、失效等状态及已有的限制仍然生效。"],
+    delete: ["删除", "将删除所选账号的本地记录，此操作不可撤销。"],
+    delete_expired: ["删除失效", "将清理所有页面中确认失效的账号。错误和禁用账号会保留。此操作不可撤销。"],
+  }[action];
+  const target = ids.length === 1 ? targets[0].email : `${ids.length} 个账号`;
+  const verb = action === "delete_expired" ? "删除" : label;
+  const ok = await confirmDialog(`确定${verb} ${target}？${hint}`,
+    { title: label + "账号", okText: "确认" + verb, danger: action.startsWith("delete") });
   if (!ok) return;
-  const btn = $("#btn-del-expired");
-  btn.disabled = true;
+  changingAccounts = true;
+  renderStats();
+  updateAccountSelection();
+  let changed = 0;
   try {
-    const data = await api("/api/delete-expired", "POST", {});
-    await loadAccounts();
-    showMsg(`已删除 ${data.removed} 个失效账号`, "ok");
+    // Leave room for the non-ID parameters on SQLite builds limited to 999.
+    for (let start = 0; start < ids.length; start += 900) {
+      const batch = ids.slice(start, start + 900);
+      const data = await api("/api/accounts/batch", "POST", { action, ids: batch });
+      changed += data.changed;
+      for (const id of batch) selectedAccounts.delete(id);
+    }
+    if (accounts === null) selectedAccounts.clear();
+    const skipped = ids.length - changed;
+    showMsg(`已${verb} ${changed} 个账号${skipped ? `，另有 ${skipped} 个状态已变化或不存在` : ""}`, "ok");
   } catch (e) {
-    showMsg("删除失败: " + e.message, "err");
+    showMsg(`${label}失败，已确认处理 ${changed} 个。${e.message}`, "err");
   } finally {
-    btn.disabled = false;
+    await loadAccounts();
+    changingAccounts = false;
+    renderStats();
+    updateAccountSelection();
+    if ($("#model-list-panel").open) loadAccountModels();
   }
 }
 
@@ -633,7 +689,9 @@ async function openDetail(email) {
       "状态",
       accountLabels[statusOf(a)] || statusOf(a),
     ],
-    ["凭据记录", accountLabels[a.credential_status] || a.credential_status || "未查询"],
+    ["校验结果", credentialLabel(a)],
+    ["调用状态", a.disabled ? "手动禁用" : statusOf(a) === "expired" ? "会话失效，已停止调用" :
+      statusOf(a) === "error" ? "校验错误，已暂停调用" : "按当前权限和限额处理"],
     ["准备操作", activeSetupDenials(a).map(([op]) => `${setupStages[op]}被拒（403）`).join("、") || "未记录有效的拒绝状态"],
     ["组织 UUID", a.org_uuid || "—"],
     ["套餐", accountPlanText(a.subscription_plan)],
@@ -641,7 +699,7 @@ async function openDetail(email) {
     ["模型记录时间", a.models_updated_at ? fmtTime(a.models_updated_at) : "暂无记录"],
     ["调用限额", rateLimitText(a) || "未记录有效限额"],
     ["创建时间", fmtTime(a.created_at) || "—"],
-    ["已存活", fmtSurvived(a.created_at)],
+    ["已添加", fmtSurvived(a.created_at)],
     ["更新时间", fmtTime(a.updated_at) || "—"],
   ];
   try {
@@ -688,46 +746,79 @@ function closeDetail() {
   $("#detail-mask").classList.add("hidden");
 }
 
-async function loadConfig() {
-  try {
-    const data = await api("/api/config");
-    const c = data.config || {};
-    for (const k of CONFIG_FIELDS) {
-      const el = $("#cfg-" + k);
-      if (!el) continue;
-      const value = String(c[k] ?? CONFIG_DEFAULTS[k] ?? "");
-      if (el.tomselect) el.tomselect.setValue(value, true);
-      else el.value = value;
-      el.dataset.savedValue = el.value;
-    }
-  } catch (e) {
-    showMsg("加载配置失败: " + e.message, "err");
+let configState = "idle";
+
+function configChanges() {
+  const changed = {};
+  for (const k of CONFIG_FIELDS) {
+    const el = $("#cfg-" + k);
+    if (el.value !== el.dataset.savedValue) changed[k] = el.value;
+  }
+  return changed;
+}
+
+function showConfigState() {
+  const dirty = configState === "ready" && Object.keys(configChanges()).length > 0;
+  $("#btn-cfg-save").disabled = !dirty;
+  $("#cfg-status").textContent = {
+    loading: "正在读取设置…", saving: "正在保存…", failed: "设置读取失败，请重新打开此页",
+    ready: dirty ? "有尚未保存的修改" : "设置已同步",
+  }[configState];
+  for (const key of CONFIG_FIELDS) {
+    const el = $("#cfg-" + key);
+    const locked = configState !== "ready";
+    if (el.tomselect) {
+      if (locked) el.tomselect.disable();
+      else el.tomselect.enable();
+    } else el.disabled = locked;
   }
 }
 
-async function saveConfig() {
-  const interval = $("#cfg-status_check_interval_seconds");
-  if (!interval.reportValidity()) return;
-  const patch = {};
+function applyConfig(config) {
   for (const k of CONFIG_FIELDS) {
     const el = $("#cfg-" + k);
-    if (el && el.value !== el.dataset.savedValue) {
-      patch[k] = el === interval ? el.valueAsNumber : el.value;
-    }
+    const value = String(config[k] ?? CONFIG_DEFAULTS[k] ?? "");
+    if (el.tomselect) el.tomselect.setValue(value, true);
+    else el.value = value;
+    el.dataset.savedValue = el.value;
   }
-  const btn = $("#btn-cfg-save");
-  btn.disabled = true;
+  configState = "ready";
+}
+
+async function loadConfig() {
+  if (configState === "loading" || configState === "saving" ||
+      (configState === "ready" && Object.keys(configChanges()).length)) return;
+  configState = "loading";
+  showConfigState();
   try {
-    if (Object.keys(patch).length) {
-      await api("/api/config", "POST", patch);
-      showMsg("设置已保存，即时生效", "ok");
-    }
-    await loadConfig();
+    const data = await api("/api/config");
+    applyConfig(data.config);
   } catch (e) {
-    showMsg("保存设置失败: " + e.message, "err");
-  } finally {
-    btn.disabled = false;
+    configState = "failed";
+    showMsg("加载配置失败：" + e.message, "err");
   }
+  showConfigState();
+}
+
+async function saveConfig() {
+  if (configState !== "ready") return;
+  for (const k of CONFIG_FIELDS) {
+    if (!$("#cfg-" + k).reportValidity()) return;
+  }
+  const patch = configChanges();
+  if (!Object.keys(patch).length) return;
+  configState = "saving";
+  showConfigState();
+  try {
+    const data = await api("/api/config", "POST", patch);
+    applyConfig(data.config);
+    const different = Object.entries(patch).some(([key, value]) => $("#cfg-" + key).value !== value.trim());
+    showMsg(different ? "部分设置受部署配置限制，已显示实际生效值" : "设置已保存", different ? "err" : "ok");
+  } catch (e) {
+    configState = "ready";
+    showMsg("保存设置失败：" + e.message, "err");
+  }
+  showConfigState();
 }
 
 async function checkConnection() {
@@ -1009,17 +1100,34 @@ function switchPage(name) {
   if (name === "pool") pool.load();
   if (name === "system") loadConfig();
   if (name === "keys") loadKeys();
-  watchLiveLogs(name === "logs");
-  if (name === "logs") loadLogs();
+  else {
+    ++keyRequest;
+    keyValues.clear();
+    $("#key-value").value = "";
+  }
+  const nav = $(".nav-item.active");
+  if (nav && window.matchMedia("(max-width: 720px)").matches) {
+    const menu = $("#nav");
+    menu.scrollLeft += nav.getBoundingClientRect().left - menu.getBoundingClientRect().left - 12;
+  }
+  document.title = "Claude2API · " + (name === "log-detail" ? "调用详情" : nav?.textContent.trim() || "后台");
+  watchLogs(name === "logs");
 }
 
+const keyValues = new Map();
+let keyRequest = 0;
 async function loadKeys() {
+  const ticket = ++keyRequest;
   const body = $("#keys-body");
+  keyValues.clear();
+  body.innerHTML = '<tr><td colspan="5" class="empty">读取中…</td></tr>';
   try {
     const data = await api("/api/keys");
+    if (ticket !== keyRequest) return;
     const keys = data.keys || [];
+    for (const item of keys) keyValues.set(String(item.id), item.key);
     if (!keys.length) {
-      body.innerHTML = `<tr><td colspan="5" class="empty">暂无密钥，未创建时号池不校验</td></tr>`;
+      body.innerHTML = '<tr><td colspan="5" class="empty">暂无访问密钥</td></tr>';
       return;
     }
     body.innerHTML = keys
@@ -1028,7 +1136,7 @@ async function loadKeys() {
       <tr data-id="${k.id}">
         <td>${i + 1}</td>
         <td>${esc(k.name || "—")}</td>
-        <td><div class="key-cell"><span class="k">${esc(k.key)}</span>
+        <td><div class="key-cell"><span class="k">••••••••${k.key.length > 8 ? esc(k.key.slice(-4)) : ""}</span>
           <button class="btn-sm act-copy">复制</button></div></td>
         <td class="mono">${esc(fmtTime(k.created_at) || "—")}</td>
         <td><button class="btn-sm btn-danger act-key-del">删除</button></td>
@@ -1075,11 +1183,17 @@ async function deleteKey(id) {
 let logsPage = 1;
 let logsPageSize = Number($("#logs-page-size").value) || 10;
 let logsTotal = 0;
-let liveLogsGeneration = 0;
-let liveLogsTimer;
-let logsRevision;
+const logsAutoKey = "claude2api.logs.autoRefresh";
+const logsAuto = $("#logs-auto");
+const logFilters = $("#log-filters");
+let logTimer, logFilterTimer;
 let logsRequest = 0;
 let logsPending = false;
+let livePending = false;
+let logsRevision;
+let logQuery = "";
+try { logsAuto.checked = localStorage.getItem(logsAutoKey) === "1"; }
+catch { logsAuto.checked = false; }
 let detailRequestID = 0;
 const fmtSeconds = (ms) => ms ? `${(ms / 1000).toFixed(2)} s` : "—";
 const logNumbers = new Intl.NumberFormat("zh-CN");
@@ -1381,6 +1495,28 @@ function reviewSubject(log) {
   return "";
 }
 
+const effortLevels = ["low", "medium", "high", "xhigh", "max"];
+const effortNames = ["低", "中", "高", "极高", "最高"];
+
+function logEffort(d) {
+  const web = d?.web_generation;
+  const level = d?.effort || web?.effort;
+  const index = effortLevels.indexOf(level);
+  if (index < 0) {
+    const missing = web && !level ? "未指定" : "未记录";
+    return `<span class="log-effort muted">思考 · ${missing}</span>`;
+  }
+  const source = d.effort_field || (d.review_default_effort ? "审查默认档位" :
+    d.effort ? "网关解析的请求档位" : web?.existing ? "沿用的网页生成" : "网页生成参数");
+  const bars = effortLevels.map((_, i) => `<i${i <= index ? ' class="filled"' : ""}></i>`).join("");
+  const note = web?.effort && web.effort !== d.effort
+    ? ` · ${web.existing ? "沿用" : "网页"}${d.effort ? " " + esc(web.effort) : ""}`
+    : d.review_default_effort ? " · 默认" : "";
+  return `<span class="log-effort" title="${esc(source)}">
+    <span class="effort-bars" aria-hidden="true">${bars}</span>
+    <strong>思考 · ${effortNames[index]}</strong> <code>${level}</code>${note}</span>`;
+}
+
 function logNativeDetails(log) {
   const d = log.native_diagnostics;
   if (!d) return "";
@@ -1397,8 +1533,7 @@ function logNativeDetails(log) {
     ${subject ? logMeta("审查对象", subject, subject === reviewLabels.subagent_hand_back
       ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
-    ${d.effort ? logMeta("网关解析的思考档位", d.effort, d.effort_field || (d.review_default_effort ? "v1.3.21 审查默认值" : "网关默认")) : ""}
-    ${web ? logMeta(web.existing ? "沿用的网页生成" : "已发送的网页生成参数", web.model, web.effort ? `effort ${web.effort}` : "未指定 effort") : ""}
+    ${web ? logMeta(web.existing ? "沿用的网页模型" : "已发送的网页模型", web.model) : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
     ${toolTimingDetails(log)}
@@ -1428,18 +1563,47 @@ function logNativeTimeline(log) {
   </section>`;
 }
 
-function watchLiveLogs(active) {
-  const generation = ++liveLogsGeneration;
-  ++logsRequest;
-  ++detailRequestID;
-  logsPending = false;
-  clearTimeout(liveLogsTimer);
-  if (active) loadLiveLogs(generation);
+function logsVisible() {
+  return currentRole === "admin" && !$("#page-logs").classList.contains("hidden");
 }
 
 function canRefreshLogs() {
-  return logsPage === 1 && !$("#page-logs").classList.contains("hidden") &&
-    !$("#logs-body .log-check:checked");
+  return logsAuto.checked && logsVisible() && !document.hidden && !logFilterTimer &&
+    logFilters.checkValidity() && !$("#logs-body .log-check:checked") && !$("#confirm-mask").open;
+}
+
+function refreshLogsIfIdle() {
+  if (canRefreshLogs() && !logsPending && !livePending) loadLogs(true);
+}
+
+function scheduleLogs() {
+  clearInterval(logTimer);
+  if (logsVisible() && logsAuto.checked) logTimer = setInterval(refreshLogsIfIdle, 5000);
+}
+
+function watchLogs(active) {
+  ++logsRequest;
+  ++detailRequestID;
+  logsPending = livePending = false;
+  clearTimeout(logFilterTimer);
+  logFilterTimer = null;
+  $("#logs-body").removeAttribute("inert");
+  scheduleLogs();
+  if (active) applyLogFilters();
+}
+
+function applyLogFilters() {
+  clearTimeout(logFilterTimer);
+  logFilterTimer = null;
+  if (!logsVisible() || !logFilters.checkValidity()) return;
+  const params = new URLSearchParams();
+  for (const [name, value] of new FormData(logFilters)) {
+    if (value.trim()) params.set(name, value.trim());
+  }
+  const next = params.toString();
+  if (logQuery !== next) logsPage = 1;
+  logQuery = next;
+  loadLogs();
 }
 
 function renderCheckSummary(logs) {
@@ -1462,16 +1626,19 @@ function renderCheckSummary(logs) {
     (subjects.length ? `<br>已识别的审查对象 · ${subjects.join(" · ")}` : "");
 }
 
-async function loadLiveLogs(generation) {
+async function loadLiveLogs(ticket) {
   const panel = $("#logs-live");
+  // A running request has no final account, result or status to filter on.
+  if (logQuery || logsPage !== 1) {
+    panel.classList.add("hidden");
+    panel.replaceChildren();
+    livePending = false;
+    return;
+  }
+  livePending = true;
   try {
-    const { streams = [], total, detailed, revision } = await api("/api/logs/live");
-    if (generation !== liveLogsGeneration) return;
-    const wasVisible = !panel.classList.contains("hidden");
-    // Short, overlapping and non-streaming calls can all finish without an
-    // empty live panel. Old servers omit revision and keep the old trigger.
-    const changed = revision == null ? wasVisible && !streams.length : revision !== logsRevision;
-    if (changed && !logsPending && canRefreshLogs()) loadLogs(true);
+    const { streams = [], total, detailed } = await api("/api/logs/live");
+    if (ticket !== logsRequest) return;
     panel.classList.toggle("hidden", streams.length === 0);
     if (!streams.length) {
       panel.replaceChildren();
@@ -1479,7 +1646,7 @@ async function loadLiveLogs(generation) {
     }
     panel.innerHTML = `<div class="logs-live-head"><strong>进行中的流式调用</strong><span>${total > streams.length ? `显示最近 ${streams.length} 条，共 ${total} 条` : `${total} 条`}</span></div>` + streams.map((s) => `
       <article class="logs-live-stream">
-        <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>解析后已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
+        <div class="logs-live-head"><div class="live-model"><b>${esc(s.model || s.endpoint)}</b>${logEffort(s)}</div><span>解析后已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
           ${s.tool_start_ms && !s.handoff ? `<span>${s.tool_validated_ms ? "工具参数已校验" : "正在接收和校验工具参数"} · 开始于解析后 ${fmtLogDuration(s.tool_start_ms)}</span>` : ""}
@@ -1490,13 +1657,9 @@ async function loadLiveLogs(generation) {
         ${s.latest_summary ? `<p>${s.handoff && s.handoff.stage !== "web_tool_resume_opening" ? `<small>候选 ${Number(s.handoff.attempt)} 公开摘要 · 待验证</small> ` : ""}${esc(s.latest_summary)}</p>` : ""}
       </article>`).join("") + (detailed ? "" : `<small>开启详细请求日志后可查看网页公开思考摘要。</small>`);
   } catch {
-    if (generation === liveLogsGeneration && !panel.classList.contains("hidden")) {
-      panel.textContent = "实时进度加载失败";
-    }
+    if (ticket === logsRequest && !panel.classList.contains("hidden")) panel.textContent = "实时进度加载失败";
   } finally {
-    if (generation === liveLogsGeneration) {
-      liveLogsTimer = setTimeout(() => loadLiveLogs(generation), 2500);
-    }
+    if (ticket === logsRequest) livePending = false;
   }
 }
 
@@ -1504,12 +1667,21 @@ async function loadLogs(background = false) {
   const ticket = ++logsRequest;
   logsPending = true;
   const body = $("#logs-body");
-  const offset = (logsPage - 1) * logsPageSize;
+  const params = new URLSearchParams(logQuery);
+  params.set("limit", logsPageSize);
+  params.set("offset", (logsPage - 1) * logsPageSize);
+  if (!background) {
+    $("#logs-stats").textContent = "正在读取…";
+    $("#btn-logs-delete").disabled = true;
+    $("#logs-check-all").disabled = true;
+    body.setAttribute("inert", "");
+  }
+  loadLiveLogs(ticket);
   try {
-    const data = await api(`/api/logs?limit=${logsPageSize}&offset=${offset}`);
+    const data = await api(`/api/logs?${params}`);
     if (ticket !== logsRequest || (background && !canRefreshLogs())) return;
-    logsRevision = data.revision;
     const logs = data.logs || [];
+    const previousTotal = logsTotal;
     logsTotal = data.total || 0;
     if (!logs.length && logsPage > 1) {
       const last = Math.max(1, Math.ceil(logsTotal / logsPageSize));
@@ -1518,10 +1690,14 @@ async function loadLogs(background = false) {
         return loadLogs();
       }
     }
-    $("#logs-stats").textContent = `共 ${logNumbers.format(logsTotal)} 次调用`;
+    $("#logs-stats").textContent = `${logQuery ? "匹配" : "共"} ${logNumbers.format(logsTotal)} 条 · ${fmtTime(new Date()).slice(11)} 更新`;
+    if (background && logsTotal === previousTotal && data.revision && data.revision === logsRevision &&
+        logs.length === body.querySelectorAll("tr[data-log-id]").length &&
+        logs.every((row, index) => String(row.id) === body.rows[index].dataset.logId)) return;
+    logsRevision = data.revision;
     renderCheckSummary(logs);
     if (!logs.length) {
-      body.innerHTML = `<tr><td colspan="10" class="empty">暂无调用日志</td></tr>`;
+      body.innerHTML = `<tr><td colspan="10" class="empty">${logQuery ? "没有匹配的调用，请调整筛选条件" : "暂无调用日志"}</td></tr>`;
       updateLogSelection();
       renderLogsPager();
       return;
@@ -1549,7 +1725,8 @@ async function loadLogs(background = false) {
         <td><input class="log-check" type="checkbox" value="${l.id}" aria-label="选择日志 ${l.id}"></td>
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
-        <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
+        <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}
+          ${logEffort(l.native_diagnostics)}</td>
         <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${logIngressFailure(l) ? "未解析" : l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
         <td class="log-tps">${logBufferedOutput(l) ? "缓冲" : l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
         <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span>${failedResults ? `<small class="log-receipt-warning">${receiptLabel}</small>` : ""}</td>
@@ -1562,7 +1739,7 @@ async function loadLogs(background = false) {
     updateLogSelection();
     renderLogsPager();
   } catch (e) {
-    if (ticket !== logsRequest) return;
+    if (ticket !== logsRequest || (background && !canRefreshLogs())) return;
     if (background) {
       $("#logs-stats").textContent = "自动刷新失败，保留上次结果，稍后重试";
       return;
@@ -1574,13 +1751,18 @@ async function loadLogs(background = false) {
     body.innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}</td></tr>`;
     updateLogSelection();
   } finally {
-    if (ticket === logsRequest) logsPending = false;
+    if (ticket === logsRequest) {
+      logsPending = false;
+      body.removeAttribute("inert");
+    }
   }
 }
 
 function updateLogSelection() {
   const checks = [...document.querySelectorAll(".log-check")];
   const selected = checks.filter((el) => el.checked);
+  $("#logs-check-all").disabled = !checks.length;
+  $("#logs-paused").classList.toggle("hidden", !logsAuto.checked || !selected.length);
   $("#logs-check-all").checked = checks.length > 0 && selected.length === checks.length;
   $("#logs-check-all").indeterminate = selected.length > 0 && selected.length < checks.length;
   $("#btn-logs-delete").disabled = selected.length === 0;
@@ -1601,9 +1783,12 @@ async function deleteSelectedLogs() {
 }
 
 async function trimLogs() {
-  const keep = Number($("#logs-keep").value);
-  if (!Number.isInteger(keep) || keep < 0) return showMsg("保留条数必须是非负整数", "err");
-  if (!(await confirmDialog(`确认仅保留最近 ${keep} 条日志？`, { title: "清理日志" }))) return;
+  const input = $("#logs-keep");
+  if (!input.reportValidity()) return;
+  const keep = input.valueAsNumber;
+  if (!Number.isSafeInteger(keep) || keep < 0) return showMsg("请输入有效的保留条数", "err");
+  const scope = keep ? `只保留最近 ${keep} 条，删除其余全部记录` : "删除所有调用日志";
+  if (!(await confirmDialog(`确定${scope}吗？此操作影响全部日志，不受当前筛选条件限制，且不可撤销。`, { title: "清理日志" }))) return;
   try {
     const data = await api("/api/logs/delete", "POST", { keep });
     logsPage = 1;
@@ -1814,35 +1999,7 @@ function renderLogContent(content) {
 }
 
 function renderLogsPager() {
-  const pager = $("#logs-pager");
-  const totalPages = Math.max(1, Math.ceil(logsTotal / logsPageSize));
-  if (totalPages <= 1) {
-    pager.innerHTML = `<span class="pager-info">共 ${logsTotal} 条</span>`;
-    return;
-  }
-  const btn = (label, page, disabled, active) =>
-    `<button class="page-btn${active ? " active" : ""}" data-lpage="${page}"${disabled ? " disabled" : ""}>${label}</button>`;
-  const pages = [];
-  const add = (p) => {
-    if (!pages.includes(p) && p >= 1 && p <= totalPages) pages.push(p);
-  };
-  add(1);
-  add(2);
-  for (let p = logsPage - 1; p <= logsPage + 1; p++) add(p);
-  add(totalPages - 1);
-  add(totalPages);
-  pages.sort((a, b) => a - b);
-
-  let html = btn("上一页", logsPage - 1, logsPage === 1, false);
-  let prev = 0;
-  for (const p of pages) {
-    if (prev && p - prev > 1) html += `<span class="page-gap">…</span>`;
-    html += btn(p, p, false, p === logsPage);
-    prev = p;
-  }
-  html += btn("下一页", logsPage + 1, logsPage === totalPages, false);
-  html += `<span class="pager-info">共 ${logsTotal} 条 · ${logsPage}/${totalPages} 页</span>`;
-  pager.innerHTML = html;
+  renderPager($("#logs-pager"), logsTotal, logsPage, logsPageSize);
 }
 
 async function logout() {
@@ -1859,6 +2016,9 @@ $("#nav").addEventListener("click", (e) => {
   if (item) switchPage(item.dataset.page);
 });
 
+$("#model-list-panel").addEventListener("toggle", e => {
+  if (e.target.open) loadAccountModels();
+});
 $("#account-models").addEventListener("click", (e) => {
   const btn = e.target.closest(".model-pill");
   if (!btn) return;
@@ -1885,7 +2045,38 @@ for (const id of ["#btn-import-cancel", "#import-close"]) {
 $("#import-mask").addEventListener("click", (e) => {
   if (e.target === $("#import-mask")) $("#import-mask").classList.add("hidden");
 });
-$("#btn-del-expired").addEventListener("click", deleteExpired);
+$("#btn-del-expired").addEventListener("click", () => changeAccounts("delete_expired", ACCOUNTS));
+for (const action of ["disable", "restore", "delete"]) {
+  $("#account-" + action).addEventListener("click", () => changeAccounts(action));
+}
+$("#account-check-all").addEventListener("change", e => {
+  for (const check of $("#acc-body").querySelectorAll(".account-check")) {
+    const id = Number(check.value);
+    if (e.target.checked) selectedAccounts.add(id);
+    else selectedAccounts.delete(id);
+  }
+  updateAccountSelection();
+});
+$("#acc-body").addEventListener("change", e => {
+  if (!e.target.matches(".account-check")) return;
+  const id = Number(e.target.value);
+  if (e.target.checked) selectedAccounts.add(id);
+  else selectedAccounts.delete(id);
+  updateAccountSelection();
+});
+$("#account-select-filtered").addEventListener("click", () => {
+  for (const a of filteredAccounts()) selectedAccounts.add(a.id);
+  updateAccountSelection();
+});
+$("#account-clear").addEventListener("click", () => {
+  selectedAccounts.clear();
+  updateAccountSelection();
+});
+for (const event of ["input", "change"]) {
+  $("#page-system").addEventListener(event, () => {
+    if (configState === "ready") showConfigState();
+  });
+}
 $("#btn-cfg-save").addEventListener("click", saveConfig);
 $("#btn-connection-check").addEventListener("click", checkConnection);
 $("#btn-logout").addEventListener("click", logout);
@@ -1898,6 +2089,7 @@ $("#btn-chat-clear").addEventListener("click", () => {
   $("#test-hint").textContent = "";
   chatHistory = [];
   chatImages = [];
+  $("#test-message").value = "";
   $("#chat-attachments").innerHTML = "";
   renderChat();
 });
@@ -1927,8 +2119,33 @@ $("#test-message").addEventListener("paste", (e) => {
   readChatImages(files);
 });
 $("#btn-logs-refresh").addEventListener("click", () => {
-  logsPage = 1;
-  loadLogs();
+  if (logFilters.reportValidity()) applyLogFilters();
+});
+logsAuto.addEventListener("change", () => {
+  try { localStorage.setItem(logsAutoKey, logsAuto.checked ? "1" : "0"); }
+  catch { showMsg("浏览器无法保存偏好，本次设置仍然有效", "err"); }
+  scheduleLogs();
+  updateLogSelection();
+});
+document.addEventListener("visibilitychange", refreshLogsIfIdle);
+logFilters.addEventListener("submit", e => {
+  e.preventDefault();
+  applyLogFilters();
+});
+logFilters.addEventListener("reset", () => {
+  // Wait until the browser has restored the form controls to their defaults.
+  clearTimeout(logFilterTimer);
+  logFilterTimer = setTimeout(applyLogFilters, 0);
+});
+logFilters.addEventListener("input", e => {
+  clearTimeout(logFilterTimer);
+  logFilterTimer = null;
+  if (e.isComposing) return;
+  if (e.target.type === "checkbox") {
+    if (logFilters.reportValidity()) applyLogFilters();
+    return;
+  }
+  logFilterTimer = setTimeout(applyLogFilters, 300);
 });
 $("#log-lookup").addEventListener("submit", e => {
   e.preventDefault();
@@ -1953,7 +2170,7 @@ $("#logs-page-size").addEventListener("change", (e) => {
 $("#logs-pager").addEventListener("click", (e) => {
   const btn = e.target.closest(".page-btn");
   if (!btn || btn.disabled) return;
-  const p = Number(btn.dataset.lpage);
+  const p = Number(btn.dataset.page);
   if (p && p !== logsPage) {
     logsPage = p;
     loadLogs();
@@ -1989,7 +2206,8 @@ $("#keys-body").addEventListener("click", (e) => {
   if (!tr) return;
   if (e.target.classList.contains("act-key-del")) deleteKey(tr.dataset.id);
   else if (e.target.classList.contains("act-copy")) {
-    const key = tr.querySelector(".k")?.textContent || "";
+    const key = keyValues.get(tr.dataset.id);
+    if (!key || !navigator.clipboard) return showMsg("当前环境不支持复制密钥", "err");
     navigator.clipboard?.writeText(key).then(
       () => showMsg("已复制密钥", "ok"),
       () => showMsg("复制失败，请手动选择", "err"),
@@ -2009,22 +2227,19 @@ document.addEventListener("keydown", (e) => {
 
 $("#status-tabs").addEventListener("click", (e) => {
   const tab = e.target.closest(".tab");
-  if (!tab) return;
+  if (!tab || filterStatus === tab.dataset.status) return;
   filterStatus = tab.dataset.status;
+  selectedAccounts.clear();
   curPage = 1;
-  $("#status-tabs")
-    .querySelectorAll(".tab")
-    .forEach((t) => t.classList.remove("active"));
-  tab.classList.add("active");
+  renderStats();
   renderTable();
 });
 
-let searchTimer = null;
 $("#search").addEventListener("input", (e) => {
   searchKw = e.target.value;
+  selectedAccounts.clear();
   curPage = 1;
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(renderTable, 150);
+  renderTable();
 });
 
 $("#page-size").addEventListener("change", (e) => {
@@ -2050,7 +2265,7 @@ $("#acc-body").addEventListener("click", (e) => {
   if (e.target.classList.contains("act-refresh"))
     refreshAccount(email, e.target);
   else if (e.target.classList.contains("act-detail")) openDetail(email);
-  else if (e.target.classList.contains("act-del")) deleteOne(email);
+  else if (e.target.classList.contains("act-del")) changeAccounts("delete", ACCOUNTS.filter(a => a.id === Number(tr.dataset.id)));
 });
 
 const overview = typeof initOverview === "function" ? initOverview($("#page-overview"), api, showMsg) : {
@@ -2367,16 +2582,17 @@ async function openVersionHistory() {
     for (const token of marked.lexer(markdown)) {
       if (token.type === "heading" && token.depth === 2) {
         const [version, date] = token.text.split(" · ");
+        kind = "";
         releases.push({ version, date, changes: [] });
       } else if (token.type === "heading" && token.depth === 3) {
         kind = token.text;
-      } else if (token.type === "list") {
+      } else if (token.type === "list" && releases.length) {
         releases.at(-1).changes.push(...token.items.map((item) => ({ kind, text: item.text })));
       }
     }
     history.innerHTML = releases.map((release) => `<section class="release-entry">
       <div class="release-head"><h3>${esc(release.version)}</h3>${release.date ? `<time datetime="${esc(release.date)}">${esc(release.date)}</time>` : ""}</div>
-      <ul class="release-changes">${release.changes.map((change) => `<li><span class="change-tag" data-kind="${esc(change.kind)}">${esc(change.kind)}</span><span>${esc(change.text)}</span></li>`).join("")}</ul>
+      <ul class="release-changes">${release.changes.map((change) => `<li>${change.kind ? `<span class="change-tag" data-kind="${esc(change.kind)}">${esc(change.kind)}</span>` : ""}<span>${esc(change.text)}</span></li>`).join("")}</ul>
     </section>`).join("");
     history.scrollTop = 0;
   } catch {

@@ -26,7 +26,7 @@ func AdminAccounts(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号数据库读取失败或超时，请检查 Turso 连接"})
 		return
 	}
-	capacity := service.DefaultNativeManager().Status(accounts)
+	capacity := service.DefaultNativeManager().Status()
 	public := make([]service.PublicAccount, 0, len(accounts))
 	for i := range accounts {
 		public = append(public, *service.PublicAccountView(&accounts[i]))
@@ -131,14 +131,25 @@ func AdminRefreshAccount(c *gin.Context) {
 	var body struct {
 		Email string `json:"email"`
 	}
-	_ = c.ShouldBindJSON(&body)
-	account, removed := service.RefreshAccount(strings.TrimSpace(body.Email))
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.Email) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择要刷新的账号"})
+		return
+	}
+	account, removed, err := service.RefreshAccount(strings.TrimSpace(body.Email))
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未能确认校验结果已保存，请刷新列表核对"})
+		return
+	}
 	if removed {
 		c.JSON(http.StatusOK, gin.H{"removed": 1})
 		return
 	}
 	if account == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "账号不存在或缺少 sessionKey"})
+		return
+	}
+	if account.Disabled {
+		c.JSON(http.StatusConflict, gin.H{"error": "账号已禁用，未执行刷新"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"account": service.PublicAccountView(account)})
@@ -177,13 +188,36 @@ func AdminDeleteAccount(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
 }
 
+func AdminChangeAccounts(c *gin.Context) {
+	var body struct {
+		Action string `json:"action" binding:"required,oneof=disable restore delete delete_expired"`
+		IDs    []uint `json:"ids" binding:"required,min=1,max=900,unique,dive,gt=0"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择有效操作和 1 至 900 个不同账号"})
+		return
+	}
+	changed, err := repository.ChangeAccounts(c.Request.Context(), body.IDs, body.Action)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号操作未能确认，请刷新列表核对"})
+		return
+	}
+	slog.Info("[账号] 批量操作", "action", body.Action, "selected", len(body.IDs), "changed", changed)
+	c.JSON(http.StatusOK, gin.H{"changed": changed})
+}
+
 func AdminDeleteExpired(c *gin.Context) {
-	emails := repository.DeleteAccountsByStatus([]string{"expired"})
+	emails, err := repository.DeleteExpiredAccounts(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "清理未能确认，请刷新列表核对"})
+		return
+	}
 	slog.Info("[删除] 一键删除失效账号", "count", len(emails))
 	c.JSON(http.StatusOK, gin.H{"removed": len(emails), "emails": emails})
 }
 
 func AdminListKeys(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	keys, err := repository.ListAPIKeysContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "密钥列表读取失败或超时，请检查数据库连接"})
@@ -220,13 +254,38 @@ func AdminDeleteKey(c *gin.Context) {
 func AdminListLogs(c *gin.Context) {
 	limit := atoiDefault(c.Query("limit"), 50)
 	offset := atoiDefault(c.Query("offset"), 0)
+	filter := repository.APILogFilter{
+		Account: strings.TrimSpace(c.Query("account")),
+		Model:   strings.TrimSpace(c.Query("model")),
+	}
+	if len(filter.Account) > 512 || len(filter.Model) > 512 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "筛选条件过长"})
+		return
+	}
+	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
+		code, err := strconv.Atoi(raw)
+		if err != nil || len(raw) != 3 || code < 100 || code > 599 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请输入 100 至 599 之间的状态码"})
+			return
+		}
+		filter.StatusCode = code
+	}
+	if raw := c.Query("errors_only"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "失败筛选参数无效"})
+			return
+		}
+		filter.ErrorsOnly = value
+	}
 	// Sample before reading. A write racing this query must still invalidate it.
 	revision := repository.APILogRevision()
-	logs, total, err := repository.LoadAPILogs(c.Request.Context(), limit, offset)
+	logs, total, err := repository.LoadAPILogs(c.Request.Context(), limit, offset, filter)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "调用日志读取失败或超时，请检查 Turso 连接"})
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"logs": logs, "total": total, "revision": revision})
 }
 

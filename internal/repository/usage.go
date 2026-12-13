@@ -104,6 +104,6 @@ func LoadUsage(days, timezoneOffset int, account, group string, offset, limit in
 	if err := db.Model(&Account{}).Count(&result.Accounts).Error; err != nil {
 		return result, err
 	}
-	err := db.Model(&Account{}).Where("status = ?", "active").Count(&result.ActiveAccounts).Error
+	err := db.Model(&Account{}).Where("status = ? AND disabled = ?", "active", false).Count(&result.ActiveAccounts).Error
 	return result, err
 }

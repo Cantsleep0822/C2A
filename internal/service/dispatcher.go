@@ -1,10 +1,10 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -190,8 +190,8 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 				lease.Unlock()
 				return res, &CompletionError{StatusCode: res.StatusCode, Err: err}
 			}
-			if s.RemoveInvalidAccount && strings.Contains(err.Error(), "account_session_invalid") {
-				repository.DeleteAccount(email)
+			if s.RemoveInvalidAccount && IsRejectedAccountSession(err) &&
+				repository.SaveAccountValidation(context.Background(), *acct, repository.Account{Status: "expired"}, true) {
 				slog.Warn("[API] 会话失效，已立即移除账号", "email", email)
 			}
 			slog.Warn("[API] 建会话失败，换号重试", "email", email, "err", err)

@@ -107,8 +107,8 @@ type APILog struct {
 	Model                     string                `json:"model"`
 	Account                   string                `json:"account"`
 	Stream                    bool                  `json:"stream"`
-	Success                   bool                  `json:"success"`
-	StatusCode                int                   `json:"status_code"`
+	Success                   bool                  `json:"success" gorm:"index"`
+	StatusCode                int                   `json:"status_code" gorm:"index"`
 	TransportStatusCode       int                   `json:"transport_status_code,omitempty"`
 	InputTokens               int                   `json:"input_tokens"`
 	OutputTokens              int                   `json:"output_tokens"`
@@ -248,7 +248,13 @@ func findAPILog(parent context.Context, condition string, value any) (APILog, bo
 	return out, true, nil
 }
 
-func LoadAPILogs(parent context.Context, limit, offset int) ([]APILog, int64, error) {
+type APILogFilter struct {
+	Account, Model string
+	StatusCode     int
+	ErrorsOnly     bool
+}
+
+func LoadAPILogs(parent context.Context, limit, offset int, filter APILogFilter) ([]APILog, int64, error) {
 	if db == nil {
 		return nil, 0, errors.New("log database unavailable")
 	}
@@ -260,11 +266,26 @@ func LoadAPILogs(parent context.Context, limit, offset int) ([]APILog, int64, er
 	limit = min(limit, 200)
 	logs := []APILog{}
 	var total int64
-	conn := db.WithContext(ctx)
-	if err := conn.Model(&APILog{}).Count(&total).Error; err != nil {
+	query := db.WithContext(ctx).Model(&APILog{})
+	if filter.ErrorsOnly {
+		// A stream can fail after the HTTP headers have already been sent.
+		query = query.Where("success = ?", false)
+	}
+	if filter.StatusCode != 0 {
+		query = query.Where("status_code = ?", filter.StatusCode)
+	}
+	// instr treats user-supplied % and _ as literal characters.
+	if filter.Account != "" {
+		query = query.Where("instr(lower(account), lower(?)) > 0", filter.Account)
+	}
+	if filter.Model != "" {
+		query = query.Where("instr(lower(model), lower(?)) > 0", filter.Model)
+	}
+	query = query.Session(&gorm.Session{})
+	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err := conn.Omit("Request", "Response").Order("id DESC").Limit(limit).Offset(max(0, offset)).Find(&logs).Error
+	err := query.Omit("Request", "Response").Order("id DESC").Limit(limit).Offset(max(0, offset)).Find(&logs).Error
 	return logs, total, err
 }
 

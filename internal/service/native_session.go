@@ -36,6 +36,7 @@ type NativeManager struct {
 	setupDenied    map[string]nativeSetupWindow
 	quotas         *accountQuotaTracker
 	accounts       func(context.Context) ([]repository.Account, error)
+	accountAllowed func(context.Context, string) (bool, error)
 	backend        nativeBackendFactory
 	resumeBackend  func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions    int
@@ -140,6 +141,18 @@ func NewNativeManager(accounts func() []repository.Account, backend func(context
 
 func newNativeManager(accounts func() []repository.Account, backend nativeBackendFactory) *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
+	m.accountAllowed = func(ctx context.Context, email string) (bool, error) {
+		rows, err := m.accounts(ctx)
+		if err != nil {
+			return false, err
+		}
+		for i := range rows {
+			if rows[i].Email == email {
+				return AccountUsable(&rows[i]), nil
+			}
+		}
+		return false, nil
+	}
 	m.turnTimeout = 20 * time.Minute
 	m.toolTTL = 60 * time.Minute
 	m.quotas = newAccountQuotaTracker()
@@ -176,6 +189,10 @@ func DefaultNativeManager() *NativeManager {
 	if defaultNativeManager == nil {
 		defaultNativeManager = newNativeManager(repository.LoadAccounts, newNativeBackend)
 		defaultNativeManager.accounts = repository.LoadAccountsContext
+		defaultNativeManager.accountAllowed = func(ctx context.Context, email string) (bool, error) {
+			account, err := AccountByEmailContext(ctx, email)
+			return account != nil, err
+		}
 		defaultNativeManager.refreshModels = refreshNativeModels
 		defaultNativeManager.resumeBackend = resumeNativeBackend
 		defaultNativeManager.quotas = accountQuotas
@@ -647,6 +664,17 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if r.Model != s.model {
 		return out, nativeError(409, "native_session_mismatch", "Cannot change model inside a native session")
+	}
+	// Recheck local access before a retained conversation can accept another turn
+	// or tool result. New connections already perform this check when opened.
+	if s.backend != nil || s.restored {
+		allowed, checkErr := m.accountAllowed(ctx, s.account)
+		if checkErr != nil {
+			return out, nativeError(503, "native_database_unavailable", "Cannot verify account access")
+		}
+		if !allowed {
+			return out, nativeError(409, "account_unavailable", "The account is no longer available")
+		}
 	}
 	inFlight := s.events != nil || s.quotaFailure != nil || s.closedPending
 	if inFlight && r.Thinking.EffortField != "" && r.Thinking.Effort != s.thinking.Effort {

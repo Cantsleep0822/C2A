@@ -25,8 +25,8 @@ function initOverview(root, api, showMsg) {
       const summary = usage.summary;
       const success = summary.requests ? `${(summary.successes / summary.requests * 100).toFixed(1)}%` : "—";
       const metrics = [
-        ["账号数", numbers.format(usage.accounts), `${numbers.format(usage.active_accounts)} 条有效凭据记录，操作权限见账号管理`],
-        ["请求数", numbers.format(summary.requests), `成功率 ${success}`],
+        ["账号数", numbers.format(usage.accounts), `${numbers.format(usage.active_accounts)} 个凭据正常且未禁用，含限额账号`],
+        ["请求数", numbers.format(summary.requests), `失败 ${numbers.format(summary.requests - summary.successes)} 次 · 成功率 ${success}`],
         ["总 Token · 估算", numbers.format(summary.total_tokens), `输入 ${shortNumbers.format(summary.input_tokens)} · 输出 ${shortNumbers.format(summary.output_tokens + summary.thinking_tokens)}`],
         ["可见思考 · 估算", numbers.format(summary.thinking_tokens), "缓存用量未提供"],
         ["平均首次输出", summary.first_token_samples ? `${(summary.first_token_ms / 1000).toFixed(2)} s` : "—", `${numbers.format(summary.first_token_samples)} 次有记录，含思考、正文或工具`],
@@ -134,7 +134,9 @@ function initOverview(root, api, showMsg) {
     const button = event.target.closest("[data-group]");
     if (!button) return;
     group = button.dataset.group;
-    $("#overview-page-size").tomselect.setValue(pageSizes[group], true);
+    const select = $("#overview-page-size");
+    if (select.tomselect) select.tomselect.setValue(pageSizes[group], true);
+    else select.value = pageSizes[group];
     root.querySelectorAll("[data-group]").forEach((item) => item.classList.toggle("active", item === button));
     load();
   });

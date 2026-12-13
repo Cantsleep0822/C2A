@@ -67,7 +67,7 @@
         </div>
       </aside>
       <main class="main">
-        <div id="msg" class="msg hidden"></div>
+        <div id="msg" class="msg hidden" role="status"></div>
         <section class="page hidden overview-page" id="page-overview">
           <div class="overview-toolbar">
             <div class="overview-ranges" role="group" aria-label="统计时间">
@@ -161,79 +161,91 @@
           </div>
         </section>
         <section class="page" id="page-accounts">
-          <header class="page-head">
-            <h2>账号管理</h2>
-            <div class="stats" id="stats"></div>
+          <header class="page-head admin-head">
+            <div class="admin-title">
+              <h2>账号管理</h2>
+              <span class="stats" id="stats" role="status"></span>
+            </div>
+            <div class="toolbar">
+              <button id="btn-refresh" class="btn" title="读取最新保存的状态">刷新列表</button>
+              <button id="btn-refresh-all" class="btn" title="重新查询未禁用账号的状态">刷新全部状态</button>
+              <button id="btn-del-expired" class="btn btn-danger" disabled>删除失效</button>
+              <button id="btn-import" class="btn btn-primary">批量导入</button>
+            </div>
           </header>
-
-          <div class="toolbar">
-            <button id="btn-refresh" class="btn">刷新</button>
-            <button id="btn-refresh-all" class="btn">一键刷新</button>
-            <button id="btn-import" class="btn">批量导入</button>
-            <button id="btn-del-expired" class="btn">删除失效</button>
-          </div>
           <div id="refresh-all-progress" class="task-progress hidden">
             <div><span>正在刷新账号</span><span class="task-progress-text"></span></div>
             <progress value="0" max="1"></progress>
           </div>
-          <div class="model-strip">
-            <div class="model-strip-title">套餐可用模型</div>
-            <div class="model-list" id="account-models">加载中…</div>
+          <div class="account-summary">
+            <div id="account-capacity" class="capacity" role="status" aria-label="运行概况"></div>
+            <details id="model-list-panel" class="model-strip">
+              <summary class="model-strip-title">可用模型</summary>
+              <div class="model-list" id="account-models">加载中…</div>
+            </details>
           </div>
-          <p id="account-capacity" class="overview-status" role="status"></p>
           <div class="filterbar">
-            <div class="tabs" id="status-tabs">
-              <button class="tab active" data-status="all">
+            <div class="tabs" id="status-tabs" role="group" aria-label="账号状态">
+              <button class="tab active" data-status="all" aria-pressed="true">
                 全部 <span class="cnt" id="cnt-all">0</span>
               </button>
               <button class="tab" data-status="active">
-                未见异常 <span class="cnt" id="cnt-active">0</span>
-              </button>
-              <button class="tab" data-status="denied" title="近期记录到上游拒绝准备操作。同时限额时计入限额，具体原因见账号状态。">
-                操作被拒 <span class="cnt" id="cnt-denied">0</span>
-              </button>
-              <button class="tab" data-status="expired">
-                已失效 <span class="cnt" id="cnt-expired">0</span>
+                正常 <span class="cnt" id="cnt-active">0</span>
               </button>
               <button class="tab" data-status="limited">
                 限额 <span class="cnt" id="cnt-limited">0</span>
               </button>
-              <button class="tab" data-status="error">
+              <button class="tab" data-status="denied" title="近期记录到上游拒绝准备操作。同时限额时计入限额，具体原因见账号状态。">
+                操作被拒 <span class="cnt" id="cnt-denied">0</span>
+              </button>
+              <button class="tab" data-status="error" title="查询失败、资料不完整、身份或组织异常。暂停调用，保留记录。">
                 错误 <span class="cnt" id="cnt-error">0</span>
               </button>
-              <button class="tab" data-status="unknown">
-                未查询 <span class="cnt" id="cnt-unknown">0</span>
+              <button class="tab" data-status="expired" title="会话已明确被拒，清理只针对此分组">
+                失效 <span class="cnt" id="cnt-expired">0</span>
+              </button>
+              <button class="tab" data-status="disabled" title="手动禁用，恢复后仍按原有校验结果判断">
+                禁用 <span class="cnt" id="cnt-disabled">0</span>
               </button>
             </div>
             <div class="filter-right">
               <input
                 id="search"
                 type="search"
-                placeholder="搜索邮箱 / 组织…"
+                placeholder="搜索邮箱或组织 ID"
+                aria-label="搜索邮箱或组织 ID"
                 class="search-inp"
               />
             </div>
           </div>
 
+          <p id="account-status-note" class="status-note hidden" role="status"></p>
+          <div id="account-batch" class="account-batch hidden" role="group" aria-label="批量管理账号">
+            <strong id="account-selected" aria-live="polite"></strong>
+            <button id="account-select-filtered" class="btn-link"></button>
+            <button id="account-clear" class="btn-link">取消选择</button>
+            <div class="batch-actions">
+              <button id="account-disable" class="btn">禁用</button>
+              <button id="account-restore" class="btn">恢复</button>
+              <button id="account-delete" class="btn btn-danger">删除</button>
+            </div>
+          </div>
           <div class="table-area">
             <table class="acc-table account-table">
               <thead>
                 <tr>
-                  <th class="col-idx">#</th>
-                  <th>邮箱</th>
+                  <th class="col-idx"><input id="account-check-all" type="checkbox" aria-label="全选本页账号" disabled /></th>
+                  <th>账号 / 套餐</th>
                   <th>状态</th>
-                  <th>套餐</th>
                   <th class="account-usage-cell">5 小时用量</th>
                   <th class="account-usage-cell">7 天用量</th>
-                  <th>创建日期</th>
-                  <th>已存活</th>
-                  <th>上次刷新</th>
+                  <th>更新时间</th>
                   <th class="col-act">操作</th>
                 </tr>
               </thead>
               <tbody id="acc-body">
                 <tr>
-                  <td colspan="10" class="empty">加载中…</td>
+                  <td colspan="7" class="empty">加载中…</td>
                 </tr>
               </tbody>
             </table>
@@ -266,13 +278,16 @@
             <div class="key-new">
               <input
                 id="key-name"
+                aria-label="密钥备注"
                 type="text"
                 class="inp"
                 placeholder="备注名称（可选）"
               />
               <input
                 id="key-value"
-                type="text"
+                aria-label="自定义密钥"
+                type="password"
+                autocomplete="new-password"
                 class="inp"
                 placeholder="自定义密钥，留空则随机生成"
               />
@@ -280,6 +295,7 @@
                 新建密钥
               </button>
             </div>
+            <div class="table-area">
             <table class="acc-table" style="margin-top: 16px">
               <thead>
                 <tr>
@@ -296,6 +312,7 @@
                 </tr>
               </tbody>
             </table>
+            </div>
           </div>
         </section>
         <section class="page hidden" id="page-api">
@@ -319,11 +336,10 @@
                 <div class="api-kicker">QUICK START</div>
                 <h3>统一接口说明</h3>
                 <p>
-                  兼容 OpenAI、Anthropic
-                  客户端，服务会自动轮询号池账号并在失败时切换。
+                  兼容 OpenAI 和 Anthropic 客户端。请求失败时，请在调用日志中按状态码或请求 ID 查看详情。
                 </p>
                 <div class="api-meta">
-                  <span>Base URL</span><code id="api-base">—</code>
+                  <span>服务地址</span><code id="api-base">—</code>
                 </div>
                 <div class="api-meta">
                   <span>OpenAI 鉴权</span
@@ -464,20 +480,31 @@
           </div>
         </section>
         <section class="page hidden" id="page-logs">
-          <div class="toolbar">
-            <button id="btn-logs-refresh" class="btn">刷新</button>
-            <button id="btn-logs-delete" class="btn" disabled>删除选中</button>
+          <header class="page-head admin-head">
+            <div class="admin-title">
+              <h2>调用日志</h2>
+              <span class="stats" id="logs-stats" role="status"></span>
+            </div>
+            <div class="toolbar">
+              <label class="check-label"><input type="checkbox" id="logs-auto" />每 5 秒自动刷新</label>
+              <button id="btn-logs-refresh" class="btn">刷新</button>
+            </div>
+          </header>
+          <form id="log-filters" role="search" aria-label="筛选调用日志">
+            <label class="check-label failures-only"><input type="checkbox" id="logs-errors" name="errors_only" value="1" />只看失败</label>
+            <input type="search" class="inp" id="logs-account" name="account" aria-label="账号片段" placeholder="账号片段" maxlength="128" autocomplete="off" spellcheck="false" />
+            <input type="search" class="inp" id="logs-model" name="model" aria-label="模型名片段" placeholder="模型名片段" maxlength="128" autocomplete="off" spellcheck="false" />
+            <input type="search" class="inp" id="logs-status" name="status" aria-label="调用状态码" placeholder="状态码，如 424" inputmode="numeric" pattern="[1-5][0-9]{2}" maxlength="3" title="请输入 100 至 599 之间的状态码" autocomplete="off" />
+            <button type="submit" class="btn btn-primary">筛选</button>
+            <button type="reset" class="btn-link" id="logs-reset">重置</button>
+          </form>
+          <div class="toolbar log-actions">
+            <button id="btn-logs-delete" class="btn btn-danger" disabled>删除选中</button>
+            <span class="auto-paused hidden" id="logs-paused" role="status">已勾选，暂停自动刷新</span>
             <form id="log-lookup" role="search">
               <input type="search" id="log-lookup-id" class="inp" placeholder="日志编号或请求 ID" aria-label="日志编号或请求 ID" spellcheck="false" autocomplete="off" maxlength="40" required />
               <button class="btn" type="submit">查详情</button>
             </form>
-            <div class="stats" id="logs-stats" role="status"></div>
-            <div class="logs-keep">
-              <span>仅保留最近</span>
-              <input id="logs-keep" type="number" min="0" value="100" />
-              <span>条</span>
-              <button id="btn-logs-trim" class="btn">清理</button>
-            </div>
           </div>
 
           <section id="logs-live" class="logs-live hidden" aria-label="进行中的流式调用"></section>
@@ -489,7 +516,7 @@
                   <th><input id="logs-check-all" type="checkbox" aria-label="全选本页" /></th>
                   <th class="log-time">时间</th>
                   <th class="log-account-col">账号</th>
-                  <th class="log-model-col">模型</th>
+                  <th class="log-model-col">模型 / 思考强度</th>
                   <th class="log-mode">响应方式</th>
                   <th class="log-tps" title="流式直出速率为估算，缓冲交付显示状态">TPS</th>
                   <th class="log-status-col">状态码</th>
@@ -517,6 +544,15 @@
               </select>
             </label>
           </div>
+          <details class="log-maintenance">
+            <summary>清理历史日志</summary>
+            <div class="logs-keep">
+              <label for="logs-keep">全库仅保留最近</label>
+              <input id="logs-keep" type="number" min="0" value="100" required />
+              <span>条</span>
+              <button id="btn-logs-trim" class="btn btn-danger">清理</button>
+            </div>
+          </details>
         </section>
         <section class="page hidden log-detail-page" id="page-log-detail">
           <header class="log-detail-page-head">
@@ -555,6 +591,7 @@
                     id="cfg-retry_count"
                     type="number"
                     min="0"
+                    required
                     placeholder="0 = 自动"
                     class="inp"
                   />
@@ -565,6 +602,7 @@
                     id="cfg-max_chat_history_length"
                     type="number"
                     min="1"
+                    required
                     class="inp"
                   />
                 </label>
@@ -581,7 +619,7 @@
             <div class="settings-section">
               <div class="block-title">状态监测</div>
               <p class="block-desc">
-                后台会定时查询每个账号，更新账号状态并处理已失效账号。
+                定时检查会跳过禁用账号。自动移除只处理明确失效的会话，校验错误的账号会保留。
               </p>
               <div class="settings-grid">
                 <label class="field"
@@ -614,10 +652,10 @@
             </div>
 
             <div class="form-actions">
-              <button id="btn-cfg-save" class="btn btn-primary">
+              <button id="btn-cfg-save" class="btn btn-primary" disabled>
                 保存设置
               </button>
-              <span class="cfg-hint">保存后即时生效，无需重启</span>
+              <span class="cfg-hint" id="cfg-status" role="status">正在读取设置…</span>
               <button id="btn-connection-check" class="btn">连接诊断</button>
             </div>
             <div id="connection-check-result" role="status" aria-live="polite"></div>
@@ -643,16 +681,14 @@
       <div id="version-history" class="modal-body detail-body version-history" tabindex="0" aria-label="版本更新记录">正在读取更新记录…</div>
       <div class="version-footer"><a class="nav-link" href="https://github.com/basketikun/claude2api" target="_blank" rel="noopener noreferrer">前往GitHub</a></div>
     </dialog>
-    <div id="confirm-mask" class="modal-mask hidden">
-      <div class="modal">
+    <dialog id="confirm-mask" class="modal" aria-labelledby="confirm-title" aria-describedby="confirm-body">
         <div class="modal-title" id="confirm-title">确认操作</div>
         <div class="modal-body" id="confirm-body"></div>
         <div class="modal-actions">
-          <button id="confirm-cancel" class="btn">取消</button>
+          <button id="confirm-cancel" class="btn" autofocus>取消</button>
           <button id="confirm-ok" class="btn btn-danger-solid">确认删除</button>
         </div>
-      </div>
-    </div>
+    </dialog>
     <div id="detail-mask" class="modal-mask hidden">
       <div class="modal modal-lg">
         <div class="modal-head">
