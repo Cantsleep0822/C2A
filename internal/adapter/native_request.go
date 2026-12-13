@@ -273,6 +273,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		r.System = strings.Join(append(baseInstructions, resultInstructions...), "\n\n")
 		r.SystemProvided = true
 	}
+	kind := nativeRequestKind(r.System)
 	if r.ResumeID != "" || r.HasToolHistory {
 		if endpoint == "messages" && len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
 			r.Continue = true
@@ -293,6 +294,15 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 		r.Text = strings.Join(texts, "\n\n")
 	} else {
+		// v1.3.21 included role prefixes even for a single review message.
+		// Restore that formatting before joining the body. A default effort
+		// is not an explicit request to change the account preference.
+		if endpoint == "chat/completions" && kind == "permission_check" && len(r.Tools) == 0 && len(r.Managed) == 0 {
+			r.QuotedConversation = true
+			if !r.Thinking.Explicit && r.Thinking.Effort == "" {
+				r.Thinking.Effort = "high"
+			}
+		}
 		var parts []string
 		for _, m := range messages {
 			if m.Role != "user" {
@@ -312,7 +322,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 		r.Text = strings.Join(parts, "\n\n")
 	}
-	switch nativeRequestKind(r.System) {
+	switch kind {
 	case "session_title", "permission_check":
 		r.QuotedConversation = true
 	}

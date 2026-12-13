@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 `v1.4.11`。[Ultracode 469 条请求核对与修复](docs/ULTRACODE_1411.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 `v1.4.13`。[Auto Mode 旧版对照及复测范围](docs/ULTRACODE_1413.md) · [Ultracode 调查](docs/ULTRACODE_1412.md) · [第三轮 905 条调用核对表](docs/ULTRACODE_1412_REQUESTS.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时通常沿用网页默认值。独立、无工具的 Claude Code Chat 权限审查按 v1.3.21 使用缺省 `high`。显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -45,7 +45,8 @@
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
 - 原始调用 ID 自动定位待回传结果。普通追问可使用历史中最近的工具 ID，或带上响应头提供的 `X-Native-Session-ID`。关闭自动删会话后，从空闲回收或重启中恢复也会继续使用原网页会话。
 - 网页指令通过会话文本传递。首轮发送一次 system，热会话沿用历史。冷恢复时调用方仍应提供原 system，网关按已保存的摘要检查已交付前缀，只转发需要补交的文本。缺少摘要的旧检查点沿用完整发送行为。旧工具历史无法恢复到原会话时返回 `native_session_lost`，Claude Code 收到 424，其他客户端收到 422。
-- 工具结果的 ID、内容和显式 `is_error` 保持结构化。同轮附加文字以带标签的内容块提交，Claude Code 在成功交接后发来的独立消息会作为新用户轮次处理。结果内部的多模态块保留。
+- 工具结果的 ID、内容和显式 `is_error` 保持结构化。Claude Code 经 Chat Completions 在回执后追加独立用户消息时，网关先确认回执并停止原生成，再提交用户轮次。工具内部的文字、关联图片和独立系统提醒保留原有归属。仅在接入层省略错误标记时识别特定的客户端错误格式。
+- 管理后台可用日志编号或完整 `req_` 请求 ID 查看详情。权限审查接口失败时不产生放行决定。凭据状态、操作权限和模型额度分开显示。公网入口可能早于内部生成时限中断长请求，参见 [Railway 公网时限](https://docs.railway.com/networking/public-networking/specs-and-limits)。
 - 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
 - 证据续接后若上游选中未注册的网页工具，网关会拦截交付。在确认原生成停止、最近一次调用和回执匹配、已发送正文一致且未记录该网页动作后，可在同一网页会话续接一次。成功时标记为 `same_conversation`。无法核实时保留暂停状态。再次请求若沿用旧失败，可按 `original_request_id` 找到首次中断。[22 条调用核对与验证](docs/ULTRACODE_2026-12-12_424.md)
 - 每次 API 生成最多 20 分钟，待回执或暂停会话的空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，上游也有独立等待期限。识别出的 Claude Code 结束工具在 45 秒无回执后由清理器停止生成。已完成回合释放生成名额。开启保留网页会话时，SQLite/Turso 保存续接位置和指令匹配信息。冷恢复时由客户端重新提供工具定义。主动 DELETE 会话会撤销续接绑定。

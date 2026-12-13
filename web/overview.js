@@ -25,11 +25,11 @@ function initOverview(root, api, showMsg) {
       const summary = usage.summary;
       const success = summary.requests ? `${(summary.successes / summary.requests * 100).toFixed(1)}%` : "—";
       const metrics = [
-        ["账号数", numbers.format(usage.accounts), `${numbers.format(usage.active_accounts)} 个账号凭据正常`],
+        ["账号数", numbers.format(usage.accounts), `${numbers.format(usage.active_accounts)} 条有效凭据记录，操作权限见账号管理`],
         ["请求数", numbers.format(summary.requests), `成功率 ${success}`],
         ["总 Token · 估算", numbers.format(summary.total_tokens), `输入 ${shortNumbers.format(summary.input_tokens)} · 输出 ${shortNumbers.format(summary.output_tokens + summary.thinking_tokens)}`],
         ["可见思考 · 估算", numbers.format(summary.thinking_tokens), "缓存用量未提供"],
-        ["平均首字", summary.first_token_samples ? `${(summary.first_token_ms / 1000).toFixed(2)} s` : "—", `${numbers.format(summary.first_token_samples)} 个有输出的请求`],
+        ["平均首次输出", summary.first_token_samples ? `${(summary.first_token_ms / 1000).toFixed(2)} s` : "—", `${numbers.format(summary.first_token_samples)} 次有记录，含思考、正文或工具`],
       ];
       $("#overview-metrics").innerHTML = metrics.map(([label, value, detail]) => `<div class="overview-metric"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></div>`).join("");
       $("#overview-success").textContent = `${success} 成功率`;

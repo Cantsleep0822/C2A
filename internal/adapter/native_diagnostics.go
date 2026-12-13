@@ -28,8 +28,8 @@ func requestedNativeOutputLimit(body map[string]json.RawMessage, endpoint string
 	return nil
 }
 
-// These signatures only label logs. They are caller-supplied and cannot grant
-// permissions or alter the request's routing.
+// These caller-supplied signatures label logs and identify message formats.
+// They cannot grant permissions or alter the request's routing.
 func nativeRequestKind(system string) string {
 	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
 	system = strings.TrimSpace(system)
@@ -51,6 +51,79 @@ func nativeRequestKind(system string) string {
 	}
 }
 
+// Classify only the last complete review entry, after dispatch. Keep the
+// audit label independent of model selection, tool authorization and output.
+func nativeReviewSubject(text string) string {
+	const closeTag = "</transcript>"
+	text = strings.TrimPrefix(text, "user: ")
+	if !strings.HasPrefix(text, "<transcript>") {
+		return ""
+	}
+	end := strings.LastIndex(text, closeTag)
+	if end < 0 {
+		return ""
+	}
+	history := strings.TrimRight(text[:end], " \r\n\t")
+	line := history[strings.LastIndexByte(history, '\n')+1:]
+	// Unrecognized, mixed or unusually large records stay unclassified.
+	if len(line) == 0 || len(line) > 64<<10 {
+		return ""
+	}
+	var entry map[string]*string
+	if json.Unmarshal([]byte(line), &entry) != nil || len(entry) != 1 {
+		return ""
+	}
+	switch {
+	case entry["Bash"] != nil:
+		return "Bash"
+	case entry["Workflow"] != nil:
+		return "Workflow"
+	case entry["user"] != nil:
+		user := *entry["user"]
+		if strings.Contains(user, "<subagent_hand_back>") && strings.HasSuffix(user, "</subagent_hand_back>") {
+			return "subagent_hand_back"
+		}
+	}
+	return ""
+}
+
+// Requests rejected during admission never reach prepareNative. Use the
+// already-bound input for logging only. No tool handling, media loading,
+// session lookup or copying of conversation history is needed here.
+func admissionAudit(body map[string]json.RawMessage, endpoint, model string, stream bool, input any) *repository.APILog {
+	var instructions []string
+	appendInstruction := func(raw json.RawMessage) {
+		text, _ := flattenContent(raw)
+		if text = service.NativeSystemInstructions(text, true); text != "" {
+			instructions = append(instructions, text)
+		}
+	}
+	switch req := input.(type) {
+	case *openAIChatRequest:
+		for _, m := range req.Messages {
+			if nativeInstructionRole(m.Role) {
+				appendInstruction(m.Content)
+			} else {
+				break
+			}
+		}
+	case *anthropicRequest:
+		appendInstruction(req.System)
+	case *responsesRequest:
+		instructions = append(instructions, service.NativeSystemInstructions(req.Instructions, true))
+	}
+	d := &repository.NativeLogDiagnostics{
+		RequestKind: nativeRequestKind(strings.Join(instructions, "\n\n")),
+		OutputLimit: requestedNativeOutputLimit(body, endpoint),
+	}
+	// A malformed or conflicting option must not overwrite the actual
+	// admission failure or look like an accepted effort.
+	if thinking, err := service.ParseThinkingOptions(body, model); err == nil {
+		d.Effort, d.EffortField = thinking.Effort, thinking.EffortField
+	}
+	return &repository.APILog{Model: model, Stream: stream, NativeDiagnostics: d}
+}
+
 type nativeCallTrace struct {
 	started time.Time
 	mu      sync.Mutex
@@ -62,6 +135,16 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	defer trace.mu.Unlock()
 	at := max(1, time.Since(trace.started).Milliseconds())
 	switch event.Stage {
+	case "client_tool_started":
+		if trace.details.ToolStartMs == 0 {
+			trace.details.ToolStartMs = at
+		}
+		return
+	case "client_tool_validated":
+		if trace.details.ToolStartMs > 0 && trace.details.ToolValidatedMs == 0 {
+			trace.details.ToolValidatedMs = at
+		}
+		return
 	case "buffered_tool_output":
 		trace.details.BufferedToolOutput = true
 		return

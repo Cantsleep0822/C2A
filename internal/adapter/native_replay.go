@@ -26,6 +26,7 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 	// identical response, with the original tool IDs, under the session lock.
 	var deliveryErr error
 	var usage repository.TextUsage
+	timing := nativeStreamTiming{started: started, trace: &nativeCallTrace{started: started}}
 	replayed := replayNativePendingTurn(nativeOwner(c), out, prior.fallbackDelivery, func() bool {
 		if c.Request.Context().Err() != nil ||
 			(prior.fallbackDelivery && !nativeRequests.claimFallback(key, prior.requestID)) {
@@ -41,11 +42,13 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		}
 		if stream {
 			wire := newNativeOutput(c, endpoint, model, out.Metadata)
+			wire.timing = &timing
 			for i, block := range out.Blocks {
 				wire.event(service.NativeEvent{Type: "start", Index: i, Block: block})
 				wire.event(service.NativeEvent{Type: "stop", Index: i, Block: block})
 			}
 			wire.finish(out, usage, includeUsage)
+			timing.delivery = wire.sseWriter.delivery(started)
 			if wire.sseWriter.err != nil {
 				deliveryErr = cancelledNativeStream()
 			}
@@ -65,7 +68,6 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		if c.Request.Context().Err() != nil {
 			deliveryErr = cancelledNativeStream()
 		}
-		timing := nativeStreamTiming{started: started, trace: &nativeCallTrace{started: started}}
 		stage := "pending_read_response_replayed"
 		if prior.fallbackDelivery {
 			stage = "pending_tool_response_delivered"

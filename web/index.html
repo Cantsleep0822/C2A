@@ -187,7 +187,10 @@
                 全部 <span class="cnt" id="cnt-all">0</span>
               </button>
               <button class="tab" data-status="active">
-                正常 <span class="cnt" id="cnt-active">0</span>
+                未见异常 <span class="cnt" id="cnt-active">0</span>
+              </button>
+              <button class="tab" data-status="denied" title="近期记录到上游拒绝准备操作。同时限额时计入限额，具体原因见账号状态。">
+                操作被拒 <span class="cnt" id="cnt-denied">0</span>
               </button>
               <button class="tab" data-status="expired">
                 已失效 <span class="cnt" id="cnt-expired">0</span>
@@ -464,6 +467,10 @@
           <div class="toolbar">
             <button id="btn-logs-refresh" class="btn">刷新</button>
             <button id="btn-logs-delete" class="btn" disabled>删除选中</button>
+            <form id="log-lookup" role="search">
+              <input type="search" id="log-lookup-id" class="inp" placeholder="日志编号或请求 ID" aria-label="日志编号或请求 ID" spellcheck="false" autocomplete="off" maxlength="40" required />
+              <button class="btn" type="submit">查详情</button>
+            </form>
             <div class="stats" id="logs-stats" role="status"></div>
             <div class="logs-keep">
               <span>仅保留最近</span>
@@ -474,6 +481,7 @@
           </div>
 
           <section id="logs-live" class="logs-live hidden" aria-label="进行中的流式调用"></section>
+          <div id="logs-checks" class="logs-checks hidden" role="status"></div>
           <div class="table-area">
             <table class="acc-table log-table">
               <thead>

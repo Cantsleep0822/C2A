@@ -43,6 +43,7 @@ var runner Runner = service.Dispatcher{}
 func bindRequest(c *gin.Context, out any) (json.RawMessage, error) {
 	start := time.Now()
 	ingress := &repository.RequestIngress{StartedAt: c.GetTime("api_started"), DeclaredBytes: c.Request.ContentLength}
+	ingress.RailwayRequestID = railwayRequestID(c.Request.Header)
 	if ingress.StartedAt.IsZero() {
 		ingress.StartedAt = start
 	}
@@ -292,7 +293,12 @@ type sseWriter struct {
 	w            gin.ResponseWriter
 	controller   *http.ResponseController
 	writeTimeout time.Duration
+	buf          bytes.Buffer
 	frames       int
+	bytesSent    int64
+	lastFlush    time.Time
+	textBytes    int64
+	reasonBytes  int64
 	err          error
 }
 
@@ -319,15 +325,19 @@ func (s *sseWriter) write(prefix string, payload any) {
 	if s.err != nil {
 		return
 	}
-	b, err := json.Marshal(payload)
-	if err != nil {
+	// Encode appends a newline. Reuse one private frame per connection,
+	// preserving the single Write + Flush boundary for every delta.
+	s.buf.Reset()
+	s.buf.WriteString(prefix)
+	if err := json.NewEncoder(&s.buf).Encode(payload); err != nil {
 		s.err = err
 		return
 	}
-	frame := make([]byte, 0, len(prefix)+len(b)+2)
-	frame = append(frame, prefix...)
-	frame = append(frame, b...)
-	s.frame(append(frame, '\n', '\n'))
+	s.buf.WriteByte('\n')
+	s.frame(s.buf.Bytes())
+	if s.buf.Cap() > 64<<10 {
+		s.buf = bytes.Buffer{}
+	}
 }
 
 func (s *sseWriter) frame(frame []byte) {
@@ -337,7 +347,11 @@ func (s *sseWriter) frame(frame []byte) {
 	if s.writeTimeout != 0 && s.controller.SetWriteDeadline(time.Now().Add(s.writeTimeout)) == nil {
 		defer s.controller.SetWriteDeadline(time.Time{})
 	}
-	_, s.err = s.w.Write(frame)
+	n, err := s.w.Write(frame)
+	s.err = err
+	if s.err == nil && n != len(frame) {
+		s.err = io.ErrShortWrite
+	}
 	if s.err == nil {
 		s.err = s.controller.Flush()
 		if errors.Is(s.err, http.ErrNotSupported) {
@@ -345,8 +359,24 @@ func (s *sseWriter) frame(frame []byte) {
 		}
 		if s.err == nil {
 			s.frames++
+			s.bytesSent += int64(n)
+			s.lastFlush = time.Now()
 		}
 	}
+}
+
+func (s *sseWriter) delivery(start time.Time) *repository.StreamDelivery {
+	if s == nil || s.frames == 0 && s.err == nil {
+		return nil
+	}
+	d := &repository.StreamDelivery{
+		Frames: s.frames, Bytes: s.bytesSent, WriteFailed: s.err != nil,
+		ChatTextBytes: s.textBytes, ReasoningBytes: s.reasonBytes,
+	}
+	if !s.lastFlush.IsZero() {
+		d.LastFlushMs = max(1, s.lastFlush.Sub(start).Milliseconds())
+	}
+	return d
 }
 
 func (s *sseWriter) data(payload any) { s.write("data: ", payload) }

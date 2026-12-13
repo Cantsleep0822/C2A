@@ -265,11 +265,31 @@ func newChatStream(c *gin.Context, model string) *chatStream {
 	return &chatStream{newSSE(c), "chatcmpl-" + shortID(), model, time.Now().Unix()}
 }
 
+// A Chat stream emits one choice per delta. Avoid rebuilding and sorting
+// nested maps on every frame, including keepalives and tool arguments.
+type chatChoice struct {
+	Delta  gin.H `json:"delta"`
+	Finish any   `json:"finish_reason"`
+	Index  int   `json:"index"`
+}
+
+type chatChunk struct {
+	Choices [1]chatChoice `json:"choices"`
+	Created int64         `json:"created"`
+	ID      string        `json:"id"`
+	Model   string        `json:"model"`
+	Object  string        `json:"object"`
+}
+
 func (s *chatStream) send(delta gin.H, finish any) {
-	s.data(gin.H{
-		"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,
-		"choices": []gin.H{{"index": 0, "delta": delta, "finish_reason": finish}},
+	s.data(chatChunk{
+		ID: s.id, Object: "chat.completion.chunk", Created: s.created, Model: s.model,
+		Choices: [1]chatChoice{{Delta: delta, Finish: finish}},
 	})
+	if s.err == nil {
+		s.textBytes += int64(len(strValue(delta["content"])))
+		s.reasonBytes += int64(len(strValue(delta["reasoning_content"])))
+	}
 }
 
 func (s *chatStream) finish(reason string, usage repository.TextUsage, includeUsage bool) {

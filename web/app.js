@@ -116,12 +116,25 @@ function activeRateLimits(account) {
   return (account.rate_limits || []).filter((limit) => Date.parse(limit.until) > Date.now());
 }
 
+const setupStages = { thinking_settings: "思考设置", conversation_creation: "创建会话" };
+
+function activeSetupDenials(a) {
+  const now = Date.now();
+  return Object.entries(a.native_setup_denials || {}).filter(([stage, until]) =>
+    Object.hasOwn(setupStages, stage) && Date.parse(until) > now);
+}
+
 function statusOf(a) {
   const credential = a.credential_status || (a.status === "limited" ? "active" : a.status);
   if (credential === "organization_unavailable" || credential === "identity_mismatch") return "error";
   if (credential !== "expired" && activeRateLimits(a).length) return "limited";
+  if (credential === "active" && activeSetupDenials(a).length) return "denied";
   return credential || "unknown";
 }
+
+const accountLabels = {
+  active: "未见异常", limited: "限额", denied: "操作被拒", expired: "已失效", error: "错误", unknown: "未查询",
+};
 
 function rateLimitText(account) {
   return activeRateLimits(account).map((limit) => {
@@ -262,12 +275,10 @@ function accountStatusBadge(account) {
     const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
     badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until))}</small><small>${limits.some((limit) => limit.source === "fallback") ? "退避至此时重试" : "到期自动恢复"}</small></span>`;
   }
-  const operations = { conversation_creation: "建会话", thinking_settings: "思考设置" };
-  const denials = Object.entries(account.native_setup_denials || {}).filter(([operation, until]) =>
-    Object.hasOwn(operations, operation) && Date.parse(until) > Date.now());
+  const denials = activeSetupDenials(account);
   if (!denials.length) return badge;
-  const label = denials.map(([operation]) => operations[operation]).join("、") + "被拒（403）";
-  const detail = denials.map(([operation, until]) => `${operations[operation]}暂停至 ${fmtTime(until)}`).join("\n");
+  const label = denials.map(([operation]) => setupStages[operation]).join("、") + "（403）";
+  const detail = denials.map(([operation, until]) => `${setupStages[operation]}被拒，记录有效至 ${fmtTime(until)}`).join("\n");
   return `<span class="account-limit">${badge}<small title="${esc(detail)}">${esc(label)}</small></span>`;
 }
 
@@ -275,6 +286,7 @@ function statusCounts() {
   const c = {
     all: ACCOUNTS.length,
     active: 0,
+    denied: 0,
     limited: 0,
     expired: 0,
     error: 0,
@@ -292,12 +304,14 @@ function renderStats() {
   const c = statusCounts();
   $("#stats").innerHTML =
     `<span>账号 <b>${c.all}</b></span>` +
-    `<span>正常 <b>${c.active}</b></span>` +
+    `<span>未见异常 <b>${c.active}</b></span>` +
+    `<span>操作被拒 <b>${c.denied}</b></span>` +
     `<span>限额 <b>${c.limited}</b></span>` +
     `<span>失效 <b>${c.expired}</b></span>` +
-    `<span>错误 <b>${c.error}</b></span>`;
+    `<span>错误 <b>${c.error}</b></span>` +
+    `<span>未查询 <b>${c.unknown}</b></span>`;
 
-  for (const k of ["all", "active", "limited", "expired", "error", "unknown"]) {
+  for (const k of Object.keys(c)) {
     const el = $("#cnt-" + k);
     if (el) el.textContent = c[k];
   }
@@ -305,14 +319,7 @@ function renderStats() {
 
 function statusBadge(status) {
   status = status || "unknown";
-  const label =
-    {
-      active: "正常",
-      limited: "限额",
-      expired: "已失效",
-      error: "错误",
-      unknown: "未查询",
-    }[status] || status;
+  const label = accountLabels[status] || status;
   return `<span class="badge ${status}">${esc(label)}</span>`;
 }
 
@@ -418,13 +425,18 @@ function renderPager(total, totalPages) {
 }
 
 function rerender() {
+  nextStatusExpiry = Infinity;
+  for (const account of ACCOUNTS) {
+    for (const limit of activeRateLimits(account)) nextStatusExpiry = Math.min(nextStatusExpiry, Date.parse(limit.until));
+    for (const [, until] of activeSetupDenials(account)) nextStatusExpiry = Math.min(nextStatusExpiry, Date.parse(until));
+  }
   renderStats();
   renderTable();
   updateDetailUsage();
 }
 
 let accountsLoading = false;
-let nextQuotaExpiry = Infinity;
+let nextStatusExpiry = Infinity;
 async function loadAccounts() {
   if (accountsLoading) return;
   accountsLoading = true;
@@ -432,7 +444,6 @@ async function loadAccounts() {
     const data = await api("/api/accounts");
     checkDashboardRevision(data.web_revision);
     ACCOUNTS = data.accounts || [];
-    nextQuotaExpiry = Math.min(Infinity, ...ACCOUNTS.flatMap((a) => activeRateLimits(a).map((limit) => Date.parse(limit.until))));
     rerender();
     const capacity = data.native;
     if (capacity) {
@@ -456,8 +467,7 @@ setInterval(async () => {
   await loadAccounts();
 }, 30000);
 setInterval(() => {
-  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden") || Date.now() < nextQuotaExpiry) return;
-  nextQuotaExpiry = Math.min(Infinity, ...ACCOUNTS.flatMap((a) => activeRateLimits(a).map((limit) => Date.parse(limit.until))));
+  if (document.hidden || currentRole !== "admin" || $("#page-accounts").classList.contains("hidden") || Date.now() < nextStatusExpiry) return;
   rerender();
 }, 1000);
 
@@ -621,8 +631,10 @@ async function openDetail(email) {
     ["邮箱", a.email],
     [
       "状态",
-      { active: "正常", limited: "限额", expired: "已失效", error: "错误", unknown: "未查询" }[statusOf(a)] || statusOf(a),
+      accountLabels[statusOf(a)] || statusOf(a),
     ],
+    ["凭据记录", accountLabels[a.credential_status] || a.credential_status || "未查询"],
+    ["准备操作", activeSetupDenials(a).map(([op]) => `${setupStages[op]}被拒（403）`).join("、") || "未记录有效的拒绝状态"],
     ["组织 UUID", a.org_uuid || "—"],
     ["套餐", accountPlanText(a.subscription_plan)],
     ["套餐可用模型", a.models?.length ? a.models.map((model) => model.id).join("、") : "请刷新账号"],
@@ -737,6 +749,7 @@ async function checkConnection() {
 
 let chatHistory = [];
 let chatImages = [];
+let chatController;
 
 function renderMarkdown(value) {
   let s = esc(value || "");
@@ -778,7 +791,7 @@ function renderChat() {
       const isUser = m.role === "user";
       return `<div class="chat-row ${isUser ? "user" : "assistant"}">
       <div class="chat-avatar">${isUser ? "你" : '<img src="/static/claude.svg" alt="Claude">'}</div>
-      <div class="chat-bubble">${imgs}${text ? `<div class="chat-text">${text}</div>` : ""}</div>
+      <div class="chat-bubble">${imgs}${text ? `<div class="chat-text">${text}</div>` : ""}${m.failure ? `<div class="chat-error">${esc(m.failure)}</div>` : ""}</div>
     </div>`;
     })
     .join("");
@@ -859,7 +872,56 @@ async function readChatImages(files) {
     .join("");
 }
 
+function chatFailure(data, status, headerID) {
+  const error = data?.error;
+  const id = error?.request_id || data?.request_id || headerID;
+  const code = error?.status || status;
+  const reason = error?.message || error?.type || "流式请求失败";
+  return new Error([code ? `HTTP ${code}` : "", reason, id].filter(Boolean).join(" · "));
+}
+
+// A dropped stream may contain valid partial text. Keep it on screen, but
+// never treat a bare EOF or the local diagnostic as an assistant answer.
+async function readChatStream(response, append) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const requestID = response.headers.get("request-id");
+  let buffer = "";
+  let reason;
+  let nativeReason;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop();
+      for (const event of events) {
+        const raw = event.split(/\r?\n/).filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).trimStart()).join("\n").trim();
+        if (!raw) continue;
+        if (raw === "[DONE]") {
+          if (!reason) throw new Error("流已结束，缺少结束原因");
+          if (reason === "length") throw new Error(nativeReason === "tool_use_limit" ? "达到上游工具次数上限" : "输出达到上限，回答不完整");
+          if (reason !== "stop") throw new Error(`回答未正常结束（${reason}）`);
+          return;
+        }
+        const data = JSON.parse(raw);
+        if (data.error) throw chatFailure(data, null, requestID);
+        const choice = data.choices?.[0];
+        if (choice?.finish_reason) reason = choice.finish_reason;
+        if (choice?.delta?.native_stop_reason) nativeReason = choice.delta.native_stop_reason;
+        if (choice?.delta?.content) append(choice.delta.content);
+      }
+      if (done) throw new Error("连接中断，未收到流结束标记");
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 async function sendTestChat() {
+  if (chatController) return;
   const model = $("#test-model").value;
   if (!model) return showMsg("请先选择可用模型", "err");
   const key = authToken;
@@ -879,16 +941,20 @@ async function sendTestChat() {
       image_url: { url: x.url },
     })),
   ];
-  chatHistory.push({ role: "user", content });
-  chatHistory.push({ role: "assistant", content: "" });
+  const controller = chatController = new AbortController();
+  const user = { role: "user", content };
+  const reply = { role: "assistant", content: "" };
+  chatHistory.push(user, reply);
   $("#test-message").value = "";
   chatImages = [];
   $("#chat-attachments").innerHTML = "";
   renderChat();
   const started = performance.now();
+  let frame;
   try {
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
+      signal: controller.signal,
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + key,
@@ -897,41 +963,34 @@ async function sendTestChat() {
         model,
         stream: true,
         reasoning_effort: $("#test-effort").value,
-        messages: chatHistory.slice(0, -1),
+        messages: chatHistory.slice(0, -1).filter(m => !m.excluded),
       }),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      throw new Error(data.error?.message || `HTTP ${res.status}`);
+      throw chatFailure(data, res.status, res.headers.get("request-id"));
     }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-      const events = buffer.split("\n\n");
-      buffer = events.pop() || "";
-      for (const event of events) {
-        const line = event.split("\n").find((x) => x.startsWith("data: "));
-        if (!line) continue;
-        const raw = line.slice(6).trim();
-        if (raw === "[DONE]") continue;
-        const data = JSON.parse(raw);
-        if (data.error) throw new Error(data.error.message || data.error.type || "流式请求失败");
-        const delta = data.choices?.[0]?.delta?.content || "";
-        chatHistory[chatHistory.length - 1].content += delta;
-        renderChat();
-      }
-      if (done) break;
-    }
-    hint.textContent = `耗时 ${Math.round(performance.now() - started)} ms`;
+    await readChatStream(res, delta => {
+      reply.content += delta;
+      if (frame == null) frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (chatController === controller) renderChat();
+      });
+    });
+    if (!reply.content) throw new Error("未收到回答正文");
+    if (chatController === controller) hint.textContent = `耗时 ${Math.round(performance.now() - started)} ms`;
   } catch (e) {
-    chatHistory[chatHistory.length - 1].content = "请求失败：" + e.message;
-    renderChat();
-    hint.textContent = "";
+    if (chatController !== controller) return;
+    user.excluded = reply.excluded = true;
+    reply.failure = e.message;
+    hint.textContent = "本轮未完成，不计入后续对话";
   } finally {
-    btn.disabled = false;
+    if (frame != null) cancelAnimationFrame(frame);
+    if (chatController === controller) {
+      chatController = undefined;
+      btn.disabled = false;
+      renderChat();
+    }
   }
 }
 
@@ -1014,10 +1073,14 @@ async function deleteKey(id) {
 }
 
 let logsPage = 1;
-let logsPageSize = 10;
+let logsPageSize = Number($("#logs-page-size").value) || 10;
 let logsTotal = 0;
 let liveLogsGeneration = 0;
 let liveLogsTimer;
+let logsRevision;
+let logsRequest = 0;
+let logsPending = false;
+let detailRequestID = 0;
 const fmtSeconds = (ms) => ms ? `${(ms / 1000).toFixed(2)} s` : "—";
 const logNumbers = new Intl.NumberFormat("zh-CN");
 
@@ -1089,17 +1152,42 @@ const logTimelineStages = {
   web_shell_unverified: "网页沙箱 Bash 的执行状态无法确认，未在本地重放",
   web_tool_unverified: "网页工具状态无法安全还原，未在本地重放",
   tool_result_system_update: "上游已接收本轮回执及追加系统消息",
+  separate_user_turn: "已确认工具回执并停止原生成，后续用户消息独立提交",
 };
 
 const logSetupAccountChecks = {
   account_check_session_rejected: "同账号查询返回 401",
-  account_check_forbidden: "同账号查询也被拒",
+  account_check_forbidden: "同账号只读查询也返回 403",
   account_check_unconfirmed: "账号查询未能确认当前状态",
   account_check_identity_mismatch: "查询返回的账号与入池记录不符",
   account_check_organization_unconfirmed: "无法确认入池组织的会籍",
   account_check_organization_matched: "账号身份和组织会籍匹配，准备操作被拒",
   account_check_organization_missing: "账号结果未列出入池组织",
 };
+
+function logSetupDenial(log) {
+  if (log.success || log.status_code !== 403 || log.source === "mirror" || log.native_diagnostics?.web_generation) return "";
+  const d = log.native_diagnostics;
+  const stage = d?.setup_denied_stage || logErrorFields(log)?.upstream_stage;
+  if (stage && Object.hasOwn(setupStages, stage)) return setupStages[stage];
+  // Earlier versions only recorded a timeline. Never infer this from a
+  // 403 alone, or from a prior setup failure followed by a generation.
+  const last = d?.timeline?.at(-1);
+  if (!d?.web_generation && !log.first_upstream_ms && !log.continuation_phase &&
+      log.error?.startsWith("upstream_access_denied:") && last?.stage === "account_setup_denied" &&
+      last.status === 403 && Object.hasOwn(setupStages, last.phase)) return setupStages[last.phase];
+  return "";
+}
+
+function logUsageState(log) {
+  if (log.success) return "";
+  const d = log.native_diagnostics;
+  if (logSetupDenial(log) || logIngressFailure(log)) return "未生成";
+  if (log.original_request_id && d?.previous_failure) return "沿用原失败";
+  if (log.stream && (d?.delivery?.chat_text_bytes || d?.delivery?.reasoning_bytes || d?.first_client_ms ||
+      log.first_reasoning_ms || log.first_text_ms || log.first_tool_ms)) return "流未完成";
+  return log.input_tokens || log.output_tokens || log.thinking_tokens ? "" : "用量未知";
+}
 
 const logRecoveryReasons = {
   recovery_disabled: "部署配置未启用证据续接",
@@ -1202,9 +1290,31 @@ function logIngressDetails(log) {
     ? logMeta("网关结束时间", precise(new Date(start.getTime() + entry.elapsed_ms)), "按网关开始时间和总耗时计算，精度约 1 ms")
     : "";
   return logMeta("网关开始处理", local, "浏览器本地时间，收到请求头后开始计时") + finish +
+    (entry.railway_request_id ? logMeta("Railway 请求 ID", entry.railway_request_id, "来自入口请求头，可与平台 HTTP 日志核对") : "") +
     logMeta("网关总耗时", elapsed, "从进入网关到处理结束，含请求体读取") +
     logMeta("读取请求体", read, `${received} · ${length}`) +
     (entry.failure ? logMeta("转发前终止", entry.failure, "未向模型提交本次请求") : "");
+}
+
+function streamDeliveryDetails(log) {
+  const d = log.native_diagnostics;
+  const delivery = d?.delivery;
+  const total = d?.ingress?.elapsed_ms;
+  const edge = d?.ingress?.railway_request_id;
+  let details = "";
+  if (delivery) {
+    const last = delivery.last_flush_ms ? fmtSeconds((d.ingress?.before_native_ms ?? 0) + delivery.last_flush_ms) : "无";
+    details += logMeta("网关流式写出", `${logNumbers.format(delivery.frames)} 帧 · ${logNumbers.format(delivery.bytes)} 字节`,
+      `末次成功刷新 ${last}，含协议帧和心跳。网关写出不保证客户端已接收。${delivery.write_failed ? "后续写出失败。" : ""}`);
+    if (log.endpoint === "chat/completions" && (delivery.chat_text_bytes || delivery.reasoning_bytes)) {
+      details += logMeta("已写出 Chat 内容", `正文 ${logNumbers.format(delivery.chat_text_bytes || 0)} 字节 · 思考 ${logNumbers.format(delivery.reasoning_bytes || 0)} 字节`,
+        "按 UTF-8 统计内容增量，不含工具参数。断流时可能没有完整内容块可估算用量。");
+    }
+  }
+  if (log.status_code === 499 && edge && Math.abs(total - 900000) <= 3000) {
+    details += logMeta("传输时限线索", "连接在约 15 分钟时中断", "时间与 Railway 公网 HTTP 时限接近。请用入口请求 ID 核实，心跳不能延长总时限。");
+  }
+  return details;
 }
 
 function logFirstFrame(log) {
@@ -1213,9 +1323,68 @@ function logFirstFrame(log) {
   return frame ? (d?.ingress?.before_native_ms ?? 0) + frame : 0;
 }
 
+function firstFrameLabel(log) {
+  if (!log.native_diagnostics?.first_client_ms) return "首次输出";
+  const first = log.first_token_ms;
+  if (first && first === log.first_reasoning_ms && first !== log.first_text_ms && first !== log.first_tool_ms) return "首帧·思考";
+  if (first && first === log.first_text_ms && first !== log.first_tool_ms) return "首帧·正文";
+  if (first && first === log.first_tool_ms) return "首帧·工具";
+  return "首个内容帧";
+}
+
+function toolTimingDetails(log) {
+  const d = log.native_diagnostics;
+  if (!d) return "";
+  const elapsed = t => fmtSeconds((d.ingress?.before_native_ms ?? 0) + t);
+  const result = d.tool_result_count ? logMeta("本次请求携带的工具回执",
+    `${d.tool_result_count} 条 · ${d.tool_result_errors || 0} 条标记错误`,
+    (d.inferred_result_errors ? `其中 ${d.inferred_result_errors} 条由 Claude Code 回执格式识别，转发方未传错误标记。` : "") +
+    (d.unavailable_checks ? `${d.unavailable_checks} 条回执报告 Auto Mode 审查不可用，工具未获执行许可。` : "") +
+    "工具可能被客户端拒绝，HTTP 状态只反映本次请求。") : "";
+  if (!d.tool_start_ms) return result;
+  const ready = d.tool_validated_ms;
+  const duration = ready ? Math.max(0, ready - d.tool_start_ms) : null;
+  return result + logMeta("客户端工具参数", `开始 ${elapsed(d.tool_start_ms)} · ${ready ? "校验完成 " + elapsed(ready) : "未记录校验完成"}`,
+    duration === null ? "计时起点为网关收到请求头" : `接收及校验用时 ${logNumbers.format(duration)} ms，执行情况需核对下一次回执`);
+}
+
+const reviewLabels = { Bash: "Bash", Workflow: "Workflow", subagent_hand_back: "子代理结果交接" };
+
+// Older logs lack a subject label. Only inspect their saved input on the
+// detail page. A tool mentioned in prior history is not the current action.
+function reviewSubject(log) {
+  if (log.native_diagnostics?.request_kind !== "permission_check") return "";
+  const tag = log.native_diagnostics.review_subject;
+  if (Object.hasOwn(reviewLabels, tag)) return reviewLabels[tag];
+  try {
+    const request = typeof log.request === "string" ? JSON.parse(log.request) : log.request;
+    const user = request?.messages?.at(-1);
+    if (user?.role !== "user") return "";
+    const content = user.content;
+    const text = Array.isArray(content) ? content.findLast(part => part?.type === "text" &&
+      typeof part.text === "string" && part.text.startsWith("<transcript>"))?.text : content;
+    if (typeof text !== "string" || !text.startsWith("<transcript>")) return "";
+    const end = text.lastIndexOf("</transcript>");
+    if (end < 0) return "";
+    const history = text.slice(0, end).trimEnd();
+    const line = history.slice(history.lastIndexOf("\n") + 1);
+    if (line.length > 64 * 1024) return "";
+    const item = JSON.parse(line);
+    if (!item || typeof item !== "object" || Object.keys(item).length !== 1) return "";
+    if (typeof item.Bash === "string") return reviewLabels.Bash;
+    if (typeof item.Workflow === "string") return reviewLabels.Workflow;
+    if (typeof item.user === "string" && item.user.includes("<subagent_hand_back>") &&
+        item.user.endsWith("</subagent_hand_back>")) return reviewLabels.subagent_hand_back;
+  } catch {
+    // Older log formats may not preserve a structured review target.
+  }
+  return "";
+}
+
 function logNativeDetails(log) {
   const d = log.native_diagnostics;
   if (!d) return "";
+  const subject = reviewSubject(log);
   const web = d.web_generation;
   const usage = d.reported_usage;
   const taskKind = d.recovery_task_kind === "notification_marker" ? "由后台完成通知触发" : "由当前请求触发";
@@ -1225,10 +1394,14 @@ function logNativeDetails(log) {
   ].filter(([key]) => usage[key] != null).map(([key, label]) => `${label} ${logNumbers.format(usage[key])}`) : [];
   return `
     ${logRequestKinds[d.request_kind] ? logMeta("请求用途", logRequestKinds[d.request_kind], "按客户端指令特征识别") : ""}
-    ${d.effort ? logMeta("网关解析的思考档位", d.effort, d.effort_field || "网关默认") : ""}
+    ${subject ? logMeta("审查对象", subject, subject === reviewLabels.subagent_hand_back
+      ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
+      : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
+    ${d.effort ? logMeta("网关解析的思考档位", d.effort, d.effort_field || (d.review_default_effort ? "v1.3.21 审查默认值" : "网关默认")) : ""}
     ${web ? logMeta(web.existing ? "沿用的网页生成" : "已发送的网页生成参数", web.model, web.effort ? `effort ${web.effort}` : "未指定 effort") : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
+    ${toolTimingDetails(log)}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
     ${log.stop_reason === "tool_use_limit" ? logMeta("工具次数上限", "当前生成已结束", "已保留上游返回的正文，工作流是否完成请核对终止型工具") : ""}
     ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "在上游执行，不是客户端工具调用") : ""}
@@ -1249,7 +1422,7 @@ function logNativeTimeline(log) {
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
     <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>从请求解析完毕开始计时</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
-      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · 候选 ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · ${entry.stage === "account_setup_denied" ? "尝试" : "候选"} ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(setupStages[entry.phase] || handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
     </li>`).join("")}</ol>
   </section>`;
@@ -1257,20 +1430,51 @@ function logNativeTimeline(log) {
 
 function watchLiveLogs(active) {
   const generation = ++liveLogsGeneration;
+  ++logsRequest;
+  ++detailRequestID;
+  logsPending = false;
   clearTimeout(liveLogsTimer);
   if (active) loadLiveLogs(generation);
+}
+
+function canRefreshLogs() {
+  return logsPage === 1 && !$("#page-logs").classList.contains("hidden") &&
+    !$("#logs-body .log-check:checked");
+}
+
+function renderCheckSummary(logs) {
+  const panel = $("#logs-checks");
+  const checks = logs.filter(l => l.native_diagnostics?.request_kind === "permission_check");
+  panel.classList.toggle("hidden", !checks.length);
+  if (!checks.length) {
+    panel.replaceChildren();
+    return;
+  }
+  const failed = checks.filter(l => !l.success);
+  const denied = failed.filter(l => logSetupDenial(l)).length;
+  const subjects = Object.entries(reviewLabels).flatMap(([key, name]) => {
+    const group = checks.filter(l => l.native_diagnostics.review_subject === key);
+    return group.length ? [`${name} ${group.length} 次，失败 ${group.filter(l => !l.success).length} 次`] : [];
+  });
+  const counts = `本页 Auto Mode 审查请求 ${checks.length} 次，接口成功 ${checks.length - failed.length} 次`;
+  panel.innerHTML = counts + (failed.length ? `，<strong>调用失败 ${failed.length} 次${denied ? `，其中 ${denied} 次在生成前被上游拒绝` : ""}</strong>` : "") +
+    "。这里统计接口可用性，工具放行结果以客户端记录为准。" +
+    (subjects.length ? `<br>已识别的审查对象 · ${subjects.join(" · ")}` : "");
 }
 
 async function loadLiveLogs(generation) {
   const panel = $("#logs-live");
   try {
-    const { streams = [], total, detailed } = await api("/api/logs/live");
+    const { streams = [], total, detailed, revision } = await api("/api/logs/live");
     if (generation !== liveLogsGeneration) return;
     const wasVisible = !panel.classList.contains("hidden");
+    // Short, overlapping and non-streaming calls can all finish without an
+    // empty live panel. Old servers omit revision and keep the old trigger.
+    const changed = revision == null ? wasVisible && !streams.length : revision !== logsRevision;
+    if (changed && !logsPending && canRefreshLogs()) loadLogs(true);
     panel.classList.toggle("hidden", streams.length === 0);
     if (!streams.length) {
       panel.replaceChildren();
-      if (wasVisible && logsPage === 1 && !$("#logs-body .log-check:checked")) loadLogs();
       return;
     }
     panel.innerHTML = `<div class="logs-live-head"><strong>进行中的流式调用</strong><span>${total > streams.length ? `显示最近 ${streams.length} 条，共 ${total} 条` : `${total} 条`}</span></div>` + streams.map((s) => `
@@ -1278,6 +1482,7 @@ async function loadLiveLogs(generation) {
         <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>解析后已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
+          ${s.tool_start_ms && !s.handoff ? `<span>${s.tool_validated_ms ? "工具参数已校验" : "正在接收和校验工具参数"} · 开始于解析后 ${fmtLogDuration(s.tool_start_ms)}</span>` : ""}
           ${s.handoff ? `<span>${s.handoff.stage === "web_tool_resume_opening" ? "原会话" : "候选 " + Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
           ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于解析后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
@@ -1295,14 +1500,26 @@ async function loadLiveLogs(generation) {
   }
 }
 
-async function loadLogs() {
+async function loadLogs(background = false) {
+  const ticket = ++logsRequest;
+  logsPending = true;
   const body = $("#logs-body");
   const offset = (logsPage - 1) * logsPageSize;
   try {
     const data = await api(`/api/logs?limit=${logsPageSize}&offset=${offset}`);
+    if (ticket !== logsRequest || (background && !canRefreshLogs())) return;
+    logsRevision = data.revision;
     const logs = data.logs || [];
     logsTotal = data.total || 0;
+    if (!logs.length && logsPage > 1) {
+      const last = Math.max(1, Math.ceil(logsTotal / logsPageSize));
+      if (logsPage > last) {
+        logsPage = last;
+        return loadLogs();
+      }
+    }
     $("#logs-stats").textContent = `共 ${logNumbers.format(logsTotal)} 次调用`;
+    renderCheckSummary(logs);
     if (!logs.length) {
       body.innerHTML = `<tr><td colspan="10" class="empty">暂无调用日志</td></tr>`;
       updateLogSelection();
@@ -1313,10 +1530,16 @@ async function loadLogs() {
       .map((l) => {
         const output = l.output_tokens + (l.thinking_tokens ?? 0);
         const hasUsage = l.success || l.input_tokens > 0 || output > 0;
+        const usageState = logUsageState(l);
         const first = logFirstFrame(l);
         const firstTone = first === 0 ? "muted" : first <= 3000 ? "ok" : first <= 10000 ? "warn" : "err";
-        const firstLabel = l.native_diagnostics?.first_client_ms ? "首个内容帧" : "首字";
-        const kind = logRequestKinds[l.native_diagnostics?.request_kind] || (l.original_request_id && l.native_diagnostics?.previous_failure ? "原失败回退" : "");
+        const firstLabel = firstFrameLabel(l);
+        const failedResults = Number(l.native_diagnostics?.tool_result_errors) || 0;
+        const receiptLabel = l.native_diagnostics?.unavailable_checks ? "审查不可用" : `收到 ${failedResults} 条错误回执`;
+        const subject = l.native_diagnostics?.review_subject;
+        const kind = l.native_diagnostics?.request_kind === "permission_check" && Object.hasOwn(reviewLabels, subject)
+          ? `${reviewLabels[subject]} 审查`
+          : logRequestKinds[l.native_diagnostics?.request_kind] || (l.original_request_id && l.native_diagnostics?.previous_failure ? "原失败回退" : "");
         const outcome = logOutcome(l);
         const total = l.native_diagnostics?.ingress?.elapsed_ms ?? l.duration_ms;
         const durationTone = total === 0 ? "muted" : total <= 30000 ? "ok" : total <= 60000 ? "warn" : "err";
@@ -1329,8 +1552,8 @@ async function loadLogs() {
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}</td>
         <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${logIngressFailure(l) ? "未解析" : l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
         <td class="log-tps">${logBufferedOutput(l) ? "缓冲" : l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
-        <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span></td>
-        <td class="log-token">${hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
+        <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span>${failedResults ? `<small class="log-receipt-warning">${receiptLabel}</small>` : ""}</td>
+        <td class="log-token">${usageState ? `<span class="log-secondary">${usageState}</span>` : hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
         <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(first)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(total)}</b></span></td>
         <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(error)}">${error ? `<span class="log-error-preview">${esc(error)}</span>` : "查看详情"}</button></td>
       </tr>`;
@@ -1339,9 +1562,19 @@ async function loadLogs() {
     updateLogSelection();
     renderLogsPager();
   } catch (e) {
+    if (ticket !== logsRequest) return;
+    if (background) {
+      $("#logs-stats").textContent = "自动刷新失败，保留上次结果，稍后重试";
+      return;
+    }
+    logsRevision = undefined;
+    renderCheckSummary([]);
+    $("#logs-pager").replaceChildren();
     $("#logs-stats").textContent = "";
     body.innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}</td></tr>`;
     updateLogSelection();
+  } finally {
+    if (ticket === logsRequest) logsPending = false;
   }
 }
 
@@ -1382,10 +1615,17 @@ async function trimLogs() {
 }
 
 async function showLogDetail(id) {
+  const ticket = ++detailRequestID;
   try {
-    const data = await api(`/api/logs/${id}`);
+    const data = await api(`/api/logs/${encodeURIComponent(id)}`);
+    if (ticket !== detailRequestID) return;
     const l = data.log;
     const d = l.native_diagnostics;
+    const denied = logSetupDenial(l);
+    const usageState = logUsageState(l);
+    const partial = usageState === "流未完成";
+    const inputLabel = usageState && !l.input_tokens ? usageState : `${logNumbers.format(l.input_tokens || 0)} 估算 Token`;
+    const outputLabel = partial ? "无完整输出计数" : usageState || `${logNumbers.format(l.output_tokens || 0)} 估算 Token`;
     const result = l.transport_status_code ? `调用 ${l.status_code} · HTTP ${l.transport_status_code}` : `HTTP ${l.status_code || "—"}`;
     const speed = logBufferedOutput(l) ? "缓冲交付" : l.tps > 0 ? `${l.tps.toFixed(1)} 估算 TPS` : l.success && l.stream && l.first_token_ms && l.duration_ms - l.first_token_ms < 1000 ? "首帧后不足 1 秒，未估算速率" : "";
     $("#log-detail-title").innerHTML = `调用详情 <span>#${l.id}</span>`;
@@ -1405,32 +1645,38 @@ async function showLogDetail(id) {
 		${l.conversation_id ? `<div class="log-meta-item"><small>网页会话</small><a href="/api/logs/${encodeURIComponent(l.id)}/conversation" target="_blank" rel="noopener noreferrer">只读查看会话与工具详情</a><a href="/pool/api/select?email=${encodeURIComponent(l.account || "")}&amp;conversation=${encodeURIComponent(l.conversation_id)}" target="_blank" rel="noopener noreferrer">进入完整镜像聊天</a><span>${esc(l.conversation_id)}</span></div>` : ""}
 		${logMeta("请求路径", `${l.method || ""} ${l.path || (l.endpoint ? "/v1/" + l.endpoint : "—")}`.trim(), l.source === "mirror" ? "镜像网页" : "兼容 API")}
         ${logMeta("结果", `${logOutcome(l)} · ${result}`, fmtTime(l.created_at))}
+        ${denied ? logMeta("上游权限拒绝", denied, d?.request_kind === "permission_check"
+          ? "权限审查请求未进入生成阶段。审查服务没有返回决定，不能据此判断动作是否安全。"
+          : "该准备步骤未通过，未启动对应的模型生成。请核实上游授权，网关不会降低思考档位。") : ""}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
         ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
         ${logIngressDetails(l)}
+        ${streamDeliveryDetails(l)}
         ${!d?.ingress ? logMeta("总耗时", fmtSeconds(l.duration_ms), speed) : d.ingress.before_native_ms != null ? logMeta("解析后处理耗时", fmtSeconds(l.duration_ms), speed) : ""}
         ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms), "从请求解析完毕开始计时") : ""}
-        ${logFirstFrame(l) ? logMeta(d?.first_client_ms ? "首个客户端内容帧" : "首个网关输出", fmtSeconds(logFirstFrame(l)), d?.ingress ? "含请求体读取和解析" : "") : ""}
+        ${logFirstFrame(l) ? logMeta(d?.first_client_ms ? "首个客户端内容帧" : "首个网关输出", fmtSeconds(logFirstFrame(l)), d?.ingress ? `${firstFrameLabel(l)} · 含请求体读取和解析，客户端收到时间可能更晚` : "") : ""}
         ${(l.first_upstream_ms || l.first_reasoning_ms || l.first_text_ms || l.first_tool_ms) ? logMeta("解析后流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
         ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `解析后首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
-        ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
-        ${logIngressFailure(l) ? "" : logMeta("日志用量来源", "网关估算", "列表输出含可见思考，模型输出区单列正文和工具")}
+        ${usageState ? logMeta("日志用量", usageState, partial ? "已记录流式输出。未完成内容可能缺失，不能将缺少计数视为零输出。" : "没有可归属于本次请求的完整模型用量。") : logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`) +
+          logMeta("日志用量来源", "网关估算", "列表输出含可见思考，模型输出区单列正文和工具")}
         ${logNativeDetails(l)}
       </div>
       ${logNativeTimeline(l)}
       ${l.error ? `<div class="log-error-box"><b>请求错误</b><span>${esc(l.error)}</span></div>` : ""}
-      <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${l.input_tokens || 0} 估算 Token</span></div>${renderLogRequest(l.request)}</section>
-      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${l.output_tokens || 0} 估算 Token</span></div>${renderLogResponse(l)}</section>`;
+      <section class="log-detail-section"><div class="log-section-head"><div><small>REQUEST</small><h3>请求消息</h3></div><span>${inputLabel}</span></div>${renderLogRequest(l.request)}</section>
+      <section class="log-detail-section"><div class="log-section-head"><div><small>RESPONSE</small><h3>模型输出</h3></div><span>${outputLabel}</span></div>${renderLogResponse(l)}</section>`;
     switchPage("log-detail");
     window.scrollTo(0, 0);
   } catch (e) {
-    showMsg("加载日志详情失败: " + e.message, "err");
+    if (ticket === detailRequestID) showMsg("加载日志详情失败: " + e.message, "err");
   }
 }
 
 function logOutcome(log) {
+  const denied = logSetupDenial(log);
+  if (denied) return `${denied}被上游拒绝`;
   switch (logIngressFailure(log)) {
     case "request_body_incomplete": return "请求体传输中断";
     case "request_body_timeout": return "请求体读取超时";
@@ -1463,7 +1709,9 @@ function logOutcome(log) {
   }
   if (log.stop_reason === "tool_use_limit" || log.error?.startsWith("native_tool_use_limit:") || logErrorFields(log)?.code === "native_tool_use_limit") return "达到上游工具次数上限";
   if (!log.success) return log.status_code === 499 ? "连接已取消" : "失败";
+  if (log.stop_reason === "model_context_window_exceeded") return "达到模型上下文上限";
   if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";
+  if (log.native_diagnostics?.request_kind === "permission_check" && log.stop_reason === "end_turn") return "审查请求已返回";
   if (log.continuation_status === "resumed") {
     const local = log.continuation_mode === "same_conversation";
     if (log.stop_reason === "tool_use" && (log.continuation_phase === "after_tool_timeout" || log.native_diagnostics?.recovery_cause === "upstream_client_tool_timeout")) return "工具超时后续接成功";
@@ -1516,7 +1764,7 @@ function renderLogResponse(log) {
   if (!value) return detailDisabled();
   try {
     const blocks = JSON.parse(value);
-    if (blocks == null) return `<div class="log-response">未产生模型内容；如请求失败，请查看请求错误。</div>`;
+    if (blocks == null) return `<div class="log-response">${logUsageState(log) === "流未完成" ? "流已中断，没有保存完整输出块。" : "未记录模型内容。请结合请求状态查看。"}</div>`;
     if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
@@ -1644,6 +1892,10 @@ $("#btn-logout").addEventListener("click", logout);
 $("#btn-key-create").addEventListener("click", createKey);
 $("#btn-test-send").addEventListener("click", sendTestChat);
 $("#btn-chat-clear").addEventListener("click", () => {
+  chatController?.abort();
+  chatController = undefined;
+  $("#btn-test-send").disabled = false;
+  $("#test-hint").textContent = "";
   chatHistory = [];
   chatImages = [];
   $("#chat-attachments").innerHTML = "";
@@ -1660,7 +1912,7 @@ $("#chat-attachments").addEventListener("click", (e) => {
   readChatImages([]);
 });
 $("#test-message").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     sendTestChat();
   }
@@ -1677,6 +1929,15 @@ $("#test-message").addEventListener("paste", (e) => {
 $("#btn-logs-refresh").addEventListener("click", () => {
   logsPage = 1;
   loadLogs();
+});
+$("#log-lookup").addEventListener("submit", e => {
+  e.preventDefault();
+  const key = $("#log-lookup-id").value.trim().replace(/^#/, "").toLowerCase();
+  if (!/^(?:[1-9]\d*|req_[0-9a-f]{32})$/.test(key)) {
+    showMsg("请输入日志编号或完整的 req_ 请求 ID", "err");
+    return;
+  }
+  showLogDetail(key);
 });
 $("#btn-logs-delete").addEventListener("click", deleteSelectedLogs);
 $("#btn-logs-trim").addEventListener("click", trimLogs);
@@ -1849,13 +2110,7 @@ function initPool(poolRoot) {
   let curPage = 1;
   const pageSize = 24;
 
-  const statusLabel = {
-    active: "正常",
-    limited: "限额",
-    expired: "已失效",
-    error: "错误",
-    unknown: "未查询",
-  };
+  const statusLabel = accountLabels;
   const iconArrow =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
 

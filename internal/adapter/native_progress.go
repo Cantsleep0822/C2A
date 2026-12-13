@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"claude2api/internal/config"
+	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -20,6 +21,7 @@ var liveNativeStreams sync.Map // request ID -> *nativeStreamProgress
 type nativeStreamProgress struct {
 	requestID, endpoint, model string
 	started                    time.Time
+	trace                      *nativeCallTrace
 
 	mu                      sync.Mutex
 	finished, thinkingSince time.Time
@@ -35,23 +37,25 @@ type nativeStreamProgress struct {
 }
 
 type nativeProgressSnapshot struct {
-	RequestID      string                         `json:"request_id"`
-	Endpoint       string                         `json:"endpoint"`
-	Model          string                         `json:"model"`
-	ElapsedMs      int64                          `json:"elapsed_ms"`
-	ThinkingMs     int64                          `json:"thinking_block_ms"`
-	Thinking       bool                           `json:"thinking"`
-	FirstSummaryMs int64                          `json:"first_summary_ms,omitempty"`
-	LastSummaryMs  int64                          `json:"last_summary_ms,omitempty"`
-	SummaryUpdates int                            `json:"summary_updates"`
-	LatestSummary  string                         `json:"latest_summary,omitempty"`
-	Handoff        *service.NativeHandoffProgress `json:"handoff,omitempty"`
-	HandoffMs      int64                          `json:"handoff_ms,omitempty"`
-	HandoffStageMs int64                          `json:"handoff_stage_ms,omitempty"`
+	RequestID       string                         `json:"request_id"`
+	Endpoint        string                         `json:"endpoint"`
+	Model           string                         `json:"model"`
+	ElapsedMs       int64                          `json:"elapsed_ms"`
+	ToolStartMs     int64                          `json:"tool_start_ms,omitempty"`
+	ToolValidatedMs int64                          `json:"tool_validated_ms,omitempty"`
+	ThinkingMs      int64                          `json:"thinking_block_ms"`
+	Thinking        bool                           `json:"thinking"`
+	FirstSummaryMs  int64                          `json:"first_summary_ms,omitempty"`
+	LastSummaryMs   int64                          `json:"last_summary_ms,omitempty"`
+	SummaryUpdates  int                            `json:"summary_updates"`
+	LatestSummary   string                         `json:"latest_summary,omitempty"`
+	Handoff         *service.NativeHandoffProgress `json:"handoff,omitempty"`
+	HandoffMs       int64                          `json:"handoff_ms,omitempty"`
+	HandoffStageMs  int64                          `json:"handoff_stage_ms,omitempty"`
 }
 
-func trackNativeStream(requestID, endpoint, model string, started time.Time) *nativeStreamProgress {
-	p := &nativeStreamProgress{requestID: requestID, endpoint: endpoint, model: model, started: started}
+func trackNativeStream(requestID, endpoint, model string, started time.Time, trace *nativeCallTrace) *nativeStreamProgress {
+	p := &nativeStreamProgress{requestID: requestID, endpoint: endpoint, model: model, started: started, trace: trace}
 	if requestID != "" {
 		liveNativeStreams.Store(requestID, p)
 	}
@@ -164,6 +168,12 @@ func (p *nativeStreamProgress) finish() {
 }
 
 func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnapshot {
+	var toolStart, toolValidated int64
+	if p.trace != nil {
+		p.trace.mu.Lock()
+		toolStart, toolValidated = p.trace.details.ToolStartMs, p.trace.details.ToolValidatedMs
+		p.trace.mu.Unlock()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
@@ -175,6 +185,7 @@ func (p *nativeStreamProgress) snapshot(includeSummary bool) nativeProgressSnaps
 		elapsed += now.Sub(p.thinkingSince)
 	}
 	out := nativeProgressSnapshot{
+		ToolStartMs: toolStart, ToolValidatedMs: toolValidated,
 		RequestID: p.requestID, Endpoint: p.endpoint, Model: p.model, ElapsedMs: now.Sub(p.started).Milliseconds(),
 		ThinkingMs: elapsed.Milliseconds(), Thinking: p.finished.IsZero() && !p.thinkingSince.IsZero(),
 		FirstSummaryMs: p.firstSummaryMs, LastSummaryMs: p.lastSummaryMs, SummaryUpdates: p.summaryUpdates,
@@ -209,5 +220,5 @@ func AdminLiveNativeStreams(c *gin.Context) {
 		}
 		return 1
 	})
-	c.JSON(http.StatusOK, gin.H{"streams": streams[:min(20, len(streams))], "total": len(streams), "detailed": detailed})
+	c.JSON(http.StatusOK, gin.H{"streams": streams[:min(20, len(streams))], "total": len(streams), "detailed": detailed, "revision": repository.APILogRevision()})
 }

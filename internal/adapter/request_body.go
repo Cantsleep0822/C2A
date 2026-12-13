@@ -27,6 +27,21 @@ type idleBodyReader struct {
 	renewed time.Time
 }
 
+// Correlation hint only. Do not use forwarding headers for authorization,
+// routing or timeouts, and never store the unbounded header map.
+func railwayRequestID(h http.Header) string {
+	id := h.Get("X-Railway-Request-Id")
+	if len(id) == 0 || len(id) > 128 || h.Get("X-Railway-Edge") == "" {
+		return ""
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return ""
+		}
+	}
+	return id
+}
+
 func (r *idleBodyReader) Read(p []byte) (int, error) {
 	n, err := r.body.Read(p)
 	if n > 0 && err == nil && time.Since(r.renewed) >= bodyRenewInterval {

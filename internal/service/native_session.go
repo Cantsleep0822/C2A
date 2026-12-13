@@ -724,15 +724,22 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if s.events == nil && s.quotaFailure == nil && !s.closedPending && r.Text == "" && len(r.Images) == 0 && !r.Continue {
 		return out, nativeError(400, "invalid_request_error", "A user message is required")
 	}
-	var terminalAborter nativeCompletionAborter
-	followup := joinNativeText(r.ResultInline, r.ResultFollowup)
-	if s.terminalToolPending && len(r.Results) == 1 && !r.Results[0].IsError && r.ResultFollowup != "" {
+	var followupAborter nativeCompletionAborter
+	followup := r.ResultInline
+	terminalFollowup := s.terminalToolPending && len(r.Results) == 1 && !r.Results[0].IsError
+	if r.ResultFollowup != "" && (terminalFollowup || r.SeparateUserTurn) {
 		var ok bool
-		terminalAborter, ok = s.backend.(nativeCompletionAborter)
+		followupAborter, ok = s.backend.(nativeCompletionAborter)
 		if !ok || !s.parentKnown {
-			return out, nativeProtocolError("missing completion identity for terminal tool follow-up")
+			return out, nativeProtocolError("missing completion identity for independent user follow-up")
 		}
-		followup = r.ResultInline // The independent question gets its own turn.
+		if r.SeparateUserTurn && (s.events == nil || s.closedPending || s.quotaFailure != nil ||
+			len(r.Results) == 0 || len(s.serverPending) != 0 || s.parent == "") {
+			return out, &NativeError{Status: 424, Code: "native_user_turn_unavailable", NoRetry: true,
+				Message: "Cannot confirm an active tool turn for this user message. Neither the receipt nor the message was submitted."}
+		}
+	} else {
+		followup = joinNativeText(r.ResultInline, r.ResultFollowup)
 	}
 	submissionAttempted := false
 	readingTurn := false
@@ -985,7 +992,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		return m.recoverExpiredNativeResult(ctx, s, r, out, failure, emit)
 	}
 	receiptSystem := r.ResultSystem
-	if terminalAborter != nil {
+	if followupAborter != nil {
 		// This receiver is about to stop. Deliver the update once with the
 		// following user turn, where it can take effect.
 		receiptSystem = ""
@@ -1028,17 +1035,23 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		r.Observe.record(NativeObservation{Stage: "tool_result_system_update"})
 	}
 	s.terminalToolPending = false
-	if terminalAborter != nil {
-		// Claude Code already finished this run locally. Submit the real
-		// receipt above, then end this generation before opening the next
-		// user turn so the coordinator's message retains its role.
+	if followupAborter != nil {
+		// The receiver cannot carry a sibling role. Submit only the receipt,
+		// then require an acknowledged stop before opening the user's turn.
 		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = terminalAborter.Abort(stopCtx)
+		err = followupAborter.Abort(stopCtx)
 		cancel()
 		if err != nil {
-			return out, err
+			return out, nativeSetupError(err, "stopping generation for a separate user turn")
 		}
 		s.closeStream()
+		if ctx.Err() != nil {
+			return out, nativeError(499, "request_cancelled", "Request cancelled before the separate user turn")
+		}
+		if r.SeparateUserTurn {
+			r.Observe.record(NativeObservation{Stage: "separate_user_turn"})
+			r.SeparateUserTurn = false
+		}
 		r.Text = r.ResultFollowup
 		r.System = joinNativeText(s.system, r.ResultSystem)
 		systemProvided = true
@@ -1573,6 +1586,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				indexes[e.Index] = len(out.Blocks)
 				partial[len(out.Blocks)] = &nativeBlockDeltas{}
 				out.Blocks = append(out.Blocks, b)
+				if b.Type == "tool_use" && !b.WebInternal {
+					// This observation carries no ID, arguments or tool name. The
+					// actual call still waits for complete, validated input.
+					observe.record(NativeObservation{Stage: "client_tool_started"})
+				}
 				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
 				}
@@ -1703,6 +1721,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				if emit != nil && !b.WebInternal {
 					if s.bufferToolDelivery(b.Type) {
+						if b.Type == "tool_use" {
+							observe.record(NativeObservation{Stage: "client_tool_validated"})
+						}
 						observe.record(NativeObservation{Stage: "buffered_tool_output"})
 						// Emit only validated complete calls. Some proxy clients act
 						// on an early tool ID even when the remaining stream fails.

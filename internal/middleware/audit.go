@@ -72,6 +72,12 @@ func APIAudit() gin.HandlerFunc {
 		entry := repository.APILog{Endpoint: strings.TrimPrefix(c.Request.URL.Path, "/v1/"), StatusCode: w.Status(), DurationMs: finished.Sub(started).Milliseconds(), CreatedAt: finished.UTC().Format(time.RFC3339)}
 		entry.RequestID = id
 		entry.Method, entry.Path, entry.Source = c.Request.Method, c.Request.URL.Path, "api"
+		auditValue, _ := c.Get("native_admission_audit")
+		admission, _ := auditValue.(*repository.APILog)
+		if admission != nil {
+			entry.Model, entry.Stream = admission.Model, admission.Stream
+			entry.NativeDiagnostics = admission.NativeDiagnostics
+		}
 		if mirror {
 			entry.Source, entry.Endpoint = "mirror", "mirror"
 			if trace := MirrorAuditFrom(c.Request); trace != nil {
@@ -110,9 +116,11 @@ func APIAudit() gin.HandlerFunc {
 				entry.CauseCode, entry.CauseStatus = details.Cause.Code, details.Cause.Status
 				entry.ContinuationStatus, entry.ContinuationPhase, entry.QuotaPhase = details.ContinuationStatus, details.ContinuationPhase, details.QuotaPhase
 				if details.PreviousFailure || details.RecoveryBlockedReason != "" {
-					entry.NativeDiagnostics = &repository.NativeLogDiagnostics{
-						PreviousFailure: details.PreviousFailure, RecoveryBlockedReason: details.RecoveryBlockedReason,
+					if entry.NativeDiagnostics == nil {
+						entry.NativeDiagnostics = &repository.NativeLogDiagnostics{}
 					}
+					entry.NativeDiagnostics.PreviousFailure = details.PreviousFailure
+					entry.NativeDiagnostics.RecoveryBlockedReason = details.RecoveryBlockedReason
 				}
 			}
 		} else {
@@ -166,12 +174,14 @@ func APIAudit() gin.HandlerFunc {
 		}
 		if value, ok := c.Get("api_request"); ok {
 			if raw, ok := value.([]byte); ok {
-				var request struct {
-					Model  string `json:"model"`
-					Stream bool   `json:"stream"`
+				if admission == nil {
+					var request struct {
+						Model  string `json:"model"`
+						Stream bool   `json:"stream"`
+					}
+					_ = json.Unmarshal(raw, &request)
+					entry.Model, entry.Stream = request.Model, request.Stream
 				}
-				_ = json.Unmarshal(raw, &request)
-				entry.Model, entry.Stream = request.Model, request.Stream
 				if config.Get().DetailedAPILog {
 					entry.Request, _ = utils.RequestLog(raw)
 				}

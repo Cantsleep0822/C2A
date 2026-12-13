@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -219,17 +220,39 @@ func AdminDeleteKey(c *gin.Context) {
 func AdminListLogs(c *gin.Context) {
 	limit := atoiDefault(c.Query("limit"), 50)
 	offset := atoiDefault(c.Query("offset"), 0)
+	// Sample before reading. A write racing this query must still invalidate it.
+	revision := repository.APILogRevision()
 	logs, total, err := repository.LoadAPILogs(c.Request.Context(), limit, offset)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "调用日志读取失败或超时，请检查 Turso 连接"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"logs": logs, "total": total})
+	c.JSON(http.StatusOK, gin.H{"logs": logs, "total": total, "revision": revision})
 }
 
 func AdminGetLog(c *gin.Context) {
-	id := int64(atoiDefault(c.Param("id"), 0))
-	log, ok, err := repository.GetAPILog(c.Request.Context(), id)
+	key := strings.TrimSpace(c.Param("id"))
+	var log repository.APILog
+	var ok bool
+	var err error
+	if suffix, found := strings.CutPrefix(key, "req_"); found {
+		if len(suffix) != 32 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请输入完整的请求 ID"})
+			return
+		}
+		if _, invalid := hex.DecodeString(suffix); invalid != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请求 ID 格式错误"})
+			return
+		}
+		log, ok, err = repository.GetAPILogByRequestID(c.Request.Context(), strings.ToLower(key))
+	} else {
+		id, parseErr := strconv.ParseInt(key, 10, 64)
+		if parseErr != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请输入日志编号或完整的请求 ID"})
+			return
+		}
+		log, ok, err = repository.GetAPILog(c.Request.Context(), id)
+	}
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "调用详情读取失败或超时，请稍后重试"})
 		return

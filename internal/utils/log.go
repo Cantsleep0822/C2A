@@ -59,10 +59,31 @@ func RedactMedia(value any) any {
 		if !strings.Contains(item, ";base64,") {
 			return item
 		}
+		// A whole data URI is common in screenshot-heavy requests. Check
+		// the same alphabet as mediaDataURI without running the regexp VM
+		// over hundreds of kilobytes. Embedded or mixed text falls through.
+		if prefix, ok := strings.CutPrefix(item, "data:"); ok {
+			if mime, payload, found := strings.Cut(prefix, ";base64,"); found &&
+				mime != "" && !strings.ContainsAny(mime, ";, \t\n\r\f") && isMediaPayload(payload) {
+				return fmt.Sprintf("[媒体内容未保存，类型 %s，Base64 字符数 %d]", mime, len(payload))
+			}
+		}
 		return mediaDataURI.ReplaceAllStringFunc(item, func(media string) string {
 			metadata, payload, _ := strings.Cut(media, ";base64,")
 			return fmt.Sprintf("[媒体内容未保存，类型 %s，Base64 字符数 %d]", strings.TrimPrefix(metadata, "data:"), len(payload))
 		})
 	}
 	return value
+}
+
+func isMediaPayload(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '+' || c == '/' || c == '=' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return s != ""
 }

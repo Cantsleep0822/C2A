@@ -159,8 +159,19 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 			if json.Unmarshal(isError, &result.IsError) != nil {
 				return fmt.Errorf("tool result is_error must be a boolean")
 			}
-		} else if name := toolNames[result.ID]; name != "" {
-			result.IsError = claudeCodeToolFailed(name, result.Content)
+		}
+		if name := toolNames[result.ID]; name != "" {
+			infer := len(isError) == 0 || string(isError) == "null"
+			if infer || result.IsError {
+				failed, unavailable := claudeCodeToolOutcome(name, result.Content)
+				if infer && failed {
+					result.IsError = true
+					r.InferredResultErrors++
+				}
+				if unavailable {
+					r.UnavailableChecks++
+				}
+			}
 		}
 		return nil
 	}
@@ -228,6 +239,11 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 	r.ResultContext = strings.Join(context[:inline], "\n\n")
 	r.ResultInline = strings.Join(context[inline:next], "\n\n")
 	r.ResultFollowup = strings.Join(context[next:], "\n\n")
+	// In Chat the receipt has role=tool. Any remaining user message is
+	// a sibling, even if the client queued it while a tool was running.
+	// Never infer a user role from text inside the receipt itself.
+	r.SeparateUserTurn = endpoint == "chat/completions" && claudeCode &&
+		contextErr == nil && strings.TrimSpace(r.ResultFollowup) != ""
 	return contextErr
 }
 
@@ -367,9 +383,9 @@ func hasNativeFollowup(text string) bool {
 	return text != ""
 }
 
-// OpenAI tool results have no standard is_error flag. Recognize the observed
-// Claude Code wrappers only when the caller omitted that flag.
-func claudeCodeToolFailed(name string, content any) bool {
+// The second flag distinguishes an unavailable Auto Mode check from a
+// command that actually ran and failed. This never grants tool permission.
+func claudeCodeToolOutcome(name string, content any) (failed, unavailable bool) {
 	text, _ := content.(string)
 	if blocks, ok := content.([]any); ok && len(blocks) == 1 {
 		if block, ok := blocks[0].(map[string]any); ok && block["type"] == "text" {
@@ -377,31 +393,35 @@ func claudeCodeToolFailed(name string, content any) bool {
 		}
 	}
 	switch name {
-	case "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Bash":
+	case "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Bash", "Workflow", "Agent":
 		if strings.HasPrefix(text, "<tool_use_error>") && strings.HasSuffix(strings.TrimSpace(text), "</tool_use_error>") {
-			return true
+			return true, false
+		}
+		// A classifier outage prevents execution of the requested tool.
+		// Require the exact CLI envelope and the name from the matching
+		// tool call. Never infer an authorization decision from this text.
+		const pre = " is temporarily unavailable, so auto mode cannot determine the safety of "
+		const post = " right now. Wait a moment and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used."
+		if before, ok := strings.CutSuffix(text, post); ok {
+			if model, tool, found := strings.Cut(before, pre); found && tool == name && model != "" && !strings.ContainsAny(model, " \t\r\n") {
+				return true, true
+			}
 		}
 	}
 	switch name {
 	case "Read":
-		return text == "File does not exist." || strings.HasPrefix(text, "File does not exist. Note: your current working directory is ")
+		return text == "File does not exist." || strings.HasPrefix(text, "File does not exist. Note: your current working directory is "), false
 	case "Bash":
-		// Chat proxies can drop is_error. Match the CLI's complete unavailable
-		// notice or its framed denial, not ordinary output mentioning a classifier.
-		const unavailable = " is temporarily unavailable, so auto mode cannot determine the safety of Bash right now. Wait a moment and then try this action again. If it keeps failing, continue with other tasks that don't require this action and come back to it later. Note: reading files, searching code, and other read-only operations do not require the classifier and can still be used."
-		if model, ok := strings.CutSuffix(text, unavailable); ok && model != "" && !strings.ContainsAny(model, " \t\r\n") {
-			return true
-		}
 		if strings.HasPrefix(text, "Permission for this action was denied by the Claude Code auto mode classifier. Reason: ") &&
 			strings.HasSuffix(text, " To allow this type of action in the future, the user can add a permission rule for Bash to their settings.") {
-			return true
+			return true, strings.HasPrefix(text, "Permission for this action was denied by the Claude Code auto mode classifier. Reason: Stage 2 classifier error ")
 		}
 		line, _, _ := strings.Cut(text, "\n")
 		code, found := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Exit code ")
 		exitCode, err := strconv.Atoi(code)
-		return found && err == nil && exitCode > 0
+		return found && err == nil && exitCode > 0, false
 	case "AskUserQuestion":
-		return strings.HasPrefix(text, "The user doesn't want to proceed with this tool use. The tool use was rejected ")
+		return strings.HasPrefix(text, "The user doesn't want to proceed with this tool use. The tool use was rejected "), false
 	}
-	return false
+	return false, false
 }

@@ -22,6 +22,8 @@ type NativeRequest struct {
 	RequestID                                       string                        `json:"-"`
 	Observe                                         NativeObserver                `json:"-"`
 	OutputLimit                                     *repository.NativeOutputLimit `json:"-"`
+	InferredResultErrors                            int                           `json:"-"`
+	UnavailableChecks                               int                           `json:"-"`
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
@@ -33,6 +35,7 @@ type NativeRequest struct {
 	Results                                         []NativeResult
 	ResultContext, ResultFollowup, ResultSystem     string
 	ResultInline                                    string // Trailing text in the same user message as the receipt.
+	SeparateUserTurn                                bool   `json:"-"` // A distinct Chat user message after the last tool receipt.
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        NativeTextFormats
@@ -264,6 +267,20 @@ type NativeError struct {
 }
 
 func (e *NativeError) Error() string { return e.Message }
+
+// SetupDenial describes only a confirmed upstream refusal of a setup
+// operation. A 403 during generation or tool delivery has different meaning.
+func (e *NativeError) SetupDenial() (stage, label string) {
+	if e.Status != http.StatusForbidden || e.Code != "upstream_access_denied" {
+		return "", ""
+	}
+	switch e.setupDenial {
+	case nativeThinkingSetup, nativeConversationSetup:
+		return string(e.setupDenial), e.upstreamLabel
+	default:
+		return "", ""
+	}
+}
 
 func (e *NativeError) IsPaused() bool { return e.QuotaPaused || e.ContinuationPaused }
 

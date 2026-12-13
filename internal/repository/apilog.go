@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -21,6 +23,15 @@ var apiLogWrites struct {
 	background, bodyBytes int
 	pending               sync.WaitGroup
 	closing               bool
+}
+
+// Invalidate the admin list only after a database mutation succeeds. Streams
+// can finish long before their asynchronous audit writes become visible.
+var logRevision atomic.Uint64
+var logEpoch = strconv.FormatInt(time.Now().UnixNano(), 36) + "-"
+
+func APILogRevision() string {
+	return logEpoch + strconv.FormatUint(logRevision.Load(), 36)
 }
 
 // RecordAPICall accepts a finished audit record, with optional model usage.
@@ -123,12 +134,22 @@ type APILog struct {
 type NativeLogDiagnostics struct {
 	Ingress               *RequestIngress      `json:"ingress,omitempty"`
 	RequestKind           string               `json:"request_kind,omitempty"`
+	ReviewSubject         string               `json:"review_subject,omitempty"`
+	ReviewDefaultEffort   bool                 `json:"review_default_effort,omitempty"`
+	SetupDeniedStage      string               `json:"setup_denied_stage,omitempty"`
 	Effort                string               `json:"effort,omitempty"`
 	EffortField           string               `json:"effort_field,omitempty"`
 	OutputLimit           *NativeOutputLimit   `json:"output_limit,omitempty"`
 	WebGeneration         *NativeWebGeneration `json:"web_generation,omitempty"`
 	FirstEventMs          int64                `json:"first_event_ms,omitempty"`
 	FirstClientMs         int64                `json:"first_client_ms,omitempty"`
+	ToolStartMs           int64                `json:"tool_start_ms,omitempty"`
+	ToolValidatedMs       int64                `json:"tool_validated_ms,omitempty"`
+	ToolResultCount       int                  `json:"tool_result_count,omitempty"`
+	ToolResultErrors      int                  `json:"tool_result_errors,omitempty"`
+	InferredResultErrors  int                  `json:"inferred_result_errors,omitempty"`
+	UnavailableChecks     int                  `json:"unavailable_checks,omitempty"`
+	Delivery              *StreamDelivery      `json:"delivery,omitempty"`
 	BufferedOutput        bool                 `json:"buffered_output,omitempty"`
 	BufferedToolOutput    bool                 `json:"buffered_tool_output,omitempty"`
 	WebToolCalls          int                  `json:"web_tool_calls,omitempty"`
@@ -149,16 +170,28 @@ type NativeLogDiagnostics struct {
 	ReportedUsage         map[string]int64     `json:"reported_usage,omitempty"`
 }
 
+// StreamDelivery tracks flushed SSE frames, even when a canceled producer
+// cannot supply a final turn. A flush is not a client acknowledgment.
+type StreamDelivery struct {
+	Frames         int   `json:"frames"`
+	Bytes          int64 `json:"bytes"`
+	LastFlushMs    int64 `json:"last_flush_ms"`
+	ChatTextBytes  int64 `json:"chat_text_bytes,omitempty"`
+	ReasoningBytes int64 `json:"reasoning_bytes,omitempty"`
+	WriteFailed    bool  `json:"write_failed,omitempty"`
+}
+
 // RequestIngress measures the client-facing HTTP request. The native
 // generation clock starts after binding and remains the basis for TPS.
 type RequestIngress struct {
-	StartedAt      time.Time `json:"started_at"`
-	ElapsedMs      int64     `json:"elapsed_ms"`
-	BeforeNativeMs *int64    `json:"before_native_ms,omitempty"`
-	ReadMs         int64     `json:"read_ms"`
-	DeclaredBytes  int64     `json:"declared_bytes"` // -1 when there is no Content-Length
-	ReceivedBytes  int       `json:"received_bytes"`
-	Failure        string    `json:"failure,omitempty"`
+	RailwayRequestID string    `json:"railway_request_id,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
+	ElapsedMs        int64     `json:"elapsed_ms"`
+	BeforeNativeMs   *int64    `json:"before_native_ms,omitempty"`
+	ReadMs           int64     `json:"read_ms"`
+	DeclaredBytes    int64     `json:"declared_bytes"` // -1 when there is no Content-Length
+	ReceivedBytes    int       `json:"received_bytes"`
+	Failure          string    `json:"failure,omitempty"`
 }
 
 type NativeOutputLimit struct {
@@ -186,6 +219,16 @@ type NativeLogMilestone struct {
 }
 
 func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {
+	return findAPILog(parent, "id = ?", id)
+}
+
+// RequestID already has an index. Resolve a copy from a CLI error directly,
+// without paging over or decoding unrelated request and response bodies.
+func GetAPILogByRequestID(parent context.Context, requestID string) (APILog, bool, error) {
+	return findAPILog(parent, "request_id = ?", requestID)
+}
+
+func findAPILog(parent context.Context, condition string, value any) (APILog, bool, error) {
 	if db == nil {
 		return APILog{}, false, errors.New("log database unavailable")
 	}
@@ -194,7 +237,7 @@ func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {
 	var out APILog
 	err := readWithRetry(ctx, func() error {
 		out = APILog{}
-		return db.WithContext(ctx).First(&out, id).Error
+		return db.WithContext(ctx).Where(condition, value).First(&out).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return APILog{}, false, nil
@@ -206,6 +249,9 @@ func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {
 }
 
 func LoadAPILogs(parent context.Context, limit, offset int) ([]APILog, int64, error) {
+	if db == nil {
+		return nil, 0, errors.New("log database unavailable")
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if limit <= 0 {
@@ -235,7 +281,9 @@ func InsertAPILog(l APILog) {
 	if err := db.WithContext(ctx).Create(&l).Error; err != nil {
 		// Do not log a database URL/token or the raw request body.
 		slog.Error("[调用日志] 数据库写入失败", "request_id", l.RequestID, "endpoint", l.Endpoint, "status", l.StatusCode)
+		return
 	}
+	logRevision.Add(1)
 }
 
 // ListAPILogs 返回调用日志。
@@ -268,11 +316,18 @@ func CountAPILogs() int {
 	return int(n)
 }
 
+func countLogDeletion(result *gorm.DB) int64 {
+	if result.Error == nil && result.RowsAffected > 0 {
+		logRevision.Add(1)
+	}
+	return result.RowsAffected
+}
+
 func DeleteAPILogs(ids []int64) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	db := db.WithContext(ctx)
-	return db.Delete(&APILog{}, ids).RowsAffected
+	return countLogDeletion(db.Delete(&APILog{}, ids))
 }
 
 func TrimAPILogs(keep int) int64 {
@@ -280,11 +335,11 @@ func TrimAPILogs(keep int) int64 {
 	defer cancel()
 	db := db.WithContext(ctx)
 	if keep == 0 {
-		return db.Where("id > 0").Delete(&APILog{}).RowsAffected
+		return countLogDeletion(db.Where("id > 0").Delete(&APILog{}))
 	}
 	var cutoff APILog
 	if db.Select("id").Order("id DESC").Offset(keep).Take(&cutoff).Error != nil {
 		return 0
 	}
-	return db.Where("id <= ?", cutoff.ID).Delete(&APILog{}).RowsAffected
+	return countLogDeletion(db.Where("id <= ?", cutoff.ID).Delete(&APILog{}))
 }

@@ -86,6 +86,12 @@ func nativeAPIError(c *gin.Context, err error) {
 }
 
 func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
+	if stage, label := ne.SetupDenial(); stage != "" {
+		payload["upstream_stage"] = stage
+		payload["upstream_error"] = label
+		payload["error_source"] = "upstream_setup"
+		payload["message"] = ne.Message + ". Upstream setup failed before the requested generation. Check the gateway's upstream permissions. This error does not establish a local CLI login failure."
+	}
 	if ne.RecoveryBlockedReason != "" {
 		payload["recovery_blocked_reason"] = ne.RecoveryBlockedReason
 	}
@@ -129,6 +135,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	}
 	key, digest, err := nativeAdmissionKey(c, body, endpoint, input)
 	if err != nil {
+		c.Set("native_admission_audit", admissionAudit(body, endpoint, model, stream, input))
 		nativeAPIError(c, err)
 		return
 	}
@@ -160,6 +167,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		timer.Stop()
 	}
 	if err != nil {
+		c.Set("native_admission_audit", admissionAudit(body, endpoint, model, stream, input))
 		if original.requestID != "" {
 			c.Set("native_original_request_id", original.requestID)
 			c.Header("X-Native-Original-Request-ID", original.requestID)
@@ -199,6 +207,11 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 			defer liveNativeStreams.Delete(timing.progress.requestID)
 		}
 		writeFailed := (wire != nil && wire.sseWriter.err != nil) || (heartbeat != nil && heartbeat.err != nil)
+		if wire != nil {
+			timing.delivery = wire.sseWriter.delivery(started)
+		} else if heartbeat != nil {
+			timing.delivery = heartbeat.delivery(started)
+		}
 		disconnected := stream && ran && (writeFailed || c.Request.Context().Err() != nil)
 		if disconnected && toolID != "" {
 			service.DefaultNativeManager().CancelUndeliveredTool(r.Owner, ready, toolID)
@@ -249,10 +262,19 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var emit func(service.NativeEvent)
 	startOutput := func() {
 		wire = newNativeOutput(c, endpoint, model, metadata)
+		// Messages and Responses may have sent keepalives before the
+		// output object existed. Count these without changing dispatch.
+		if heartbeat != nil && heartbeat != wire.sseWriter {
+			wire.frames += heartbeat.frames
+			wire.bytesSent += heartbeat.bytesSent
+			if wire.lastFlush.IsZero() {
+				wire.lastFlush = heartbeat.lastFlush
+			}
+		}
 		wire.timing = &timing
 	}
 	if stream {
-		timing.progress = trackNativeStream(c.GetString("request_id"), endpoint, model, started)
+		timing.progress = trackNativeStream(c.GetString("request_id"), endpoint, model, started, timing.trace)
 		// Start lazily so early validation/upstream failures retain HTTP status.
 		internalBlocks := map[int]bool{}
 		continuationComment := func(info gin.H) {
@@ -556,7 +578,7 @@ func runNativeWithHeartbeat(ctx context.Context, r service.NativeRequest, emit f
 		case e := <-events:
 			deliver(e)
 		case v := <-done:
-			if ctx.Err() != nil && v.err == nil {
+			if ctx.Err() != nil && (v.err == nil || errors.Is(v.err, context.Canceled)) {
 				return v.out, cancelledNativeStream()
 			}
 			return v.out, v.err
@@ -574,6 +596,7 @@ type nativeStreamTiming struct {
 	firstClient                                         int64
 	trace                                               *nativeCallTrace
 	progress                                            *nativeStreamProgress
+	delivery                                            *repository.StreamDelivery
 }
 
 func (t *nativeStreamTiming) mark(value *int64) {
@@ -613,9 +636,31 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		}
 	}
 	diagnostics.RequestKind = nativeRequestKind(r.System)
+	if diagnostics.RequestKind == "permission_check" {
+		diagnostics.ReviewSubject = nativeReviewSubject(r.Text)
+		diagnostics.ReviewDefaultEffort = !r.Thinking.Explicit && r.Thinking.Effort == "high"
+	}
+	diagnostics.ToolResultCount = len(r.Results)
+	diagnostics.InferredResultErrors = r.InferredResultErrors
+	diagnostics.UnavailableChecks = r.UnavailableChecks
+	for _, result := range r.Results {
+		if result.IsError {
+			diagnostics.ToolResultErrors++
+		}
+	}
 	diagnostics.Effort, diagnostics.EffortField = r.Thinking.Effort, r.Thinking.EffortField
 	diagnostics.OutputLimit = r.OutputLimit
+	replayed := c.GetBool("native_response_replayed")
+	if replayed {
+		value, _ := c.Get("native_admission_audit")
+		if audit, ok := value.(*repository.APILog); ok && audit.NativeDiagnostics != nil {
+			d := audit.NativeDiagnostics
+			diagnostics.RequestKind, diagnostics.OutputLimit = d.RequestKind, d.OutputLimit
+			diagnostics.Effort, diagnostics.EffortField = d.Effort, d.EffortField
+		}
+	}
 	diagnostics.FirstClientMs = timing.firstClient
+	diagnostics.Delivery = timing.delivery
 	diagnostics.BufferedOutput = stream && (diagnostics.BufferedToolOutput || out.ContinuationMode == service.NativeQuotaContextMode || out.ContinuationMode == service.NativeWebToolResumeMode ||
 		c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
 	diagnostics.ReportedUsage = reportedNativeUsage(out.Usage)
@@ -651,6 +696,11 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		entry.Error = "Native upstream request failed"
 		var ne *service.NativeError
 		if errors.As(err, &ne) {
+			diagnostics.SetupDeniedStage, _ = ne.SetupDenial()
+			if diagnostics.SetupDeniedStage != "" && diagnostics.WebGeneration != nil {
+				// A later setup error must not erase earlier generation evidence.
+				diagnostics.SetupDeniedStage = ""
+			}
 			diagnostics.PreviousFailure = ne.PreviousFailure
 			if ne.PreviousFailure && ne.OriginalRequestID != "" {
 				entry.OriginalRequestID = ne.OriginalRequestID
@@ -711,10 +761,10 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	}
 	// For short bursts a few milliseconds of scheduling jitter dominate
 	// the rate. Keep the actual timings and leave TPS unset in those cases.
-	if ms := entry.DurationMs - firstTokenMs; err == nil && firstTokenMs > 0 && ms >= 1000 && !diagnostics.BufferedOutput {
+	if ms := entry.DurationMs - firstTokenMs; !replayed && err == nil && firstTokenMs > 0 && ms >= 1000 && !diagnostics.BufferedOutput {
 		entry.TPS = float64(u.OutputTokens+u.ThinkingTokens) * 1000 / float64(ms)
 	}
-	if c.GetBool("native_response_replayed") {
+	if replayed {
 		repository.RecordAPICall(entry, nil)
 		return
 	}
