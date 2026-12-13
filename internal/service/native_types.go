@@ -35,6 +35,7 @@ type NativeRequest struct {
 	Results                                         []NativeResult
 	ResultContext, ResultFollowup, ResultSystem     string
 	ResultInline                                    string // Trailing text in the same user message as the receipt.
+	ResultClientContext                             bool   `json:"-"`
 	SeparateUserTurn                                bool   `json:"-"` // A distinct Chat user message after the last tool receipt.
 	HasToolHistory                                  bool
 	Managed                                         map[string]ManagedNativeTool
@@ -187,6 +188,11 @@ type NativeObservation struct {
 	AcceptedTextBytes    int
 	AcceptedImages       int
 	RecoveryImages       int
+	DeferredImages       int
+	LimitSource          string
+	LimitStage           string
+	RetrySeconds         int
+	ToolInputBytes       int
 	RecoveryCause        string
 	RecoveryTaskKind     string
 	WebGeneration        *repository.NativeWebGeneration
@@ -257,6 +263,7 @@ type NativeError struct {
 	QuotaRetryAt          time.Time
 	Details               map[string]int
 	upstreamLabel         string
+	limitStage            string
 	upstreamValidation    []string
 	setupDenial           nativeSetupStage
 	setupAccountCheck     string

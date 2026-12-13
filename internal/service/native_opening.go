@@ -143,6 +143,11 @@ func nativeOpeningQuota(event nativeWireEvent) *NativeError {
 		return nil
 	}
 	failure.quotaHints, failure.quotaUsage = event.quotaHints, event.quotaUsage
+	if event.Type == "error" {
+		failure.limitStage, failure.upstreamLabel = "stream_prelude", protocolLabel(event.Error.Type)
+	} else {
+		failure.limitStage = "usage_limit"
+	}
 	return failure
 }
 

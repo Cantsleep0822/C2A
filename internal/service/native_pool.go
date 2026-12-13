@@ -141,6 +141,78 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 	m.mu.Unlock()
 }
 
+// A delay is not proof of account exhaustion. Only use a scoped provider
+// window or an explicit usage stop as evidence for that distinction.
+func (e *NativeError) limitSource(model string) string {
+	if e.limitStage == "usage_limit" || e.upstreamLabel == "message_limit_error" ||
+		e.upstreamLabel == "usage_limit" || e.upstreamLabel == "usage_limit_error" {
+		return "usage_limit"
+	}
+	if u := e.quotaUsage; u != nil && !u.OverageInUse && u.Type != "within_limit" {
+		if u.Type == "exceeded_limit" && len(u.Windows) == 0 {
+			return "usage_limit"
+		}
+		for key, w := range u.Windows {
+			if scope, known := quotaScope(key); known && quotaApplies(scope, model) && w.Status == "exceeded_limit" {
+				return "usage_window"
+			}
+		}
+	}
+	source := "fallback"
+	for _, hint := range e.quotaHints {
+		if quotaApplies(hint.Scope, model) {
+			if hint.Source == "usage_window" {
+				return "usage_window"
+			}
+			if hint.Source == "official_reset" || hint.Source == "retry_after" && source == "fallback" {
+				source = hint.Source
+			}
+		}
+	}
+	return source
+}
+
+func (e *NativeError) unscopedThrottle(model string) bool {
+	if !e.IsUpstreamQuota() {
+		return false
+	}
+	source := e.limitSource(model)
+	return source != "usage_limit" && source != "usage_window"
+}
+
+// Retry once on this same unopened conversation only for a definite HTTP
+// refusal with a short explicit delay, inside the existing opening budget.
+// No retry of a tool submission, SSE error, quota stop or network failure.
+func (m *NativeManager) waitForRejectedOpening(ctx context.Context, s *nativeSession, e *NativeError, reader *nativeQuotaContextReader) bool {
+	if e.NoRetry || e.limitStage != "completion" || !e.unscopedThrottle(s.model) ||
+		e.limitSource(s.model) != "retry_after" || e.RetryAfter < 1 || e.RetryAfter > 2 ||
+		s.stream != nil || reader.calls != 0 || reader.receiptAccepted || ctx.Err() != nil {
+		return false
+	}
+	delay := time.Duration(e.RetryAfter) * time.Second
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) < delay+time.Second {
+		return false
+	}
+	// The HTTP refusal left no stream. Release only that opening context.
+	// The indexed originals still belong to this candidate's first turn.
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel, s.streamContext = nil, nil
+	}
+	s.opening = false
+	m.cooldownAfter(s, e)
+	reader.observe.record(NativeObservation{Stage: "recovery_throttle_wait", Attempt: reader.attempt,
+		LimitStage: e.limitStage, LimitSource: "retry_after", RetrySeconds: e.RetryAfter, Status: e.Status})
+	select {
+	case <-ctx.Done():
+		return false
+	case <-m.stop:
+		return false
+	case <-time.After(delay):
+		return ctx.Err() == nil && m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()).IsZero()
+	}
+}
+
 func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEvent) {
 	now := time.Now().UTC()
 	if e.Type == "message_limit" {

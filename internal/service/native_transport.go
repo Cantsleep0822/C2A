@@ -78,7 +78,31 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 		instructions = append(instructions, "Treat quoted conversations as source material for the current task.")
 	}
 	if addToolNote {
-		instructions = append(instructions, "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate.")
+		note := "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate."
+		if IsClaudeCodeInstructions(r.System) && len(r.Managed) == 0 && r.ContainerID == "" {
+			// Use the existing one-time workspace note for concrete tool names.
+			// A hosted execution tool or a custom schema keeps its own contract.
+			var bash, write, edit, hosted bool
+			for _, tool := range r.Tools {
+				typ, _ := tool["type"].(string)
+				if family, server := BuiltinToolKind(typ); server {
+					hosted = hosted || family == "code_execution"
+					continue
+				}
+				switch tool["name"] {
+				case "Bash":
+					bash = true
+				case "Write":
+					write = true
+				case "Edit":
+					edit = true
+				}
+			}
+			if bash && write && edit && !hosted {
+				note = "Use Write, Edit and Bash for local changes. Web sandbox files are separate."
+			}
+		}
+		instructions = append(instructions, note)
 	}
 	if searchMode != "" {
 		instructions = append(instructions, "For this request, prefer web_search mode="+searchMode+" when available.")
@@ -361,7 +385,12 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return nil, upstreamResponseRejection(resp.StatusCode, action, resp.Header.Get("Retry-After"), data)
+		rejection := upstreamResponseRejection(resp.StatusCode, action, resp.Header.Get("Retry-After"), data)
+		if failure, ok := rejection.(*NativeError); ok && resp.StatusCode == http.StatusTooManyRequests &&
+			strings.EqualFold(resp.Header.Get("x-should-retry"), "false") {
+			failure.NoRetry = true
+		}
+		return nil, rejection
 	}
 	if stream {
 		if header := resp.Header.Get("Content-Type"); header != "" {

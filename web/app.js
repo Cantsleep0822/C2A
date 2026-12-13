@@ -1242,6 +1242,8 @@ const logTimelineStages = {
   reading_record: "上游生成已确认，等待读取记录",
   submitting_record: "正在提交恢复记录分页",
   recovery_page_accepted: "恢复记录分页已接收",
+  recovery_image_accepted: "已按需读取并确认一张历史原图",
+  recovery_throttle_wait: "生成请求被限流，等待上游指定的时间后在原会话重试一次",
   recovery_page_size_fallback: "上游拒绝合并回执，切换到兼容分页",
   recovery_pool_unavailable: "当前没有可接手的候选账号",
   recovery_attempts_exhausted: "本次换号已达到候选尝试上限",
@@ -1304,6 +1306,7 @@ function logUsageState(log) {
 }
 
 const logRecoveryReasons = {
+  recovery_rate_limited: "上游限流范围未确认，已停止连续换号",
   recovery_disabled: "部署配置未启用证据续接",
   request_cancelled: "请求已取消或超时",
   source_stop_unconfirmed: "无法确认原上游生成已停止",
@@ -1457,9 +1460,15 @@ function toolTimingDetails(log) {
     "工具可能被客户端拒绝，HTTP 状态只反映本次请求。") : "";
   if (!d.tool_start_ms) return result;
   const ready = d.tool_validated_ms;
+  if (d.tool_received_ms >= d.tool_start_ms) {
+    const received = d.tool_received_ms;
+    const check = ready >= received ? (ready === received ? "不足 1 ms" : logNumbers.format(ready - received) + " ms") : "未确认通过";
+    return result + logMeta("客户端工具参数", `${logNumbers.format(d.tool_input_bytes || 0)} 字节 · 开始 ${elapsed(d.tool_start_ms)} · 收齐 ${elapsed(received)}`,
+      `上游生成与接收 ${logNumbers.format(received - d.tool_start_ms)} ms · 网关校验 ${check} · 执行结果见下一次回执`);
+  }
   const duration = ready ? Math.max(0, ready - d.tool_start_ms) : null;
   return result + logMeta("客户端工具参数", `开始 ${elapsed(d.tool_start_ms)} · ${ready ? "校验完成 " + elapsed(ready) : "未记录校验完成"}`,
-    duration === null ? "计时起点为网关收到请求头" : `接收及校验用时 ${logNumbers.format(duration)} ms，执行情况需核对下一次回执`);
+    duration === null ? "计时起点为网关收到请求头" : `上游生成、接收及校验合计 ${logNumbers.format(duration)} ms，旧记录未分段计时`);
 }
 
 const reviewLabels = { Bash: "Bash", Workflow: "Workflow", subagent_hand_back: "子代理结果交接" };
@@ -1545,10 +1554,27 @@ function logNativeDetails(log) {
     ${d.recovery_bytes ? logMeta("恢复记录正文", `${logNumbers.format(d.recovery_bytes)} 字节`, `${taskKind} · 含图片引用，不含图片数据`) : ""}
     ${d.recovery_accepted_pages ? logMeta("接手账号累计接收", `${logNumbers.format(d.recovery_accepted_pages)} 页`, "含最终未接手的账号。页数不代表实际计费量") : ""}
     ${d.recovery_accepted_text_bytes ? logMeta("已确认接收的内容", `文本 ${logNumbers.format(d.recovery_accepted_text_bytes)} 字节 · 图片 ${logNumbers.format(d.recovery_accepted_images || 0)} 张`, "含页头、图片标签和重复接收的页面。未确认接收的页面不计。") : ""}
-    ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张${d.recovery_decoded_bytes ? ` · 原图 ${logNumbers.format(d.recovery_decoded_bytes)} 字节` : ""}`, `Base64 编码后 ${logNumbers.format(d.recovery_media_bytes)} 字节 · 按图片块传递`) : ""}
+    ${d.recovery_images ? logMeta("恢复图片", `${d.recovery_images} 张${d.recovery_decoded_bytes ? ` · 原图 ${logNumbers.format(d.recovery_decoded_bytes)} 字节` : ""}`, d.recovery_deferred_images ? `计划随记录发送 ${d.recovery_images - d.recovery_deferred_images} 张 · ${d.recovery_deferred_images} 张历史原图可按需读取` : `Base64 编码后 ${logNumbers.format(d.recovery_media_bytes)} 字节 · 按图片块传递`) : ""}
     ${d.recovery_bytes ? logMeta("恢复用量说明", "读取的记录会进入模型上下文", "本地整理不调用模型。下方请求估算未单列内部读页费用，不能据此计算订阅扣量。") : ""}
     ${d.recovery_cause ? logMeta("续接触发原因", ({upstream_rate_limited:"上游额度限制",native_account_rate_limited:"原账号暂不可调度",native_output_exhausted:"输出上限耗尽",upstream_client_tool_timeout:"上游工具等待超时",native_recovery_web_tool_blocked:"续接后选中网页工具"})[d.recovery_cause] || d.recovery_cause) : ""}
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
+}
+
+function limitDetail(entry) {
+  if (!entry.limit_stage && !entry.limit_source) return "";
+  const stages = {
+    session_initialization: "初始化", account_lookup: "查询账号", conversation_creation: "创建会话",
+    thinking_settings: "设置思考", conversation_settings: "设置会话工具", completion: "请求生成",
+    stream_prelude: "生成前流事件", stream_error: "流式错误", usage_limit: "生成停止",
+    tool_result: "提交回执", upstream_http: "上游请求",
+  };
+  const sources = {
+    usage_limit: "用量上限信号", usage_window: "额度窗口已用尽", retry_after: "上游指定等待",
+    official_reset: "上游重置时间", fallback: "未提供明确时限，本地退避",
+  };
+  const parts = [stages[entry.limit_stage], sources[entry.limit_source]];
+  if (entry.retry_seconds > 0) parts.push(`冷却 ${Number(entry.retry_seconds)} 秒`);
+  return parts.filter(Boolean).map(x => " · " + esc(x)).join("");
 }
 
 function logNativeTimeline(log) {
@@ -1557,7 +1583,7 @@ function logNativeTimeline(log) {
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
     <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>从请求解析完毕开始计时</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
-      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · ${entry.stage === "account_setup_denied" ? "尝试" : "候选"} ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(setupStages[entry.phase] || handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · HTTP ${Number(entry.status)}` : ""}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
+      <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · ${entry.stage === "account_setup_denied" ? "尝试" : "候选"} ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(setupStages[entry.phase] || handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · ${["stream_error", "stream_prelude", "usage_limit"].includes(entry.limit_stage) ? "流事件映射" : "HTTP"} ${Number(entry.status)}` : ""}${limitDetail(entry)}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || logRecoveryReasons[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
     </li>`).join("")}</ol>
   </section>`;
@@ -1649,7 +1675,7 @@ async function loadLiveLogs(ticket) {
         <div class="logs-live-head"><div class="live-model"><b>${esc(s.model || s.endpoint)}</b>${logEffort(s)}</div><span>解析后已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
-          ${s.tool_start_ms && !s.handoff ? `<span>${s.tool_validated_ms ? "工具参数已校验" : "正在接收和校验工具参数"} · 开始于解析后 ${fmtLogDuration(s.tool_start_ms)}</span>` : ""}
+          ${s.tool_start_ms && !s.handoff ? `<span>${s.tool_validated_ms ? "工具参数已校验" : "等待上游生成完整工具参数"} · 开始于解析后 ${fmtLogDuration(s.tool_start_ms)}</span>` : ""}
           ${s.handoff ? `<span>${s.handoff.stage === "web_tool_resume_opening" ? "原会话" : "候选 " + Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
           ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于解析后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}

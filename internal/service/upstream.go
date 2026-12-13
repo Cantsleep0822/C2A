@@ -100,6 +100,16 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 		failure.quotaHints = responseQuotaHints(retryAfter, data, time.Now().UTC())
 		if status == 429 {
 			failure.quotaUsage = responseAccountUsage(data, time.Now().UTC())
+			// These are local operation labels. Never retain request paths,
+			// account identifiers or arbitrary provider error text.
+			switch stage {
+			case "conversation creation", "thinking settings", "session initialization", "account lookup", "completion", "tool_result":
+				failure.limitStage = strings.ReplaceAll(stage, " ", "_")
+			case "":
+				failure.limitStage = "conversation_settings"
+			default:
+				failure.limitStage = "upstream_http"
+			}
 		}
 		for _, hint := range failure.quotaHints {
 			failure.RetryAfter = max(failure.RetryAfter, max(1, int(time.Until(hint.Until).Seconds()+0.999)))

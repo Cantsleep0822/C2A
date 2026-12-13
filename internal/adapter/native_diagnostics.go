@@ -136,8 +136,15 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	at := max(1, time.Since(trace.started).Milliseconds())
 	switch event.Stage {
 	case "client_tool_started":
-		if trace.details.ToolStartMs == 0 {
-			trace.details.ToolStartMs = at
+		// A blocked duplicate or a failed candidate can precede the
+		// delivered tool. Do not combine timings from two different calls.
+		trace.details.ToolStartMs = at
+		trace.details.ToolReceivedMs, trace.details.ToolValidatedMs, trace.details.ToolInputBytes = 0, 0, 0
+		return
+	case "client_tool_received":
+		if trace.details.ToolStartMs > 0 && trace.details.ToolReceivedMs == 0 {
+			trace.details.ToolReceivedMs = at
+			trace.details.ToolInputBytes = event.ToolInputBytes
 		}
 		return
 	case "client_tool_validated":
@@ -151,6 +158,9 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	case "web_tool_observed":
 		trace.details.WebToolCalls++
 		return
+	case "recovery_image_accepted":
+		trace.details.AcceptedImages += event.AcceptedImages
+		trace.details.AcceptedTextBytes += event.AcceptedTextBytes
 	case "recovery_blocked":
 		trace.details.RecoveryBlockedReason = event.Reason
 	case "recovery_page_accepted":
@@ -175,6 +185,7 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		trace.details.RecoveryMediaBytes = event.RecoveryMediaBytes
 		trace.details.RecoveryDecodedBytes = event.RecoveryDecodedBytes
 		trace.details.RecoveryImages = event.RecoveryImages
+		trace.details.DeferredImages = event.DeferredImages
 		trace.details.RecoveryCause = event.RecoveryCause
 		trace.details.RecoveryTaskKind = event.RecoveryTaskKind
 	}
@@ -194,6 +205,7 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	}
 	if len(trace.details.Timeline) < maxMilestones {
 		trace.details.Timeline = append(trace.details.Timeline, repository.NativeLogMilestone{
+			LimitStage: event.LimitStage, LimitSource: event.LimitSource, RetrySeconds: event.RetrySeconds,
 			Stage: event.Stage, AtMs: at, Attempt: event.Attempt,
 			Phase: event.Phase, Reason: event.Reason, Status: event.Status,
 			UpstreamError: event.UpstreamError, Validation: slices.Clone(event.Validation), Page: event.Page, Pages: event.Pages,

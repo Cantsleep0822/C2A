@@ -27,14 +27,64 @@ const (
 // one labeled block. Nothing is silently dropped when a bound is reached.
 type nativeRecoveryMedia struct {
 	blocks       []map[string]any
+	deferred     nativeRecoveryImages
 	seen         map[string]bool
 	decodedBytes int
 	encodedBytes int
 }
 
 type nativeRecoveryConversation struct {
-	Messages json.RawMessage `json:"messages,omitempty"`
-	Input    json.RawMessage `json:"input,omitempty"`
+	Messages any `json:"messages,omitempty"`
+	Input    any `json:"input,omitempty"`
+}
+
+// Decode the caller transcript once. Round-tripping it and all accepted
+// receipts through an intermediate JSON buffer used to copy both sets of
+// base64 payloads several times. The decoded transcript is already detached.
+func (media *nativeRecoveryMedia) conversation(raw []byte) (nativeRecoveryConversation, error) {
+	var c nativeRecoveryConversation
+	if len(raw) == 0 {
+		return c, nil
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if d.Decode(&c) != nil || len(bytes.TrimSpace(raw[d.InputOffset():])) != 0 {
+		return c, errors.New("recovery_request_invalid")
+	}
+	var err error
+	if c.Messages, err = media.visit(c.Messages, 1); err != nil {
+		return c, err
+	}
+	c.Input, err = media.visit(c.Input, 1)
+	return c, err
+}
+
+// The live receipt is immutable. Copy only its outer list when replacing
+// top-level images. Other result types use the normal detached traversal.
+func (media *nativeRecoveryMedia) receiptContent(content any) (any, error) {
+	parts, ok := content.([]any)
+	if !ok {
+		return content, nil
+	}
+	var detached []any
+	for i, part := range parts {
+		block, _ := part.(map[string]any)
+		if _, image := utils.APIImageSource(block); !image {
+			continue
+		}
+		ref, err := media.visit(block, 4)
+		if err != nil {
+			return nil, err
+		}
+		if detached == nil {
+			detached = append([]any(nil), parts...)
+		}
+		detached[i] = ref
+	}
+	if detached != nil {
+		return detached, nil
+	}
+	return content, nil
 }
 
 func nativeRecoveryImageID(mime, data string) string {
@@ -98,7 +148,7 @@ func (media *nativeRecoveryMedia) visit(value any, depth int) (any, error) {
 				media.decodedBytes += int(size)
 				media.encodedBytes += len(data)
 				media.blocks = append(media.blocks,
-					map[string]any{"type": "text", "text": "Recovery image reference: " + id},
+					map[string]any{"type": "text", "text": recoveryImageLabel + id},
 					map[string]any{"type": "image", "source": maps.Clone(source)})
 			}
 			return map[string]any{"type": "recovery_image_reference", "image_id": id, "media_type": mime}, nil

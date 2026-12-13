@@ -54,8 +54,9 @@ func (b NativeBlock) ReasoningText() string {
 }
 
 type nativeBlockDeltas struct {
-	text, signature, input strings.Builder
-	summaries, citations   []any
+	text, signature      strings.Builder
+	input                json.RawMessage
+	summaries, citations []any
 }
 
 func (p *nativeBlockDeltas) appendText(initial, delta string) string {
@@ -161,7 +162,7 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *nativeBlock
 		if err != nil {
 			return nil, err
 		}
-		partial.input.WriteString(value)
+		partial.input = append(partial.input, value...)
 	case "tool_use_block_update_delta":
 		if !nativeToolBlock(b.Type) {
 			return nil, nativeProtocolError("tool display update outside a tool block")
@@ -238,7 +239,7 @@ func nativeStreamError(kind string) error {
 
 func nativeStopError(reason string) *NativeError {
 	if reason == "usage_limit" {
-		return &NativeError{Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", Message: "Claude.ai stopped generation because the account reached its usage limit"}
+		return &NativeError{Status: http.StatusTooManyRequests, Code: "upstream_rate_limited", limitStage: "usage_limit", Message: "Claude.ai stopped generation because the account reached its usage limit"}
 	}
 	return nil
 }

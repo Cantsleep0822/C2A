@@ -74,6 +74,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	// records alongside the original receipts, without transferring a sandbox.
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending
 	s.toolHistory, s.quotaContextActive = candidate.toolHistory, candidate.quotaContextActive
+	s.recoveryImages = candidate.recoveryImages
 	s.contextToolIDs = candidate.contextToolIDs
 	s.toolCorrections = max(s.toolCorrections, candidate.toolCorrections)
 	if candidate.lastClientCall != "" {

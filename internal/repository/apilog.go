@@ -144,6 +144,8 @@ type NativeLogDiagnostics struct {
 	FirstEventMs          int64                `json:"first_event_ms,omitempty"`
 	FirstClientMs         int64                `json:"first_client_ms,omitempty"`
 	ToolStartMs           int64                `json:"tool_start_ms,omitempty"`
+	ToolReceivedMs        int64                `json:"tool_received_ms,omitempty"`
+	ToolInputBytes        int                  `json:"tool_input_bytes,omitempty"`
 	ToolValidatedMs       int64                `json:"tool_validated_ms,omitempty"`
 	ToolResultCount       int                  `json:"tool_result_count,omitempty"`
 	ToolResultErrors      int                  `json:"tool_result_errors,omitempty"`
@@ -159,6 +161,7 @@ type NativeLogDiagnostics struct {
 	RecoveryMediaBytes    int                  `json:"recovery_media_bytes,omitempty"`
 	RecoveryDecodedBytes  int                  `json:"recovery_decoded_bytes,omitempty"`
 	RecoveryImages        int                  `json:"recovery_images,omitempty"`
+	DeferredImages        int                  `json:"recovery_deferred_images,omitempty"`
 	RecoveryAcceptedPages int                  `json:"recovery_accepted_pages,omitempty"`
 	AcceptedTextBytes     int                  `json:"recovery_accepted_text_bytes,omitempty"`
 	AcceptedImages        int                  `json:"recovery_accepted_images,omitempty"`
@@ -206,6 +209,9 @@ type NativeWebGeneration struct {
 }
 
 type NativeLogMilestone struct {
+	LimitStage    string   `json:"limit_stage,omitempty"`
+	LimitSource   string   `json:"limit_source,omitempty"`
+	RetrySeconds  int      `json:"retry_seconds,omitempty"`
 	Stage         string   `json:"stage"`
 	AtMs          int64    `json:"at_ms"`
 	Attempt       int      `json:"attempt,omitempty"`

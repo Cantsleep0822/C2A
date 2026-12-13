@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -51,16 +52,52 @@ type nativeRecoveryCopy struct {
 	value   any
 }
 
-// Keep the verified copy in full. Only remove an identical payload from the
-// caller's transcript, where the tool name, ID, error flag and role remain.
-// This runs after image extraction so inline media can match by content hash.
+// Keep verified calls intact. Link matching payloads and encode changed
+// arguments as exact deltas in the detached transcript after image hashing.
 func compactNativeRecoveryHistory(value any, system string) {
 	record, _ := value.(map[string]any)
 	task, _ := record["task"].(string)
 	inputs, results := map[string]nativeRecoveryCopy{}, map[string]nativeRecoveryCopy{}
+	indexVerifiedCopies(record, inputs, results)
+	receipts, _ := record["receipts"].([]any)
+	for _, entry := range receipts {
+		receipt, _ := entry.(map[string]any)
+		call, _ := receipt["tool_call"].(map[string]any)
+		// Keep nulls inside the actual arguments, including field resets.
+		for key, v := range call {
+			if v == nil && key != "input" {
+				delete(call, key)
+			}
+		}
+		if receipt["type"] == "" {
+			delete(receipt, "type")
+		}
+		if name, ok := call["name"].(string); ok && name != "" && call["message"] == name {
+			delete(call, "message")
+		}
+		addNativeRecoveryCopy(inputs, call["id"], call["name"], call["input"], "receipts")
+		addNativeRecoveryCopy(results, receipt["tool_use_id"], nil, recoveryResultValue(receipt["content"]), "receipts")
+	}
+	compactCallerTranscript(record, inputs, results, system, task)
+}
+
+// A completed conversation may itself start with an older recovery. Index
+// its verified calls too, so a new client transcript doesn't copy them in
+// full at every boundary. An ambiguous ID cannot be used as a reference.
+func indexVerifiedCopies(record map[string]any, inputs, results map[string]nativeRecoveryCopy) {
 	verified, _ := record["verified_source_messages"].([]any)
 	for _, message := range verified {
 		object, _ := message.(map[string]any)
+		if prior, ok := object["previous_recovery_record"].(map[string]any); ok {
+			indexVerifiedCopies(prior, inputs, results)
+			receipts, _ := prior["receipts"].([]any)
+			for _, item := range receipts {
+				r, _ := item.(map[string]any)
+				call, _ := r["tool_call"].(map[string]any)
+				addNativeRecoveryCopy(inputs, call["id"], call["name"], call["input"], "verified_source_messages")
+				addNativeRecoveryCopy(results, r["tool_use_id"], nil, recoveryResultValue(r["content"]), "verified_source_messages")
+			}
+		}
 		blocks, _ := object["content"].([]any)
 		for _, entry := range blocks {
 			block, _ := entry.(map[string]any)
@@ -72,25 +109,9 @@ func compactNativeRecoveryHistory(value any, system string) {
 			}
 		}
 	}
-	receipts, _ := record["receipts"].([]any)
-	for _, entry := range receipts {
-		receipt, _ := entry.(map[string]any)
-		call, _ := receipt["tool_call"].(map[string]any)
-		// Only the detached recovery copy is edited. Keep nulls inside the
-		// actual arguments and results, including those used to clear fields.
-		for key, v := range call {
-			if v == nil && key != "input" {
-				delete(call, key)
-			}
-		}
-		// A display label that repeats the exact tool name carries no
-		// extra information. Keep timestamps and nontrivial descriptions.
-		if name, ok := call["name"].(string); ok && name != "" && call["message"] == name {
-			delete(call, "message")
-		}
-		addNativeRecoveryCopy(inputs, call["id"], call["name"], call["input"], "receipts")
-		addNativeRecoveryCopy(results, receipt["tool_use_id"], nil, recoveryResultValue(receipt["content"]), "receipts")
-	}
+}
+
+func compactCallerTranscript(record map[string]any, inputs, results map[string]nativeRecoveryCopy, system, task string) {
 	cli := IsClaudeCodeInstructions(system)
 	for _, field := range []string{"messages", "input"} {
 		list, _ := record[field].([]any)
@@ -100,14 +121,28 @@ func compactNativeRecoveryHistory(value any, system string) {
 			if cli && field == "messages" && i > 0 && object["role"] == "user" && len(object) == 2 {
 				prev, _ := list[i-1].(map[string]any)
 				id, _ := prev["tool_call_id"].(string)
-				if prev["role"] == "tool" && id != "" && results[id].section == "receipts" {
+				if prev["role"] == "tool" && id != "" && results[id].section != "" {
+					if blocks, ok := object["content"].([]any); ok {
+						if text, only := recoveryResultValue(blocks).(string); only && IsClaudeCodeReceiptMetadata(text) {
+							continue
+						}
+					}
 					// The raw CLI transcript can still contain a transport
 					// counter even though the live result already omitted it.
-					if text, ok := object["content"].(string); ok && IsClaudeCodeBudgetReminder(text) {
-						continue
+					if text, ok := object["content"].(string); ok {
+						if IsClaudeCodeReceiptMetadata(text) {
+							continue
+						}
+						notice, placeholder := ClaudeCodePlaceholderContext(text)
+						if placeholder {
+							text = notice
+						}
+						if (placeholder || ClaudeCodeReminderOnly(text)) && sameReceiptContext(results[id].value, text) {
+							setNativeRecoveryReference(object, "content", "recovery_content_from", "preceding_tool_context")
+						}
 					}
 					if redundantCLIImageEnvelope(prev, object, id, inputs[id], results[id]) {
-						setNativeRecoveryReference(prev, "content", "recovery_content_from", "receipts")
+						setNativeRecoveryReference(prev, "content", "recovery_content_from", results[id].section)
 						continue
 					}
 				}
@@ -143,6 +178,28 @@ func compactNativeRecoveryHistory(value any, system string) {
 				linkNativeRecoveryResult(object, "output", results[id])
 			}
 			blocks, _ := object["content"].([]any)
+			if cli && object["role"] == "user" && len(blocks) > 1 {
+				// Messages can carry a sibling reminder beside a result in
+				// the same user array. Never descend into the result itself.
+				keptBlocks := blocks[:0]
+				linked := false
+				for _, item := range blocks {
+					part, _ := item.(map[string]any)
+					if part["type"] == "tool_result" {
+						id, _ := part["tool_use_id"].(string)
+						linked = id != "" && results[id].section != ""
+					}
+					if linked && len(part) == 2 && part["type"] == "text" {
+						if text, ok := part["text"].(string); ok && IsClaudeCodeReceiptMetadata(text) {
+							continue
+						}
+					}
+					keptBlocks = append(keptBlocks, item)
+				}
+				if len(keptBlocks) < len(blocks) {
+					blocks, object["content"] = keptBlocks, keptBlocks
+				}
+			}
 			for _, entry := range blocks {
 				block, _ := entry.(map[string]any)
 				switch block["type"] {
@@ -173,7 +230,7 @@ func compactNativeRecoveryHistory(value any, system string) {
 // order, errors, user text and authoritative receipt are never modified.
 func redundantCLIImageEnvelope(prev, msg map[string]any, id string, call, result nativeRecoveryCopy) bool {
 	if prev["content"] != "[The tool returned an image; it follows in the next message.]" ||
-		call.section != "receipts" || call.name == "" || result.section != "receipts" {
+		call.section == "" || call.name == "" || result.section != call.section {
 		return false
 	}
 	if _, exists := prev["recovery_content_from"]; exists {
@@ -192,7 +249,7 @@ func redundantCLIImageEnvelope(prev, msg map[string]any, id string, call, result
 	if len(blocks) == len(images)+2 {
 		last, _ := blocks[len(blocks)-1].(map[string]any)
 		text, _ := last["text"].(string)
-		if len(last) != 2 || last["type"] != "text" || !IsClaudeCodeBudgetReminder(text) {
+		if len(last) != 2 || last["type"] != "text" || !IsClaudeCodeReceiptMetadata(text) {
 			return false
 		}
 	}
@@ -204,6 +261,17 @@ func redundantCLIImageEnvelope(prev, msg map[string]any, id string, call, result
 		}
 	}
 	return true
+}
+
+func sameReceiptContext(content any, text string) bool {
+	parts, _ := content.([]any)
+	if len(parts) < 2 {
+		return false
+	}
+	header, _ := recoveryResultValue(parts[:1]).(string)
+	return recoveryResultValue(parts[len(parts)-1:]) == "Client context:\n"+text ||
+		header == "Client context:\n"+text+"\n\nTool output:" ||
+		header == "User context:\n"+text+"\n\nTool output:"
 }
 
 func addNativeRecoveryCopy(copies map[string]nativeRecoveryCopy, rawID, rawName, value any, section string) {
@@ -220,14 +288,50 @@ func addNativeRecoveryCopy(copies map[string]nativeRecoveryCopy, rawID, rawName,
 
 func linkNativeRecoveryArguments(fn map[string]any, copy nativeRecoveryCopy) {
 	raw, ok := fn["arguments"].(string)
-	if !ok || copy.name == "" || fn["name"] != copy.name || !json.Valid([]byte(raw)) {
+	if !ok || copy.name == "" || fn["name"] != copy.name || copy.section == "" || !json.Valid([]byte(raw)) {
 		return
 	}
 	var args map[string]any
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.UseNumber()
-	if decoder.Decode(&args) == nil && args != nil {
-		linkNativeRecoveryCopy(fn, "arguments", "recovery_input_from", copy, args)
+	if decoder.Decode(&args) != nil || args == nil {
+		return
+	}
+	if reflect.DeepEqual(args, copy.value) {
+		setNativeRecoveryReference(fn, "arguments", "recovery_input_from", copy.section)
+		return
+	}
+	// A client may add defaults (e.g. replace_all:false), change cwd or
+	// rewrite one argument. Preserve the exact client delta, including nulls
+	// and absent keys, without quoting an entire edit a second time.
+	original, ok := copy.value.(map[string]any)
+	if !ok || len(raw) < 384 {
+		return
+	}
+	for _, k := range []string{"recovery_input_from", "client_overrides", "client_omitted_keys"} {
+		if _, exists := fn[k]; exists {
+			return
+		}
+	}
+	var missing []string
+	for key, old := range original {
+		if v, exists := args[key]; !exists {
+			missing = append(missing, key)
+		} else if reflect.DeepEqual(old, v) {
+			delete(args, key)
+		}
+	}
+	slices.Sort(missing)
+	delta, err := json.Marshal([]any{args, missing})
+	if err != nil || len(delta)+128 >= len(raw) {
+		return
+	}
+	setNativeRecoveryReference(fn, "arguments", "recovery_input_from", copy.section)
+	if len(args) > 0 {
+		fn["client_overrides"] = args
+	}
+	if len(missing) > 0 {
+		fn["client_omitted_keys"] = missing
 	}
 }
 
@@ -235,8 +339,10 @@ func linkNativeRecoveryResult(object map[string]any, field string, copy nativeRe
 	// withNativeResultContext may have prepended a separate context block.
 	// Compare only the payload in that case. The receipt keeps both blocks.
 	value := recoveryResultValue(object[field])
-	if parts, ok := copy.value.([]any); ok && len(parts) == 2 && copy.section == "receipts" {
-		if header, ok := recoveryResultValue(parts[:1]).(string); ok &&
+	if parts, ok := copy.value.([]any); ok && len(parts) == 2 && copy.section != "" {
+		if tail, ok := recoveryResultValue(parts[1:]).(string); ok && strings.HasPrefix(tail, "Client context:\n") {
+			copy.value = recoveryResultValue(parts[:1])
+		} else if header, ok := recoveryResultValue(parts[:1]).(string); ok &&
 			(strings.HasPrefix(header, "Client context:\n") || strings.HasPrefix(header, "User context:\n")) &&
 			strings.HasSuffix(header, "\n\nTool output:") {
 			if _, text := value.(string); text {

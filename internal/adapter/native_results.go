@@ -102,9 +102,11 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 	var contextErr, resultErr error
 	contextBeforeLastResult, contextAtMessageEnd := 0, 0
 	addContext := func(text string) {
-		// A counter after a CLI receipt is transport metadata. Filter only
-		// whole user blocks here, never the contents of a tool result.
-		if text != "" && !(claudeCode && len(results) > 0 && service.IsClaudeCodeBudgetReminder(text)) {
+		// Only inspect a separate CLI block after a current tool receipt.
+		if claudeCode && len(results) > 0 && service.IsClaudeCodeReceiptMetadata(text) {
+			return
+		}
+		if text != "" {
 			context = append(context, text)
 		}
 	}
@@ -235,6 +237,16 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 	next := max(inline, contextAtMessageEnd)
 	for claudeCode && next < len(context) && !hasNativeFollowup(context[next]) {
 		next++
+	}
+	r.ResultClientContext = claudeCode && inline > 0
+	if r.ResultClientContext {
+		for i, text := range context[:inline] {
+			if notice, ok := service.ClaudeCodePlaceholderContext(text); ok {
+				context[i] = notice
+			} else if !service.ClaudeCodeReminderOnly(text) {
+				r.ResultClientContext = false
+			}
+		}
 	}
 	r.ResultContext = strings.Join(context[:inline], "\n\n")
 	r.ResultInline = strings.Join(context[inline:next], "\n\n")
@@ -371,16 +383,8 @@ func joinClaudeCodeToolMedia(raw json.RawMessage, names map[string]string, resul
 // A standalone Claude Code reminder is still context for the tool result,
 // even when the Chat adapter represents it as a separate user message.
 func hasNativeFollowup(text string) bool {
-	text = strings.TrimSpace(text)
-	const closing = "</system-reminder>"
-	for strings.HasPrefix(text, "<system-reminder>") {
-		end := strings.Index(text, closing)
-		if end < 0 {
-			return true
-		}
-		text = strings.TrimSpace(text[end+len(closing):])
-	}
-	return text != ""
+	_, placeholder := service.ClaudeCodePlaceholderContext(text)
+	return strings.TrimSpace(text) != "" && !placeholder && !service.ClaudeCodeReminderOnly(text)
 }
 
 // The second flag distinguishes an unavailable Auto Mode check from a

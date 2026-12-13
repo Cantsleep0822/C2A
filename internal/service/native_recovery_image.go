@@ -137,7 +137,7 @@ func (m *nativeSourceMedia) indexRequestImages() {
 }
 
 func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]any, label string) (map[string]any, error) {
-	const prefix = "Recovery image reference: "
+	const prefix = recoveryImageLabel
 	id, ok := strings.CutPrefix(label, prefix+"image_")
 	if !ok || len(id) != 64 {
 		return nil, errors.New("source_recovery_record_invalid")
@@ -223,7 +223,7 @@ func (m *nativeSourceMedia) result(ctx context.Context, block *NativeBlock) erro
 			id, _ := block.Field("tool_use_id").(string)
 			if id != "" && len(m.receiptImages) != 0 {
 				if digest := m.receiptImages[receiptImageKey(id, i)]; digest != "" {
-					image, err := m.recordedImage(ctx, part, "Recovery image reference: "+digest)
+					image, err := m.recordedImage(ctx, part, recoveryImageLabel+digest)
 					if err != nil {
 						return err
 					}

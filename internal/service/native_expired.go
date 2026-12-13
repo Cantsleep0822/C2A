@@ -31,11 +31,8 @@ func (s *nativeSession) recoverySnapshot(ctx context.Context, waitingForStop boo
 		return nil, errors.New("source_snapshot_unavailable")
 	}
 	if snapshot.Leaf != "" && snapshot.Leaf != s.parent {
-		// Some reads still select the only human message until the stopped
-		// assistant is stored. Neither verifier can accept this as a terminal
-		// snapshot. All other leaf changes remain fatal.
-		if waitingForStop && onlyRecoveryHuman(snapshot, s.parent) {
-			return snapshot, nil
+		if waitingForStop && waitingForAssistant(snapshot, s.parent) {
+			return nil, errNativeLeafPending
 		}
 		return nil, errors.New("source_branch_advanced")
 	}
@@ -54,6 +51,8 @@ func (s *nativeSession) recoverySnapshot(ctx context.Context, waitingForStop boo
 	}
 	return snapshot, nil
 }
+
+var errNativeLeafPending = errors.New(webToolSnapshotPending)
 
 const nativeClientToolTimeoutText = "No result received from client-side tool execution after waiting 4 minutes. The client may have disconnected or the tool may be unresponsive. Consider using an alternative approach."
 
@@ -301,14 +300,14 @@ func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock
 		var why string
 		tail, why = s.verifyToolTimeout(snapshot, call)
 		return why, why == nativeTimeoutSourceActive || why == nativeTimeoutSourceUnstored
-	})
+	}, nil)
 	return tail, reason
 }
 
 // A scoped stop can be acknowledged before the assistant is published.
 // Only the verifier can identify a pending state. Never repeat the stop,
 // the receipt, or a generation while waiting for the terminal snapshot.
-func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(context.Context, *nativeSourceSnapshot) (string, bool)) string {
+func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(context.Context, *nativeSourceSnapshot) (string, bool), onLag func()) string {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	delays := [...]time.Duration{150, 300, 600, 1200, 2400, 2000}
@@ -317,10 +316,15 @@ func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(
 			return "source_stop_unconfirmed"
 		}
 		snapshot, err := s.recoverySnapshot(ctx, true)
-		if err != nil {
+		if err != nil && err != errNativeLeafPending {
 			return err.Error()
 		}
-		reason, pending := verify(ctx, snapshot)
+		reason, pending := "source_stop_unconfirmed", true
+		if err == nil {
+			reason, pending = verify(ctx, snapshot)
+		} else if onLag != nil {
+			onLag()
+		}
 		if ctx.Err() != nil {
 			return "source_stop_unconfirmed"
 		}
@@ -422,7 +426,7 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 				}
 			case "tool_use":
 				web := block.Field("tool_origin") == "first_party"
-				pageRead := recoveryBranch && index == 1 && !pages.complete() && !web && block.Name == nativeQuotaContextTool
+				pageRead := recoveryBranch && index == 1 && !web && block.Name == nativeQuotaContextTool
 				if role != "assistant" || nativeWebIncomplete(*block) || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
 					return errors.New("source_state_not_portable")
 				}
@@ -445,7 +449,7 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 					return errors.New("source_history_incomplete")
 				}
 				delete(pending, id)
-				if call.Name == nativeQuotaContextTool && recoveryBranch && index == 1 {
+				if call.Name == nativeQuotaContextTool && recoveryBranch && index == 1 && call.Field("tool_origin") != "first_party" {
 					if err := pages.keep(ctx, call, *block, media); err != nil {
 						return err
 					}
@@ -471,7 +475,13 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 			if !pages.complete() {
 				return errors.New("source_recovery_record_invalid")
 			}
-			record := json.RawMessage(pages.record.String())
+			if err := pages.restoreUnreadImages(media); err != nil {
+				return err
+			}
+			record, err := pages.archivedRecord()
+			if err != nil {
+				return err
+			}
 			if err := checker.reserveRecoveredActions(record, seen, &actions, 0); err != nil {
 				return err
 			}

@@ -110,7 +110,11 @@ func nativeRecoveryOpener(block NativeBlock) bool {
 	if !ok {
 		return false
 	}
-	instructions, ok = strings.CutSuffix(instructions, end+nativeQuotaContextPrompt)
+	if current, found := strings.CutSuffix(instructions, end+nativeQuotaContextPrompt); found {
+		instructions = current
+	} else {
+		instructions, ok = strings.CutSuffix(instructions, end+legacyNativeQuotaContextPrompt)
+	}
 	return ok && (instructions == nativeQuotaContextInstruction ||
 		strings.HasSuffix(instructions, "\n\n"+nativeQuotaContextInstruction) ||
 		strings.Contains("\n\n"+instructions, "\n\n"+nativeQuotaContextInstruction+"\n\n"))
@@ -121,6 +125,7 @@ type nativeRecoveryPageHistory struct {
 	batched         bool
 	record          strings.Builder
 	images          []map[string]any
+	cursors         map[string]string
 }
 
 func (h *nativeRecoveryPageHistory) complete() bool {
@@ -128,9 +133,12 @@ func (h *nativeRecoveryPageHistory) complete() bool {
 }
 
 func (h *nativeRecoveryPageHistory) keep(ctx context.Context, call, result NativeBlock, media *nativeSourceMedia) error {
+	if h.complete() {
+		return h.keepImage(ctx, call, result, media)
+	}
 	page := h.received + 1
 	var parts []map[string]any
-	if h.complete() || result.Name != call.Name || result.Field("is_error") != false ||
+	if result.Name != call.Name || result.Field("is_error") != false ||
 		result.Field("tool_origin") == "first_party" || !nativeRecoveryPageInput(call.Input, page) ||
 		json.Unmarshal(result.Extra["content"], &parts) != nil || len(parts) < 2 {
 		return errors.New("source_recovery_record_invalid")

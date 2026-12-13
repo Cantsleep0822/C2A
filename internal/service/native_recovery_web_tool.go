@@ -30,7 +30,9 @@ func (s *nativeSession) wrongWorkspace(block NativeBlock) bool {
 	default:
 		return false
 	}
-	if block.Field("tool_origin") != "first_party" || !IsClaudeCodeInstructions(s.system) ||
+	// Older streams can omit tool_origin. These names are routed to the
+	// web sandbox below unless the caller explicitly registered them.
+	if !IsClaudeCodeInstructions(s.system) ||
 		len(s.managed) != 0 || nativeHasContainer(s.metadata["container"]) {
 		return false
 	}
@@ -46,7 +48,9 @@ func (s *nativeSession) wrongWorkspace(block NativeBlock) bool {
 		}
 		switch name {
 		case block.Name:
-			return false
+			if block.Type == "tool_use" && block.Field("tool_origin") != "first_party" {
+				return false
+			}
 		case "Bash":
 			localShell = true
 		case "Edit", "Write":
@@ -105,6 +109,11 @@ func (s *nativeSession) prepareRecoveryAfterBlockedWebTool(ctx context.Context, 
 			lastPending = reason
 		}
 		return reason, pending
+	}, func() {
+		if lastPending != webToolSnapshotPending {
+			observe.record(NativeObservation{Stage: webToolSnapshotPending})
+			lastPending = webToolSnapshotPending
+		}
 	})
 	if reason != "" {
 		return reason
@@ -150,8 +159,13 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 	for _, tool := range s.tools {
 		if quotaContextClientTool(s, tool) {
 			request.Tools = append(request.Tools, tool)
-			if tool["name"] == "Bash" {
+			switch tool["name"] {
+			case "Bash":
 				request.Text += " Use Bash for shell commands."
+			case "Write":
+				request.Text += " Use Write to create local files."
+			case "Edit":
+				request.Text += " Use Edit to change local files."
 			}
 		}
 	}
@@ -178,6 +192,11 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 			if ne.IsUpstreamQuota() {
 				original.UpstreamQuotaObserved = true
 				m.cooldownAfter(s, ne)
+				if ne.unscopedThrottle(s.model) {
+					r.Observe.record(NativeObservation{Stage: "quota_observed", LimitStage: ne.limitStage,
+						LimitSource: ne.limitSource(s.model), RetrySeconds: ne.RetryAfter})
+					return fail("recovery_rate_limited")
+				}
 			}
 			r.Observe.record(NativeObservation{Stage: "web_tool_resume_rejected", Status: ne.Status})
 			return m.recoverQuotaContext(ctx, s, original, cause, emit, r)
@@ -265,7 +284,7 @@ func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeSourceSna
 	if err != nil {
 		// The first read can still contain just the recovery opener. Once
 		// the selected assistant exists, a broken chain is never transient.
-		if len(snapshot.Messages) == 0 || onlyRecoveryHuman(snapshot, parent) {
+		if len(snapshot.Messages) == 0 || waitingForAssistant(snapshot, parent) {
 			return webToolSnapshotPending
 		}
 		return "source_history_incomplete"
@@ -336,18 +355,38 @@ func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeSourceSna
 	return ""
 }
 
-func onlyRecoveryHuman(snapshot *nativeSourceSnapshot, parent string) bool {
-	if len(snapshot.Messages) != 1 {
+// While the stop is being committed a multi-turn conversation can still
+// end at the preceding human message. Accept that shape for polling only.
+// A different assistant, a sibling, a child or a broken chain never qualifies.
+func waitingForAssistant(snapshot *nativeSourceSnapshot, parent string) bool {
+	if parent == "" || len(snapshot.Messages) == 0 {
 		return false
 	}
-	var head struct {
-		ID     string `json:"uuid"`
-		Parent string `json:"parent_message_uuid"`
-		Sender string `json:"sender"`
+	leaf := snapshot.Leaf
+	if leaf == "" || leaf == parent {
+		if nativeSnapshotHasMessage(snapshot, parent) {
+			return false
+		}
+		var last struct {
+			ID string `json:"uuid"`
+		}
+		if json.Unmarshal(snapshot.Messages[len(snapshot.Messages)-1], &last) != nil {
+			return false
+		}
+		leaf = last.ID
 	}
-	return json.Unmarshal(snapshot.Messages[0], &head) == nil && head.Sender == "human" &&
-		(snapshot.Leaf == "" || snapshot.Leaf == parent || snapshot.Leaf == head.ID) &&
-		head.ID != "" && head.ID != parent && (head.Parent == "" || head.Parent == "00000000-0000-4000-8000-000000000000")
+	branch, err := nativeSourceBranch(snapshot, leaf)
+	if err != nil || string(branch[len(branch)-1].Fields["sender"]) != `"human"` {
+		return false
+	}
+	if len(branch) == len(snapshot.Messages) {
+		return !nativeSnapshotHasMessage(snapshot, parent)
+	}
+	// The assistant body may already be visible while the selected leaf
+	// still refers to its direct parent. Require a fresh read in either case.
+	full, err := nativeSourceBranch(snapshot, parent)
+	return err == nil && len(full) == len(snapshot.Messages) && len(full) == len(branch)+1 &&
+		full[len(full)-1].Parent == leaf && string(full[len(full)-1].Fields["sender"]) == `"assistant"`
 }
 
 // Compare the exact submitted receipt, including any user context. The web

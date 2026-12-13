@@ -278,6 +278,72 @@ func IsClaudeCodeBudgetReminder(text string) bool {
 	return ok && nativeBudgetMetadata(strings.TrimSpace(body))
 }
 
+// Claude Code can attach a notice after a tool result. A Chat translation
+// can combine client-only notices with a token counter. Recognize
+// only whole, known transport envelopes. Never scan tool output, quoted
+// instructions, mixed user messages or ordinary non-CLI traffic for phrases.
+const cliSilentTurnNotice = "The user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell — a finding, a change of plan."
+const cliPlaceholderNotice = "Values written like {{NAME_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples."
+
+func IsClaudeCodeReceiptMetadata(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for text != "" {
+		body, ok := strings.CutPrefix(text, "<system-reminder>")
+		if !ok {
+			return false
+		}
+		body, rest, closed := strings.Cut(body, "</system-reminder>")
+		if !closed {
+			return false
+		}
+		body = strings.TrimSpace(body)
+		if tail, notice := strings.CutPrefix(body, cliSilentTurnNotice); notice {
+			body = strings.TrimSpace(tail)
+		} else if body == "" {
+			return false
+		}
+		if body != "" && !nativeBudgetMetadata(body) {
+			return false
+		}
+		text = strings.TrimSpace(rest)
+	}
+	return true
+}
+
+// Retain the placeholder-handling contract, without turning the combined
+// notice and budget frame into an independent user turn.
+func ClaudeCodePlaceholderContext(text string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), cliPlaceholderNotice)
+	if ok && IsClaudeCodeBudgetReminder(rest) {
+		return cliPlaceholderNotice, true
+	}
+	return "", false
+}
+
+// Label a standalone reminder as client context, never as a statement by
+// the user. Other text in the same message retains its original role.
+func ClaudeCodeReminderOnly(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	for text != "" {
+		body, ok := strings.CutPrefix(text, "<system-reminder>")
+		if !ok {
+			return false
+		}
+		_, rest, closed := strings.Cut(body, "</system-reminder>")
+		if !closed {
+			return false
+		}
+		text = strings.TrimSpace(rest)
+	}
+	return true
+}
+
 // Claude Code's counters are request metadata, including when they follow a
 // tool result. Leave all other instruction lines intact.
 func NativeSystemInstructions(text string, claudeCode bool) string {
