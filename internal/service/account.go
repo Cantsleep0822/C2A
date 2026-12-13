@@ -138,7 +138,10 @@ func (q *accountQuotaTracker) publicView(account *repository.Account, now time.T
 	status := account.Status
 	if account.Disabled {
 		status = "disabled"
-	} else if AccountUsable(account) && len(limits) > 0 {
+	} else if !AccountUsable(account) {
+		// One dashboard group, but preserve the evidence for refresh and automatic cleanup.
+		status = "expired"
+	} else if len(limits) > 0 {
 		status = "limited"
 	}
 	usage, usageAt := account.Usage, account.UsageUpdatedAt

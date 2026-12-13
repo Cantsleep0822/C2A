@@ -169,7 +169,7 @@
             <div class="toolbar">
               <button id="btn-refresh" class="btn" title="读取最新保存的状态">刷新列表</button>
               <button id="btn-refresh-all" class="btn" title="重新查询未禁用账号的状态">刷新全部状态</button>
-              <button id="btn-del-expired" class="btn btn-danger" disabled>删除失效</button>
+              <button id="btn-del-expired" class="btn btn-danger" disabled>删除已确认失效</button>
               <button id="btn-import" class="btn btn-primary">批量导入</button>
             </div>
           </header>
@@ -179,7 +179,11 @@
           </div>
           <div class="account-summary">
             <div id="account-capacity" class="capacity" role="status" aria-label="运行概况"></div>
-            <details id="model-list-panel" class="model-strip">
+            <details class="capacity-help">
+              <summary>会话说明</summary>
+              <p id="capacity-help-text"></p>
+            </details>
+            <details id="model-list-panel" class="model-strip" open>
               <summary class="model-strip-title">可用模型</summary>
               <div class="model-list" id="account-models">加载中…</div>
             </details>
@@ -195,13 +199,7 @@
               <button class="tab" data-status="limited">
                 限额 <span class="cnt" id="cnt-limited">0</span>
               </button>
-              <button class="tab" data-status="denied" title="近期记录到上游拒绝准备操作。同时限额时计入限额，具体原因见账号状态。">
-                操作被拒 <span class="cnt" id="cnt-denied">0</span>
-              </button>
-              <button class="tab" data-status="error" title="查询失败、资料不完整、身份或组织异常。暂停调用，保留记录。">
-                错误 <span class="cnt" id="cnt-error">0</span>
-              </button>
-              <button class="tab" data-status="expired" title="会话已明确被拒，清理只针对此分组">
+              <button class="tab" data-status="expired" title="会话已失效、凭据缺失或校验未通过，暂停调用">
                 失效 <span class="cnt" id="cnt-expired">0</span>
               </button>
               <button class="tab" data-status="disabled" title="手动禁用，恢复后仍按原有校验结果判断">
@@ -326,6 +324,7 @@
             <aside class="api-nav">
               <div class="api-nav-title">接口目录</div>
               <a href="#api-overview">快速开始</a>
+              <a href="#api-effort">思考强度</a>
               <a href="#api-chat">POST /chat/completions</a>
               <a href="#api-responses">POST /responses</a>
               <a href="#api-messages">POST /messages</a>
@@ -349,10 +348,14 @@
                   <span>Anthropic 鉴权</span
                   ><code>x-api-key: &lt;号池密钥&gt;</code>
                 </div>
-                <p class="api-note">
-                  模型支持 <code>-thinking</code> 后缀开启扩展思考，例如
-                  <code>claude-sonnet-4-5-thinking</code>。
-                </p>
+                <p class="api-note">先从 <code>GET /v1/models</code> 读取可用模型 ID。以下请求示例使用当前目录中的第一个模型，模型可用性取决于账号和额度。</p>
+              </article>
+              <article class="api-card" id="api-effort">
+                <h3>思考强度</h3>
+                <p><code>auto</code> 由上游决定，网关省略固定强度。也可指定 <code>low</code>、<code>medium</code>、<code>high</code>、<code>xhigh</code> 或 <code>max</code>。实际可用档位取决于模型。</p>
+                <p>按下方接口选择对应字段。普通请求未指定时沿用网页默认值。仅指定 <code>thinking.type = adaptive</code> 时默认使用 <code>high</code>。同一请求中的多个强度字段须一致。</p>
+                <p>请在新一轮用户消息中修改档位。正在等待工具回执的生成会保留原档位。独立的 Auto Mode 审查与会话标题可在系统管理中单独配置。</p>
+                <p class="api-note">原生模式的能力清单可通过 <code>GET /v1/native/capabilities</code> 查询。</p>
               </article>
               <article class="api-card" id="api-chat">
                 <div class="api-route">
@@ -366,8 +369,11 @@
                   ><b>messages</b><span>array · 必填</span
                   ><em>角色与内容数组</em><b>stream</b
                   ><span>boolean · 可选</span><em>是否以 SSE 流式返回</em
-                  ><b>temperature</b><span>number · 可选</span><em>采样温度</em>
+                  ><b>reasoning_effort</b><span>string · 可选</span><em>思考强度</em>
                 </div>
+                <h4>请求示例</h4>
+                <pre id="api-chat-example"></pre>
+                <p>流式返回时从 <code>delta.content</code> 读取正文，从 <code>delta.reasoning_content</code> 读取可见思考摘要。收到 <code>[DONE]</code> 后结束。</p>
                 <h4>响应</h4>
                 <pre>
 { "id": "chatcmpl-...", "choices": [{ "message": { "role": "assistant", "content": "..." } }] }</pre
@@ -384,8 +390,10 @@
                   <b>model</b><span>string · 必填</span><em>模型名称</em
                   ><b>input</b><span>string / array · 必填</span
                   ><em>用户输入内容</em><b>stream</b><span>boolean · 可选</span
-                  ><em>是否流式返回</em>
+                  ><em>是否流式返回</em><b>reasoning.effort</b><span>string · 可选</span><em>思考强度</em>
                 </div>
+                <h4>请求示例</h4>
+                <pre id="api-responses-example"></pre>
                 <h4>响应</h4>
                 <pre>
 { "id": "resp_...", "object": "response", "output": [{ "type": "message", "content": [{ "text": "..." }] }] }</pre
@@ -400,10 +408,13 @@
                 <div class="api-params">
                   <b>model</b><span>string · 必填</span><em>模型名称</em
                   ><b>max_tokens</b><span>integer · 必填</span
-                  ><em>最大输出 token 数</em><b>messages</b
+                  ><em>请求的输出上限，网页端决定实际长度</em><b>messages</b
                   ><span>array · 必填</span><em>对话消息数组</em><b>stream</b
                   ><span>boolean · 可选</span><em>是否流式返回</em>
+                  <b>output_config.effort</b><span>string · 可选</span><em>思考强度</em>
                 </div>
+                <h4>请求示例</h4>
+                <pre id="api-messages-example"></pre>
                 <h4>响应</h4>
                 <pre>
 { "id": "msg_...", "type": "message", "role": "assistant", "content": [{ "type": "text", "text": "..." }] }</pre
@@ -419,9 +430,7 @@
                   <b>无</b><span>—</span><em>仅需携带鉴权请求头</em>
                 </div>
                 <h4>响应</h4>
-                <pre>
-{ "object": "list", "data": [{ "id": "claude-sonnet-4-5", "object": "model" }] }</pre
-                >
+                <pre id="api-models-example"></pre>
               </article>
             </div>
           </div>
@@ -431,6 +440,12 @@
             <div>
               <h2>对话测试</h2>
               <p class="page-desc">支持多轮对话、流式输出和图片上传</p>
+            </div>
+            <div class="chat-settings">
+              <div class="chat-model-picker">
+                <input id="test-model" class="inp" aria-label="选择模型" placeholder="加载模型中…" disabled />
+              </div>
+              <select id="test-effort" class="effort-picker" aria-label="思考强度"></select>
             </div>
           </header>
           <div class="chat-layout">
@@ -448,29 +463,20 @@
                 ></textarea>
                 <div class="chat-actions">
                   <div class="chat-tools">
-                    <div class="chat-model-picker">
-                      <input id="test-model" class="inp" aria-label="选择模型" placeholder="加载模型中…" disabled />
-                    </div>
-                    <select id="test-effort" aria-label="思考等级">
-                      <option value="low">思考：低</option>
-                      <option value="medium">思考：中</option>
-                      <option value="high" selected>思考：高</option>
-                      <option value="xhigh">思考：极高</option>
-                      <option value="max">思考：最高</option>
-                    </select>
                     <label class="btn chat-upload"
                       >图片
                       <input
                         id="chat-image"
                         type="file"
-                        accept="image/*"
+                        accept="image/jpeg,image/png,image/gif,image/webp"
                         multiple
                         hidden
                       />
                     </label>
                     <button id="btn-chat-clear" class="btn">清空</button>
-                    <span class="cfg-hint" id="test-hint"></span>
+                    <span class="cfg-hint" id="test-hint" role="status"></span>
                   </div>
+                  <button id="btn-test-stop" class="btn btn-danger hidden" type="button">停止生成</button>
                   <button id="btn-test-send" class="btn btn-primary">
                     发送
                   </button>
@@ -508,7 +514,6 @@
           </div>
 
           <section id="logs-live" class="logs-live hidden" aria-label="进行中的流式调用"></section>
-          <div id="logs-checks" class="logs-checks hidden" role="status"></div>
           <div class="table-area">
             <table class="acc-table log-table">
               <thead>
@@ -617,9 +622,31 @@
             </div>
 
             <div class="settings-section">
+              <div class="block-title">Claude Code 辅助请求</div>
+              <p class="block-desc">仅作用于不带工具的独立请求。模型可从列表选择或输入 ID，留空跟随客户端。指定值会覆盖客户端参数，保存后对新请求生效。</p>
+              <datalist id="cfg-models"></datalist>
+              <div class="settings-grid task-settings">
+                <label class="field">Auto Mode 安全审查模型
+                  <input id="cfg-auto_mode_model" class="inp" type="search" list="cfg-models" maxlength="128" autocomplete="off" spellcheck="false" placeholder="跟随客户端" />
+                </label>
+                <label class="field">审查思考强度
+                  <select id="cfg-auto_mode_effort" class="effort-picker" aria-label="审查思考强度"></select>
+                </label>
+                <label class="field">会话标题模型
+                  <input id="cfg-session_title_model" class="inp" type="search" list="cfg-models" maxlength="128" autocomplete="off" spellcheck="false" placeholder="跟随客户端" />
+                </label>
+                <label class="field">标题思考强度
+                  <select id="cfg-session_title_effort" class="effort-picker" aria-label="标题思考强度"></select>
+                </label>
+              </div>
+              <p class="cfg-hint" id="cfg-models-status" role="status"></p>
+              <p class="cfg-hint">跟随客户端时，原生 Chat 审查未指定强度会沿用 high。选择自动（auto）会让上游决定强度。工具授权仍由客户端处理。</p>
+            </div>
+
+            <div class="settings-section">
               <div class="block-title">状态监测</div>
               <p class="block-desc">
-                定时检查会跳过禁用账号。自动移除只处理明确失效的会话，校验错误的账号会保留。
+                定时检查跳过禁用账号。仅在会话已确认失效时自动移除，查询超时、资料不全等账号仍保留。
               </p>
               <div class="settings-grid">
                 <label class="field"

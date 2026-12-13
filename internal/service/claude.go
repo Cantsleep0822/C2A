@@ -399,8 +399,8 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	if prompt.Temperature != nil {
 		body["temperature"] = *prompt.Temperature
 	}
-	if prompt.Thinking.Effort != "" {
-		body["effort"] = prompt.Thinking.Effort
+	if effort := prompt.Thinking.UpstreamEffort(); effort != "" {
+		body["effort"] = effort
 	}
 	if prompt.TopP != nil {
 		body["top_p"] = *prompt.TopP

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,39 @@ type Settings struct {
 	RemoveInvalidAccount       bool   `json:"remove_invalid_account" yaml:"remove_invalid_account"`
 	DetailedAPILog             bool   `json:"detailed_api_log" yaml:"detailed_api_log"`
 	ToolMode                   string `json:"tool_mode" yaml:"tool_mode"`
+	AutoModeModel              string `json:"auto_mode_model" yaml:"auto_mode_model"`
+	AutoModeEffort             string `json:"auto_mode_effort" yaml:"auto_mode_effort"`
+	SessionTitleModel          string `json:"session_title_model" yaml:"session_title_model"`
+	SessionTitleEffort         string `json:"session_title_effort" yaml:"session_title_effort"`
+}
+
+// An empty setting inherits the caller's choice. "auto" explicitly delegates
+// the intensity to the upstream model, even when the caller supplied a level.
+func EffortLevels() []string {
+	return []string{"auto", "low", "medium", "high", "xhigh", "max"}
+}
+
+func ValidEffort(level string) bool {
+	return slices.Contains(EffortLevels(), level)
+}
+
+var (
+	ErrInvalidTaskSetting = fmt.Errorf("辅助请求配置无效")
+	modelID               = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+)
+
+func (s Settings) validateTasks() error {
+	for _, name := range []string{s.AutoModeModel, s.SessionTitleModel} {
+		if name != "" && (!modelID.MatchString(name) || strings.HasSuffix(name, "-thinking")) {
+			return fmt.Errorf("%w，请填写不带思考后缀的模型 ID 或留空", ErrInvalidTaskSetting)
+		}
+	}
+	for _, level := range []string{s.AutoModeEffort, s.SessionTitleEffort} {
+		if level != "" && !ValidEffort(level) {
+			return fmt.Errorf("%w，思考强度可留空或选择 %s", ErrInvalidTaskSetting, strings.Join(EffortLevels(), "、"))
+		}
+	}
+	return nil
 }
 
 const (
@@ -150,7 +185,19 @@ func Update(patch map[string]any) (Settings, error) {
 	defer writeMu.Unlock()
 	previous := Get()
 	next := previous
+	taskFields := map[string]*string{
+		"auto_mode_model": &next.AutoModeModel, "auto_mode_effort": &next.AutoModeEffort,
+		"session_title_model": &next.SessionTitleModel, "session_title_effort": &next.SessionTitleEffort,
+	}
 	for k, v := range patch {
+		if field, ok := taskFields[k]; ok {
+			value, ok := v.(string)
+			if !ok {
+				return previous, fmt.Errorf("%w，%s 必须是字符串", ErrInvalidTaskSetting, k)
+			}
+			*field = strings.TrimSpace(value)
+			continue
+		}
 		switch k {
 		case "proxy":
 			next.Proxy = strings.TrimSpace(fmt.Sprint(v))
@@ -177,6 +224,9 @@ func Update(patch map[string]any) (Settings, error) {
 		case "detailed_api_log":
 			next.DetailedAPILog = mustBool(v)
 		}
+	}
+	if err := next.validateTasks(); err != nil {
+		return previous, err
 	}
 	applyEnvironment(&next)
 	if err := writeConfig(next); err != nil {
@@ -215,6 +265,9 @@ func ConfigurePersistence(data []byte, save func([]byte) error) error {
 		}
 	}
 	applyEnvironment(&next)
+	if err := next.validateTasks(); err != nil {
+		return err
+	}
 	next.StatusCheckIntervalSeconds = boundedStatusCheckSeconds(next.StatusCheckIntervalSeconds)
 	persistSettings = save
 	publish(next)
@@ -223,6 +276,9 @@ func ConfigurePersistence(data []byte, save func([]byte) error) error {
 
 func Validate() error {
 	s := Get()
+	if err := s.validateTasks(); err != nil {
+		return err
+	}
 	if s.AdminPassword == "" {
 		return fmt.Errorf("ADMIN_PASSWORD must be configured")
 	}

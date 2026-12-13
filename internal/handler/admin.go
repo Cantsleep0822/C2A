@@ -166,7 +166,7 @@ func AdminUpdateConfig(c *gin.Context) {
 		return
 	}
 	cfg, err := config.Update(patch)
-	if errors.Is(err, config.ErrInvalidStatusCheckInterval) {
+	if errors.Is(err, config.ErrInvalidStatusCheckInterval) || errors.Is(err, config.ErrInvalidTaskSetting) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

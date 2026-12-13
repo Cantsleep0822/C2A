@@ -378,6 +378,9 @@ type NativePoolStatus struct {
 	Sessions          int `json:"sessions"`
 	MaxSessions       int `json:"max_sessions"`
 	MaxPerAccount     int `json:"max_per_account"`
+	Reclaimable       int `json:"reclaimable"`
+	IdleSeconds       int `json:"idle_seconds"`
+	WaitSeconds       int `json:"wait_seconds"`
 	ActiveCompletions int `json:"active_completions"`
 	WaitingTools      int `json:"waiting_tools"`
 	WaitingReceipts   int `json:"waiting_receipts"`
@@ -390,7 +393,10 @@ func (m *NativeManager) Status() NativePoolStatus {
 	now := time.Now()
 	m.expire(now)
 	m.mu.Lock()
-	out := NativePoolStatus{Sessions: len(m.sessions), MaxSessions: m.maxSessions, MaxPerAccount: m.maxPerAccount}
+	out := NativePoolStatus{
+		Sessions: len(m.sessions), MaxSessions: m.maxSessions, MaxPerAccount: m.maxPerAccount,
+		IdleSeconds: int(m.ttl / time.Second), WaitSeconds: int(m.waitTimeout / time.Second),
+	}
 	for _, n := range m.busy {
 		out.ActiveCompletions += n
 	}
@@ -401,6 +407,9 @@ func (m *NativeManager) Status() NativePoolStatus {
 	m.mu.Unlock()
 	for _, s := range sessions {
 		if s.mu.TryLock() {
+			if s.reclaimable() {
+				out.Reclaimable++
+			}
 			if !s.closed && len(s.pending) > 0 {
 				if s.closedPending || s.quotaFailure != nil {
 					out.WaitingReceipts++

@@ -48,7 +48,7 @@ function renderAccountUsage(account, key) {
   if (!view) return '<span class="account-usage-empty">暂无记录</span>';
   const { ratio, percent, reset, recorded, pending } = view;
   const tone = pending || ratio === null ? "pending" : ratio >= 1 ? "full" : ratio >= 0.8 ? "high" : "normal";
-  return `<div class="account-usage ${tone}">
+  return `<div class="account-usage ${tone}"${recorded ? ` title="记录于 ${esc(recorded)}"` : ""}>
     <div class="account-usage-head"><strong>${esc(percent)}</strong><span title="${esc(reset)}">${pending ? "已到期，待更新" : esc(reset)}</span></div>
     ${ratio === null ? "" : `<progress max="1" value="${ratio}" aria-label="${key === "5h" ? "5 小时" : "7 天"}已用 ${esc(percent)}"></progress>`}
     ${recorded ? `<div class="account-usage-recorded" title="${esc(recorded)}">记录于 ${esc(recorded.slice(5))}</div>` : ""}
@@ -125,7 +125,7 @@ function activeSetupDenials(a) {
 }
 
 const accountLabels = {
-  active: "正常", limited: "限额", denied: "操作被拒", expired: "失效", error: "错误", disabled: "禁用",
+  active: "正常", limited: "限额", expired: "失效", disabled: "禁用",
 };
 
 function credentialOf(a) {
@@ -164,13 +164,34 @@ function credentialLabel(a) {
 
 function statusOf(a) {
   if (a.disabled || a.status === "disabled") return "disabled";
-  const credential = credentialOf(a);
-  if (credential === "expired") return "expired";
-  if (credential !== "active" || a.has_session === false) return "error";
+  if (credentialOf(a) !== "active" || a.has_session === false) return "expired";
   if (activeRateLimits(a).length) return "limited";
-  if (activeSetupDenials(a).length) return "denied";
   return "active";
 }
+
+function confirmedExpired(a) {
+  return statusOf(a) === "expired" && a.credential_status === "expired";
+}
+
+function readPreference(key) {
+  try { return localStorage.getItem("claude2api." + key); }
+  catch { return null; }
+}
+
+function savePreference(key, value) {
+  try { localStorage.setItem("claude2api." + key, value); }
+  catch { /* A restricted browser can still use the in-page selection. */ }
+}
+
+// Capture the original option values before Tom Select rewrites the element.
+function rememberSelection(select, key) {
+  const saved = readPreference(key);
+  if ([...select.options].some(o => o.value === saved)) select.value = saved;
+  select.addEventListener("change", () => savePreference(key, select.value));
+}
+
+const effortLevels = ["low", "medium", "high", "xhigh", "max"];
+const effortNames = ["低", "中", "高", "极高", "最高"];
 
 function rateLimitText(account) {
   return activeRateLimits(account).map((limit) => {
@@ -185,9 +206,20 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
   const adminRoot = document.querySelector(".view-admin");
   const $ = (sel) => adminRoot.querySelector(sel);
 
+  for (const select of adminRoot.querySelectorAll("select.effort-picker")) {
+    const chat = select.id === "test-effort";
+    if (!chat) select.add(new Option("跟随客户端", ""));
+    const prefix = chat ? "思考 · " : "";
+    select.add(new Option(prefix + "自动 (auto)", "auto"));
+    effortLevels.forEach((level, i) => select.add(new Option(`${prefix}${effortNames[i]} (${level})`, level)));
+  }
+  rememberSelection($("#test-effort"), "chat.effort");
+  rememberSelection($("#page-size"), "pageSize.accounts");
+  rememberSelection($("#logs-page-size"), "pageSize.logs");
   for (const select of adminRoot.querySelectorAll("select")) {
     if (typeof TomSelect === "function" && !select.tomselect) new TomSelect(select, {
       controlInput: null,
+      allowEmptyOption: select.classList.contains("effort-picker"),
       copyClassesToDropdown: false,
       onDelete: () => false,
       onInitialize() { this.control.setAttribute("aria-label", select.getAttribute("aria-label")); },
@@ -203,7 +235,7 @@ let detailRequest = 0;
 let filterStatus = "all";
 let searchKw = "";
 let curPage = 1;
-let pageSize = 10;
+let pageSize = Number($("#page-size").value);
 
 const CONFIG_FIELDS = [
   "proxy",
@@ -213,6 +245,8 @@ const CONFIG_FIELDS = [
   "detailed_api_log",
   "status_check_interval_seconds",
   "remove_invalid_account",
+  "auto_mode_model", "auto_mode_effort",
+  "session_title_model", "session_title_effort",
 ];
 
 const CONFIG_DEFAULTS = {
@@ -289,21 +323,17 @@ function accountStatusBadge(account) {
   const limits = activeRateLimits(account);
   const status = statusOf(account);
   let badge = statusBadge(status);
-  if (status === "error" || status === "disabled" || status === "expired") {
+  if (status === "disabled" || status === "expired") {
     const reason = credentialLabel(account);
     if (status === "disabled" && reason === "正常") return badge;
-    const prior = status === "disabled" ? (credentialOf(account) === "expired" ? "失效 · " : "错误 · ") : "";
+    const prior = status === "disabled" ? "失效 · " : "";
     return `<span class="account-limit">${badge}<small>${prior}${esc(reason)}</small></span>`;
   }
   if (limits.length && status === "limited") {
     const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
     badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until).slice(5, 16))} 到期</small></span>`;
   }
-  const denials = activeSetupDenials(account);
-  if (!denials.length) return badge;
-  const label = denials.map(([operation]) => setupStages[operation]).join("、") + "（403）";
-  const detail = denials.map(([operation, until]) => `${setupStages[operation]}被拒，记录有效至 ${fmtTime(until)}`).join("\n");
-  return `<span class="account-limit">${badge}<small title="${esc(detail)}">${esc(label)}</small></span>`;
+  return badge;
 }
 
 function renderStats() {
@@ -311,13 +341,14 @@ function renderStats() {
   for (const account of ACCOUNTS) counts[statusOf(account)]++;
   counts.all = ACCOUNTS.length;
   for (const [key, count] of Object.entries(counts)) $("#cnt-" + key).textContent = count;
-  $("#btn-del-expired").disabled = changingAccounts || !counts.expired;
+  const confirmed = ACCOUNTS.filter(confirmedExpired).length;
+  const cleanup = $("#btn-del-expired");
+  cleanup.disabled = changingAccounts || !confirmed;
+  cleanup.title = `仅移除已确认会话失效的 ${confirmed} 个账号，保留查询失败和禁用账号`;
   const note = $("#account-status-note");
   note.textContent = {
-    error: "校验出错，尚不能确认会话失效。这些账号已暂停调用，不会被“删除失效”清理。",
-    expired: "会话校验返回 401 或连续两次跳回登录页。这些账号已停止调用。“删除失效”会移除整个分组的记录。",
+    expired: `已暂停调用。其中 ${confirmed} 个已确认会话失效，${counts.expired - confirmed} 个未通过校验。查询超时或受限时可稍后刷新。`,
     disabled: "手动禁用的账号不参与调用或定时检查。恢复只解除禁用，原校验结果仍然有效。",
-    denied: "上游拒绝了特定操作。这条记录只描述操作权限，不能据此认定会话失效。",
   }[filterStatus] || "";
   note.classList.toggle("hidden", !note.textContent);
   for (const button of $("#status-tabs").querySelectorAll(".tab")) {
@@ -333,21 +364,30 @@ function statusBadge(status) {
 
 function renderCapacity(capacity) {
   const panel = $("#account-capacity");
+  const help = $("#capacity-help-text");
+  help.parentElement.hidden = !capacity;
   panel.replaceChildren();
   if (!capacity) {
     panel.textContent = "暂无运行数据";
     return;
   }
   const values = [
-    ["进行中", capacity.active_completions, "正在生成回答或处理工具流"],
+    ["占用并发", capacity.active_completions, "正在生成回答或处理工具流，可能包含等待工具的会话"],
     ["等待工具", capacity.waiting_tools, "等待工具返回结果的会话"],
     ["待补回执", capacity.waiting_receipts, "连接已结束，仍在等待回执的会话"],
-    ["会话", `${capacity.sessions ?? 0} / ${capacity.max_sessions ?? "—"}`, "当前会话数与会话上限"],
+    ["本地会话", `${capacity.sessions ?? 0} / ${capacity.max_sessions ?? "—"}`, "此服务进程保留的会话总数，包含可回收的空闲会话"],
+    ["空闲可回收", capacity.reclaimable ?? "—", "已完成并可在容量满时释放的会话"],
   ];
+  help.textContent = `上限由本项目按服务进程设置，和上游额度、账号总数无关。每个账号最多同时占用 ${capacity.max_per_account} 个并发位。` +
+    `已完成的对话最多空闲保留 ${(capacity.idle_seconds ?? 300) / 60} 分钟。满时优先回收最早空闲的对话，正在生成或等待工具的会话会保留。` +
+    `新请求等待约 ${capacity.wait_seconds ?? 3} 秒仍无空位时返回 429。各项可能重叠，请勿相加。`;
   panel.innerHTML = values.map(([label, value, hint]) =>
     `<span title="${hint}">${label}<b>${esc(value ?? 0)}</b></span>`).join("");
   if (capacity.stale_tool_waits > 0) {
     panel.innerHTML += `<small>${Number(capacity.stale_tool_waits)} 个工具等待超过 5 分钟</small>`;
+  }
+  if (capacity.sessions >= capacity.max_sessions && capacity.reclaimable === 0) {
+    panel.innerHTML += "<small>本地会话已满，暂无可回收会话</small>";
   }
 }
 
@@ -466,7 +506,6 @@ function rerender() {
   nextStatusExpiry = Infinity;
   for (const account of ACCOUNTS) {
     for (const limit of activeRateLimits(account)) nextStatusExpiry = Math.min(nextStatusExpiry, Date.parse(limit.until));
-    for (const [, until] of activeSetupDenials(account)) nextStatusExpiry = Math.min(nextStatusExpiry, Date.parse(until));
   }
   renderStats();
   renderTable();
@@ -516,6 +555,31 @@ async function fetchModels() {
 
 function modelNames(models) {
   return [...new Set(models.map((m) => m.id).filter(Boolean))];
+}
+
+function renderAPIExamples(model) {
+  const text = "请用一句话介绍你自己。";
+  const messages = [{ role: "user", content: text }];
+  const examples = {
+    chat: { model, messages, reasoning_effort: "auto", stream: false },
+    responses: { model, input: text, reasoning: { effort: "medium" } },
+    messages: { model, max_tokens: 1024, messages, output_config: { effort: "high" } },
+    models: { object: "list", data: [{ id: model, object: "model" }] },
+  };
+  for (const [id, example] of Object.entries(examples)) {
+    $("#api-" + id + "-example").textContent = JSON.stringify(example, null, 2);
+  }
+}
+
+async function loadAPIDocs() {
+  $("#api-base").textContent = window.location.origin;
+  renderAPIExamples("<请填入可用模型 ID>");
+  try {
+    const [id] = modelNames(await fetchModels());
+    if (id) renderAPIExamples(id);
+  } catch {
+    // Examples remain readable even while the model catalog is unavailable.
+  }
 }
 
 async function loadAccountModels() {
@@ -591,7 +655,7 @@ async function refreshAccount(email, button) {
     const r = await api("/api/accounts/refresh", "POST", { email });
     await loadAccounts();
     const status = r.account && statusOf(r.account);
-    const failed = status === "expired" || status === "error";
+    const failed = status === "expired";
     showMsg(r.removed ? `已移除失效账号 ${email}` : `${email} · ${accountLabels[status]}${failed ? " · " + credentialLabel(r.account) : ""}`, failed ? "err" : "ok");
   } catch (e) {
     showMsg("刷新失败: " + e.message, "err");
@@ -616,10 +680,9 @@ async function refreshAllAccounts() {
       finally { setProgress("#refresh-all-progress", ++completed, count); }
     }));
     const failed = results.filter(r => r.status === "rejected").length;
-    const errors = results.filter(r => r.value?.account && statusOf(r.value.account) === "error").length;
     const expired = results.filter(r => r.value?.removed || r.value?.account && statusOf(r.value.account) === "expired").length;
     await loadAccounts();
-    showMsg(`已检查 ${count - failed} 个账号 · 错误 ${errors} · 失效 ${expired}${failed ? ` · 未完成 ${failed}` : ""}`, failed ? "err" : "ok");
+    showMsg(`已检查 ${count - failed} 个账号 · 失效 ${expired}${failed ? ` · 未完成 ${failed}` : ""}`, failed ? "err" : "ok");
   } catch (e) {
     showMsg("一键刷新失败: " + e.message, "err");
   } finally {
@@ -634,7 +697,7 @@ async function changeAccounts(action, accounts = null) {
   const targets = (accounts ?? selectedRows()).filter(a => {
     if (action === "disable") return !a.disabled;
     if (action === "restore") return a.disabled;
-    if (action === "delete_expired") return statusOf(a) === "expired";
+    if (action === "delete_expired") return confirmedExpired(a);
     return action === "delete";
   });
   if (!targets.length) return;
@@ -644,9 +707,9 @@ async function changeAccounts(action, accounts = null) {
   }
   const [label, hint] = {
     disable: ["禁用", "后续请求和定时检查将跳过这些账号。已开始的请求不会被中断。"],
-    restore: ["恢复", "只解除手动禁用。错误、失效等状态及已有的限制仍然生效。"],
+    restore: ["恢复", "只解除手动禁用。原校验结果和限额仍然生效。"],
     delete: ["删除", "将删除所选账号的本地记录，此操作不可撤销。"],
-    delete_expired: ["删除失效", "将清理所有页面中确认失效的账号。错误和禁用账号会保留。此操作不可撤销。"],
+    delete_expired: ["删除已确认失效", "将清理所有页面中已确认会话失效的账号。保留查询失败和手动禁用的账号。此操作不可撤销。"],
   }[action];
   const target = ids.length === 1 ? targets[0].email : `${ids.length} 个账号`;
   const verb = action === "delete_expired" ? "删除" : label;
@@ -690,8 +753,7 @@ async function openDetail(email) {
       accountLabels[statusOf(a)] || statusOf(a),
     ],
     ["校验结果", credentialLabel(a)],
-    ["调用状态", a.disabled ? "手动禁用" : statusOf(a) === "expired" ? "会话失效，已停止调用" :
-      statusOf(a) === "error" ? "校验错误，已暂停调用" : "按当前权限和限额处理"],
+    ["调用状态", a.disabled ? "手动禁用" : statusOf(a) === "expired" ? "已暂停调用" : "按当前权限和限额处理"],
     ["准备操作", activeSetupDenials(a).map(([op]) => `${setupStages[op]}被拒（403）`).join("、") || "未记录有效的拒绝状态"],
     ["组织 UUID", a.org_uuid || "—"],
     ["套餐", accountPlanText(a.subscription_plan)],
@@ -785,11 +847,25 @@ function applyConfig(config) {
   configState = "ready";
 }
 
+async function loadTaskModels() {
+  const list = $("#cfg-models");
+  const status = $("#cfg-models-status");
+  status.textContent = "正在读取可用模型…";
+  try {
+    const names = modelNames(await fetchModels());
+    list.replaceChildren(...names.map(id => new Option(id, id)));
+    status.textContent = names.length ? "" : "暂无可用模型，可以手动输入模型 ID。";
+  } catch {
+    status.textContent = "模型列表读取失败，可以手动输入模型 ID。";
+  }
+}
+
 async function loadConfig() {
   if (configState === "loading" || configState === "saving" ||
       (configState === "ready" && Object.keys(configChanges()).length)) return;
   configState = "loading";
   showConfigState();
+  loadTaskModels();
   try {
     const data = await api("/api/config");
     applyConfig(data.config);
@@ -841,6 +917,8 @@ async function checkConnection() {
 let chatHistory = [];
 let chatImages = [];
 let chatController;
+let chatModelRequest = 0;
+let loadingImages = 0;
 
 function renderMarkdown(value) {
   let s = esc(value || "");
@@ -857,43 +935,64 @@ function renderMarkdown(value) {
   return s.replace(/\n/g, "<br>");
 }
 
-function renderChat() {
+function showChatBusy(busy) {
+  $("#btn-test-send").classList.toggle("hidden", busy);
+  $("#btn-test-stop").classList.toggle("hidden", !busy);
+}
+
+// Update only the current turn. Earlier bubbles, selections and open summaries
+// stay in the DOM while more text arrives.
+function appendChatTurn(message, images, model, effort) {
   const box = $("#chat-messages");
-  if (!chatHistory.length) {
-    box.innerHTML = '<div class="chat-empty">开始一段新的对话吧</div>';
-    return;
-  }
-  box.innerHTML = chatHistory
-    .map((m) => {
-      const content = Array.isArray(m.content)
-        ? m.content
-        : [{ type: "text", text: m.content }];
-      const text = content
-        .filter((x) => x.type === "text")
-        .map((x) => renderMarkdown(x.text))
-        .join("\n");
-      const imgs = content
-        .filter((x) => x.type === "image_url")
-        .map(
-          (x) =>
-            `<img class="chat-image" src="${x.image_url.url}" alt="上传的图片">`,
-        )
-        .join("");
-      const isUser = m.role === "user";
-      return `<div class="chat-row ${isUser ? "user" : "assistant"}">
-      <div class="chat-avatar">${isUser ? "你" : '<img src="/static/claude.svg" alt="Claude">'}</div>
-      <div class="chat-bubble">${imgs}${text ? `<div class="chat-text">${text}</div>` : ""}${m.failure ? `<div class="chat-error">${esc(m.failure)}</div>` : ""}</div>
-    </div>`;
-    })
-    .join("");
+  box.querySelector(".chat-empty")?.remove();
+  const imgs = images.map(x => `<img class="chat-image" src="${esc(x.url)}" alt="${esc(x.name)}">`).join("");
+  box.insertAdjacentHTML("beforeend", `
+    <div class="chat-row user">
+      <div class="chat-avatar">你</div>
+      <div class="chat-bubble">${imgs}<div class="chat-text">${esc(message)}</div></div>
+    </div>
+    <div class="chat-row assistant">
+      <div class="chat-avatar"><img src="/static/claude.svg" alt="Claude"></div>
+      <div class="chat-bubble">
+        <div class="chat-reply-meta">${esc(model)} · ${esc(effort)} <button type="button" class="btn-link hidden">复制回答</button></div>
+        <details class="chat-thinking hidden"><summary>可见思考摘要</summary><div></div></details>
+        <div class="chat-text">等待响应…</div>
+        <div class="chat-error"></div>
+      </div>
+    </div>`);
+  const row = box.lastElementChild;
+  const answer = row.querySelector(".chat-text");
+  const summary = row.querySelector(".chat-thinking");
+  const copy = row.querySelector("button");
   box.scrollTop = box.scrollHeight;
+  return (text, reasoning, failure, finished) => {
+    const follow = box.scrollHeight - box.clientHeight - box.scrollTop < 64;
+    if (reasoning) {
+      summary.classList.remove("hidden");
+      summary.querySelector("div").textContent = reasoning;
+    }
+    answer.innerHTML = text ? renderMarkdown(text) : finished ? "" : reasoning ? "思考中…" : "等待响应…";
+    if (failure) row.querySelector(".chat-error").textContent = failure;
+    if (finished && text) {
+      copy.classList.remove("hidden");
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(text); showMsg("回答已复制", "ok"); }
+        catch { showMsg("复制失败，请手动选择回答正文", "err"); }
+      };
+    }
+    if (follow) box.scrollTop = box.scrollHeight;
+  };
 }
 
 async function loadChatModels() {
   const select = $("#test-model");
+  const ticket = ++chatModelRequest;
+  const previous = select.value || readPreference("chat.model");
+  $("#btn-test-send").disabled = true;
   try {
     if (typeof TomSelect !== "function") {
       const names = modelNames(await fetchModels());
+      if (ticket !== chatModelRequest) return;
       let list = $("#chat-model-options");
       if (!list) {
         list = document.createElement("datalist");
@@ -902,7 +1001,7 @@ async function loadChatModels() {
         select.setAttribute("list", list.id);
       }
       list.innerHTML = names.map((id) => `<option value="${esc(id)}"></option>`).join("");
-      if (!names.includes(select.value)) select.value = names[0] || "";
+      select.value = names.includes(previous) ? previous : names[0] || "";
       select.disabled = !names.length;
       select.placeholder = names.length ? "选择或输入模型" : "暂无可用模型";
       return;
@@ -921,19 +1020,20 @@ async function loadChatModels() {
       },
     });
     const picker = select.tomselect;
-    const previous = picker.getValue();
     picker.disable();
     const names = modelNames(await fetchModels());
-    picker.clear();
+    if (ticket !== chatModelRequest) return;
+    picker.clear(true);
     picker.clearOptions();
     picker.addOptions(names.map((id) => ({ id })));
     picker.settings.placeholder = names.length ? "选择模型" : "暂无可用模型";
     if (names.length) {
-      picker.setValue(names.includes(previous) ? previous : names[0]);
+      picker.setValue(names.includes(previous) ? previous : names[0], true);
       picker.enable();
     }
     picker.inputState();
   } catch (e) {
+    if (ticket !== chatModelRequest) return;
     select.value = "";
     select.placeholder = "加载失败";
     if (select.tomselect) {
@@ -942,23 +1042,44 @@ async function loadChatModels() {
       select.tomselect.inputState();
     }
     showMsg("加载模型失败: " + e.message, "err");
+  } finally {
+    if (ticket === chatModelRequest) $("#btn-test-send").disabled = select.disabled;
   }
 }
 
 async function readChatImages(files) {
-  for (const file of files) {
-    const data = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
-    chatImages.push({ name: file.name, url: data });
+  const target = chatImages;
+  loadingImages++;
+  try {
+    for (const file of Array.from(files)) {
+      if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type) || !file.size || file.size > 20 * 1024 * 1024) {
+        showMsg("请选择单张不超过 20 MB 的 PNG、JPEG、GIF 或 WebP 图片", "err");
+        continue;
+      }
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      if (target !== chatImages) return;
+      target.push({ name: file.name, url: data });
+    }
+  } catch {
+    showMsg("图片读取失败，请重新选择", "err");
+  } finally {
+    if (target === chatImages) {
+      loadingImages--;
+      renderChatImages();
+    }
   }
+}
+
+function renderChatImages() {
   $("#chat-attachments").innerHTML = chatImages
     .map(
       (x, i) =>
-        `<span class="chat-attachment"><img src="${x.url}" alt=""><button type="button" data-index="${i}">×</button></span>`,
+        `<span class="chat-attachment"><img src="${esc(x.url)}" alt="${esc(x.name)}"><button type="button" aria-label="移除图片 ${i + 1}" data-index="${i}">×</button></span>`,
     )
     .join("");
 }
@@ -1001,7 +1122,8 @@ async function readChatStream(response, append) {
         const choice = data.choices?.[0];
         if (choice?.finish_reason) reason = choice.finish_reason;
         if (choice?.delta?.native_stop_reason) nativeReason = choice.delta.native_stop_reason;
-        if (choice?.delta?.content) append(choice.delta.content);
+        const delta = choice?.delta;
+        if (delta?.content || delta?.reasoning_content) append(delta.content || "", delta.reasoning_content || "");
       }
       if (done) throw new Error("连接中断，未收到流结束标记");
     }
@@ -1012,7 +1134,8 @@ async function readChatStream(response, append) {
 }
 
 async function sendTestChat() {
-  if (chatController) return;
+  if (chatController || $("#btn-test-send").disabled) return;
+  if (loadingImages) return showMsg("图片正在读取，请稍后发送");
   const model = $("#test-model").value;
   if (!model) return showMsg("请先选择可用模型", "err");
   const key = authToken;
@@ -1021,9 +1144,9 @@ async function sendTestChat() {
     showMsg("请输入测试消息", "err");
     return;
   }
-  const btn = $("#btn-test-send");
+  const effort = $("#test-effort").value;
   const hint = $("#test-hint");
-  btn.disabled = true;
+  showChatBusy(true);
   hint.textContent = "请求中…";
   const content = [
     { type: "text", text: message },
@@ -1034,12 +1157,12 @@ async function sendTestChat() {
   ];
   const controller = chatController = new AbortController();
   const user = { role: "user", content };
-  const reply = { role: "assistant", content: "" };
-  chatHistory.push(user, reply);
+  const updateReply = appendChatTurn(message, chatImages, model, effort);
+  let answer = "", reasoning = "", failure = "";
+  const render = () => updateReply(answer, reasoning, failure, chatController !== controller);
   $("#test-message").value = "";
   chatImages = [];
   $("#chat-attachments").innerHTML = "";
-  renderChat();
   const started = performance.now();
   let frame;
   try {
@@ -1053,34 +1176,38 @@ async function sendTestChat() {
       body: JSON.stringify({
         model,
         stream: true,
-        reasoning_effort: $("#test-effort").value,
-        messages: chatHistory.slice(0, -1).filter(m => !m.excluded),
+        reasoning_effort: effort,
+        messages: [...chatHistory, user],
       }),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw chatFailure(data, res.status, res.headers.get("request-id"));
     }
-    await readChatStream(res, delta => {
-      reply.content += delta;
+    await readChatStream(res, (text, summary) => {
+      if (chatController !== controller) return;
+      answer += text;
+      reasoning += summary;
       if (frame == null) frame = requestAnimationFrame(() => {
         frame = undefined;
-        if (chatController === controller) renderChat();
+        if (chatController === controller) render();
       });
     });
-    if (!reply.content) throw new Error("未收到回答正文");
-    if (chatController === controller) hint.textContent = `耗时 ${Math.round(performance.now() - started)} ms`;
+    if (chatController !== controller) return;
+    controller.signal.throwIfAborted();
+    if (!answer) throw new Error("未收到回答正文");
+    chatHistory.push(user, { role: "assistant", content: answer });
+    hint.textContent = `第 ${chatHistory.length / 2} 轮 · 耗时 ${((performance.now() - started) / 1000).toFixed(1)} 秒`;
   } catch (e) {
     if (chatController !== controller) return;
-    user.excluded = reply.excluded = true;
-    reply.failure = e.message;
+    failure = controller.signal.aborted ? "已停止生成" : e.message;
     hint.textContent = "本轮未完成，不计入后续对话";
   } finally {
     if (frame != null) cancelAnimationFrame(frame);
     if (chatController === controller) {
       chatController = undefined;
-      btn.disabled = false;
-      renderChat();
+      showChatBusy(false);
+      render();
     }
   }
 }
@@ -1093,7 +1220,7 @@ function switchPage(name) {
   document
     .querySelectorAll(".page")
     .forEach((p) => p.classList.toggle("hidden", p.id !== "page-" + name));
-  if (name === "api") $("#api-base").textContent = window.location.origin;
+  if (name === "api") loadAPIDocs();
   if (name === "chat") loadChatModels();
   if (name === "accounts") refreshAccountsPage();
   if (name === "overview") overview.load();
@@ -1504,19 +1631,26 @@ function reviewSubject(log) {
   return "";
 }
 
-const effortLevels = ["low", "medium", "high", "xhigh", "max"];
-const effortNames = ["低", "中", "高", "极高", "最高"];
+function effortSource(d) {
+  if (d.effort_field === "config.auto_mode_effort") return "系统管理 · 审查思考强度";
+  if (d.effort_field === "config.session_title_effort") return "系统管理 · 标题思考强度";
+  if (d.review_default_effort) return "审查默认档位";
+  return d.effort_field || (d.effort ? "网关解析的请求档位" :
+    d.web_generation?.existing ? "沿用的网页生成" : "网页生成参数");
+}
 
 function logEffort(d) {
   const web = d?.web_generation;
   const level = d?.effort || web?.effort;
   const index = effortLevels.indexOf(level);
+  if (level === "auto") {
+    return `<span class="log-effort" title="${esc(effortSource(d))} · 由上游决定"><strong>思考 · 自动</strong> <code>auto</code></span>`;
+  }
   if (index < 0) {
     const missing = web && !level ? "未指定" : "未记录";
     return `<span class="log-effort muted">思考 · ${missing}</span>`;
   }
-  const source = d.effort_field || (d.review_default_effort ? "审查默认档位" :
-    d.effort ? "网关解析的请求档位" : web?.existing ? "沿用的网页生成" : "网页生成参数");
+  const source = effortSource(d);
   const bars = effortLevels.map((_, i) => `<i${i <= index ? ' class="filled"' : ""}></i>`).join("");
   const note = web?.effort && web.effort !== d.effort
     ? ` · ${web.existing ? "沿用" : "网页"}${d.effort ? " " + esc(web.effort) : ""}`
@@ -1543,6 +1677,7 @@ function logNativeDetails(log) {
       ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
     ${web ? logMeta(web.existing ? "沿用的网页模型" : "已发送的网页模型", web.model) : ""}
+    ${d.effort || web?.effort ? logMeta("思考强度", d.effort === "auto" ? "自动 (auto)" : d.effort || web.effort, effortSource(d)) : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
     ${toolTimingDetails(log)}
@@ -1632,26 +1767,6 @@ function applyLogFilters() {
   loadLogs();
 }
 
-function renderCheckSummary(logs) {
-  const panel = $("#logs-checks");
-  const checks = logs.filter(l => l.native_diagnostics?.request_kind === "permission_check");
-  panel.classList.toggle("hidden", !checks.length);
-  if (!checks.length) {
-    panel.replaceChildren();
-    return;
-  }
-  const failed = checks.filter(l => !l.success);
-  const denied = failed.filter(l => logSetupDenial(l)).length;
-  const subjects = Object.entries(reviewLabels).flatMap(([key, name]) => {
-    const group = checks.filter(l => l.native_diagnostics.review_subject === key);
-    return group.length ? [`${name} ${group.length} 次，失败 ${group.filter(l => !l.success).length} 次`] : [];
-  });
-  const counts = `本页 Auto Mode 审查请求 ${checks.length} 次，接口成功 ${checks.length - failed.length} 次`;
-  panel.innerHTML = counts + (failed.length ? `，<strong>调用失败 ${failed.length} 次${denied ? `，其中 ${denied} 次在生成前被上游拒绝` : ""}</strong>` : "") +
-    "。这里统计接口可用性，工具放行结果以客户端记录为准。" +
-    (subjects.length ? `<br>已识别的审查对象 · ${subjects.join(" · ")}` : "");
-}
-
 async function loadLiveLogs(ticket) {
   const panel = $("#logs-live");
   // A running request has no final account, result or status to filter on.
@@ -1721,7 +1836,6 @@ async function loadLogs(background = false) {
         logs.length === body.querySelectorAll("tr[data-log-id]").length &&
         logs.every((row, index) => String(row.id) === body.rows[index].dataset.logId)) return;
     logsRevision = data.revision;
-    renderCheckSummary(logs);
     if (!logs.length) {
       body.innerHTML = `<tr><td colspan="10" class="empty">${logQuery ? "没有匹配的调用，请调整筛选条件" : "暂无调用日志"}</td></tr>`;
       updateLogSelection();
@@ -1771,7 +1885,6 @@ async function loadLogs(background = false) {
       return;
     }
     logsRevision = undefined;
-    renderCheckSummary([]);
     $("#logs-pager").replaceChildren();
     $("#logs-stats").textContent = "";
     body.innerHTML = `<tr><td colspan="10" class="empty">加载失败：${esc(e.message)}</td></tr>`;
@@ -2043,7 +2156,7 @@ $("#nav").addEventListener("click", (e) => {
 });
 
 $("#model-list-panel").addEventListener("toggle", e => {
-  if (e.target.open) loadAccountModels();
+  if (e.target.open && currentRole === "admin" && !$("#page-accounts").classList.contains("hidden")) loadAccountModels();
 });
 $("#account-models").addEventListener("click", (e) => {
   const btn = e.target.closest(".model-pill");
@@ -2108,16 +2221,22 @@ $("#btn-connection-check").addEventListener("click", checkConnection);
 $("#btn-logout").addEventListener("click", logout);
 $("#btn-key-create").addEventListener("click", createKey);
 $("#btn-test-send").addEventListener("click", sendTestChat);
+$("#btn-test-stop").addEventListener("click", () => chatController?.abort());
+$("#test-model").addEventListener("change", e => {
+  if (e.target.value) savePreference("chat.model", e.target.value);
+});
 $("#btn-chat-clear").addEventListener("click", () => {
   chatController?.abort();
   chatController = undefined;
-  $("#btn-test-send").disabled = false;
+  showChatBusy(false);
   $("#test-hint").textContent = "";
   chatHistory = [];
   chatImages = [];
+  loadingImages = 0;
   $("#test-message").value = "";
   $("#chat-attachments").innerHTML = "";
-  renderChat();
+  $("#chat-messages").innerHTML = '<div class="chat-empty">开始一段新的对话吧</div>';
+  $("#test-message").focus();
 });
 $("#chat-image").addEventListener("change", (e) => {
   readChatImages(e.target.files);
@@ -2127,7 +2246,7 @@ $("#chat-attachments").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-index]");
   if (!btn) return;
   chatImages.splice(Number(btn.dataset.index), 1);
-  readChatImages([]);
+  renderChatImages();
 });
 $("#test-message").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -2269,7 +2388,7 @@ $("#search").addEventListener("input", (e) => {
 });
 
 $("#page-size").addEventListener("change", (e) => {
-  pageSize = parseInt(e.target.value, 10) || 20;
+  pageSize = Number(e.target.value);
   curPage = 1;
   renderTable();
 });
@@ -2349,11 +2468,19 @@ function initPool(poolRoot) {
   let accounts = [];
   let current = "";
   let curPage = 1;
-  const pageSize = 24;
+  const pageSize = 32;
 
   const statusLabel = accountLabels;
   const iconArrow =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
+
+  function poolLimits(account) {
+    const limits = activeRateLimits(account);
+    if (!limits.length) return "";
+    const until = Math.max(...limits.map(limit => Date.parse(limit.until)));
+    const label = limits.length > 1 ? "最晚恢复" : "预计恢复";
+    return `<div class="meta" title="${esc(rateLimitText(account))}">${label} ${esc(fmtTime(until).slice(5, 16))}</div>`;
+  }
 
   function render() {
     if (!accounts.length) {
@@ -2384,13 +2511,13 @@ function initPool(poolRoot) {
           </div>
           <div class="pool-card-body">
             <div class="meta">
-              <span class="pool-email">${esc(a.email)}</span>
+              <span class="pool-email" title="${esc(a.email)}">${esc(a.email)}</span>
             </div>
             <div class="pool-usage">
-              <div><span class="pool-usage-label">5 小时用量</span>${renderAccountUsage(a, "5h")}</div>
-              <div><span class="pool-usage-label">7 天用量</span>${renderAccountUsage(a, "7d")}</div>
+              <div><span class="pool-usage-label">5 小时<span>用量</span></span>${renderAccountUsage(a, "5h")}</div>
+              <div><span class="pool-usage-label">7 天<span>用量</span></span>${renderAccountUsage(a, "7d")}</div>
             </div>
-            ${rateLimitText(a) ? `<div class="meta">${esc(rateLimitText(a))}</div>` : ""}
+            ${poolLimits(a)}
           </div>
           <div class="pool-card-foot">
             <span class="account-plan" title="订阅套餐">${esc(accountPlanText(a.subscription_plan))}</span>

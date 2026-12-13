@@ -254,8 +254,8 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
 	}
-	if r.Thinking.Effort != "" {
-		payload["effort"] = r.Thinking.Effort
+	if effort := r.Thinking.UpstreamEffort(); effort != "" {
+		payload["effort"] = effort
 	}
 	body, err := b.openCompletion(ctx, payload)
 	failure, rejected := err.(*NativeError)
@@ -277,7 +277,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 			}
 			b.instructionsSent, b.lastSystem, b.toolNoteSent = true, r.System, noteSent
 		}
-		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.Effort}
+		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.UpstreamEffort()}
 		settings := b.webGeneration
 		r.Observe.record(NativeObservation{WebGeneration: &settings})
 	}

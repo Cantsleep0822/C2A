@@ -28,22 +28,19 @@ func requestedNativeOutputLimit(body map[string]json.RawMessage, endpoint string
 	return nil
 }
 
-// These caller-supplied signatures label logs and identify message formats.
-// They cannot grant permissions or alter the request's routing.
+// Caller-supplied signatures label logs and select optional model preferences
+// for standalone tasks. They never authorize tools or change access checks.
 func nativeRequestKind(system string) string {
 	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
-	system = strings.TrimSpace(system)
-	if strings.HasPrefix(system, "You are a security monitor for autonomous AI coding agents.") {
-		return "permission_check"
-	}
-	instructions, ok := strings.CutPrefix(system, identity)
-	if !ok {
-		return ""
-	}
+	instructions, hasIdentity := strings.CutPrefix(strings.TrimSpace(system), identity)
 	instructions = strings.TrimSpace(instructions)
 	switch {
+	case strings.HasPrefix(instructions, "You are a security monitor for autonomous AI coding agents."):
+		return "permission_check"
 	case strings.HasPrefix(instructions, "You are naming a coding session so the user can pick it out of a long list of sessions."):
 		return "session_title"
+	case !hasIdentity:
+		return ""
 	case strings.HasPrefix(instructions, "You are a subagent spawned by a workflow orchestration script."):
 		return "workflow_agent"
 	default:

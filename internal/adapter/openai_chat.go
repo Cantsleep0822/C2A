@@ -206,7 +206,7 @@ func OpenAIChat(c *gin.Context) {
 		return
 	}
 	prompt.RawRequest = raw
-	prompt.Thinking, err = service.ParseThinking(raw, model)
+	model, prompt.Thinking, err = legacyModelOptions(raw, model, msgs, len(tools) == 0 && c.GetHeader("X-Native-Session-ID") == "")
 	if err != nil {
 		apiError(c, http.StatusBadRequest, err.Error())
 		return

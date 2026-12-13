@@ -10,7 +10,19 @@ function initOverview(root, api, showMsg) {
   let days = 30;
   let group = "model";
   const pages = { model: 1, account: 1 };
-  const pageSizes = { model: 10, account: 10 };
+  const select = $("#overview-page-size");
+  const pageSizes = {};
+  for (const key of Object.keys(pages)) {
+    const saved = readPreference("pageSize.overview." + key);
+    const valid = select.tomselect ? Object.hasOwn(select.tomselect.options, saved) :
+      [...select.options].some(option => option.value === saved);
+    pageSizes[key] = valid ? Number(saved) : 10;
+  }
+  function showPageSize() {
+    if (select.tomselect) select.tomselect.setValue(String(pageSizes[group]), true);
+    else select.value = pageSizes[group];
+  }
+  showPageSize();
   let chart;
   let requestId = 0;
 
@@ -29,7 +41,7 @@ function initOverview(root, api, showMsg) {
         ["请求数", numbers.format(summary.requests), `失败 ${numbers.format(summary.requests - summary.successes)} 次 · 成功率 ${success}`],
         ["总 Token · 估算", numbers.format(summary.total_tokens), `输入 ${shortNumbers.format(summary.input_tokens)} · 输出 ${shortNumbers.format(summary.output_tokens + summary.thinking_tokens)}`],
         ["可见思考 · 估算", numbers.format(summary.thinking_tokens), "缓存用量未提供"],
-        ["平均首次输出", summary.first_token_samples ? `${(summary.first_token_ms / 1000).toFixed(2)} s` : "—", `${numbers.format(summary.first_token_samples)} 次有记录，含思考、正文或工具`],
+        ["平均首次输出", summary.first_token_samples ? `${(summary.first_token_ms / 1000).toFixed(2)} s` : "—", `${numbers.format(summary.first_token_samples ?? 0)} 次有记录，含思考、正文或工具`],
       ];
       $("#overview-metrics").innerHTML = metrics.map(([label, value, detail]) => `<div class="overview-metric"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(detail)}</small></div>`).join("");
       $("#overview-success").textContent = `${success} 成功率`;
@@ -134,9 +146,7 @@ function initOverview(root, api, showMsg) {
     const button = event.target.closest("[data-group]");
     if (!button) return;
     group = button.dataset.group;
-    const select = $("#overview-page-size");
-    if (select.tomselect) select.tomselect.setValue(pageSizes[group], true);
-    else select.value = pageSizes[group];
+    showPageSize();
     root.querySelectorAll("[data-group]").forEach((item) => item.classList.toggle("active", item === button));
     load();
   });
@@ -146,8 +156,9 @@ function initOverview(root, api, showMsg) {
     pages[group] += Number(button.dataset.step);
     load();
   });
-  $("#overview-page-size").addEventListener("change", (event) => {
+  select.addEventListener("change", (event) => {
     pageSizes[group] = Number(event.target.value);
+    savePreference("pageSize.overview." + group, event.target.value);
     pages[group] = 1;
     load();
   });

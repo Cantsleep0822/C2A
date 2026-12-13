@@ -196,6 +196,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var usage repository.TextUsage
 	usageComputed := false
 	r, err := prepareNative(c, raw, body, endpoint, model, input)
+	model = r.Model // Stream, response, accounting and logs use the same effective model.
 	timing.trace.details.Effort = r.Thinking.Effort
 	r.RequestID = c.GetString("request_id")
 	r.Observe = timing.trace.observe
@@ -639,7 +640,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	diagnostics.RequestKind = nativeRequestKind(r.System)
 	if diagnostics.RequestKind == "permission_check" {
 		diagnostics.ReviewSubject = nativeReviewSubject(r.Text)
-		diagnostics.ReviewDefaultEffort = !r.Thinking.Explicit && r.Thinking.Effort == "high"
+		diagnostics.ReviewDefaultEffort = r.Thinking.EffortField == "" && !r.Thinking.Explicit && r.Thinking.Effort == "high"
 	}
 	diagnostics.ToolResultCount = len(r.Results)
 	diagnostics.InferredResultErrors = r.InferredResultErrors

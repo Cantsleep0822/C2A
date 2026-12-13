@@ -542,6 +542,12 @@ func lockNativeSession(s *nativeSession) (*nativeSession, error) {
 	return s, nil
 }
 
+// Caller holds s.mu. The dashboard counts exactly the same idle sessions
+// that the manager can release to make room for a new conversation.
+func (s *nativeSession) reclaimable() bool {
+	return !s.closed && !s.reserved && !s.paused && s.events == nil && len(s.pending) == 0
+}
+
 // Idle completed conversations are resumable until expiry or capacity pressure.
 // Never evict a running request, pause_turn or a pending tool-result stream.
 func (m *NativeManager) reclaimIdleCapacity() {
@@ -561,13 +567,13 @@ func (m *NativeManager) reclaimIdleCapacity() {
 		if !s.mu.TryLock() {
 			continue
 		}
-		if !s.closed && !s.reserved && !s.paused && s.events == nil && len(s.pending) == 0 && (oldest == nil || s.last.Before(oldestTime)) {
+		if s.reclaimable() && (oldest == nil || s.last.Before(oldestTime)) {
 			oldest, oldestTime = s, s.last
 		}
 		s.mu.Unlock()
 	}
 	if oldest != nil && oldest.mu.TryLock() {
-		if !oldest.closed && !oldest.reserved && !oldest.paused && oldest.events == nil && len(oldest.pending) == 0 {
+		if oldest.reclaimable() {
 			m.drop(oldest)
 		}
 		oldest.mu.Unlock()
@@ -680,7 +686,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 	}
 	inFlight := s.events != nil || s.quotaFailure != nil || s.closedPending
-	if inFlight && r.Thinking.EffortField != "" && r.Thinking.Effort != s.thinking.Effort {
+	if inFlight && r.Thinking.EffortField != "" && r.Thinking.UpstreamEffort() != s.thinking.UpstreamEffort() {
 		return out, nativeError(409, "native_thinking_in_progress", "Cannot change effort while the existing upstream completion is waiting for tool results; change it on the next user turn")
 	}
 	if r.Continue && !s.paused {

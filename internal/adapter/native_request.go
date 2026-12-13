@@ -294,13 +294,24 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 		r.Text = strings.Join(texts, "\n\n")
 	} else {
-		// v1.3.21 included role prefixes even for a single review message.
-		// Restore that formatting before joining the body. A default effort
-		// is not an explicit request to change the account preference.
-		if endpoint == "chat/completions" && kind == "permission_check" && len(r.Tools) == 0 && len(r.Managed) == 0 {
-			r.QuotedConversation = true
-			if !r.Thinking.Explicit && r.Thinking.Effort == "" {
-				r.Thinking.Effort = "high"
+		if len(r.Tools) == 0 && len(r.Managed) == 0 {
+			pref := taskPreference(kind)
+			if pref.model != "" && pref.model != r.Model {
+				r.Model = pref.model
+				// Thinking mode validation also depends on the selected model.
+				r.Thinking, err = service.ParseThinkingOptions(body, r.Model)
+				if err != nil {
+					return r, err
+				}
+			}
+			pref.applyEffort(&r.Thinking)
+			// Keep the Chat review format and its historical fallback only
+			// when neither the caller nor the administrator chose a level.
+			if endpoint == "chat/completions" && kind == "permission_check" {
+				r.QuotedConversation = true
+				if r.Thinking.Effort == "" {
+					r.Thinking.Effort = "high"
+				}
 			}
 		}
 		var parts []string

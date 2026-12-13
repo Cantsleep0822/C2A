@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"claude2api/internal/config"
 )
 
 // ThinkingOptions travels with each turn. Effort is never encoded in a model
@@ -12,7 +14,15 @@ type ThinkingOptions struct {
 	Type        string
 	Effort      string
 	EffortField string
-	Explicit    bool // The caller selected a thinking mode, an effort, or a -thinking model.
+	Explicit    bool // A fixed effort or mode requests the extended preference. Auto leaves it alone.
+}
+
+// Keep "auto" in request diagnostics and out of both web request formats.
+func (o ThinkingOptions) UpstreamEffort() string {
+	if o.Effort == "auto" {
+		return ""
+	}
+	return o.Effort
 }
 
 func CanonicalModel(model string) string {
@@ -41,10 +51,8 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		if json.Unmarshal(value, &level) != nil {
 			return fmt.Errorf("%s must be a string", field)
 		}
-		switch level {
-		case "low", "medium", "high", "xhigh", "max":
-		default:
-			return fmt.Errorf("%s must be low, medium, high, xhigh, or max", field)
+		if !config.ValidEffort(level) {
+			return fmt.Errorf("%s must be one of %s", field, strings.Join(config.EffortLevels(), ", "))
 		}
 		if out.Effort != "" && out.Effort != level {
 			return fmt.Errorf("conflicting effort parameters")
@@ -98,7 +106,9 @@ func ParseThinkingOptions(body map[string]json.RawMessage, model string) (Thinki
 		out.Type = config.Type
 		out.Explicit = true
 	}
-	if out.Explicit && out.Effort == "" {
+	if out.Effort == "auto" {
+		out.Explicit = false
+	} else if out.Explicit && out.Effort == "" {
 		out.Effort = "high"
 	}
 	return out, nil

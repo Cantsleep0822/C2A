@@ -1,6 +1,10 @@
 package adapter
 
-import "github.com/gin-gonic/gin"
+import (
+	"claude2api/internal/config"
+
+	"github.com/gin-gonic/gin"
+)
 
 func NativeCapabilities(c *gin.Context) {
 	c.JSON(200, gin.H{
@@ -49,9 +53,9 @@ func NativeCapabilities(c *gin.Context) {
 		},
 		"thinking": gin.H{
 			"mode": "adaptive", "default_effort": nil, "explicit_thinking_default_effort": "high",
-			"accepted_effort_levels": []string{"low", "medium", "high", "xhigh", "max"},
+			"accepted_effort_levels": config.EffortLevels(),
 			"anthropic_parameter":    "output_config.effort", "chat_parameter": "reasoning_effort", "responses_parameter": "reasoning.effort",
-			"forwarding":        "Requests without a thinking or effort selection omit the effort field and use the Claude.ai default. An explicit thinking mode or -thinking suffix defaults to high. Explicit effort levels are forwarded as supplied. Acceptance depends on the upstream model and account.",
+			"forwarding":        "auto omits the upstream effort field and uses the web default. Fixed levels are forwarded as supplied. Explicit thinking without effort defaults to high. Independent Auto Mode reviews and session titles can use administrator overrides. Availability depends on the model and account.",
 			"change_boundary":   "A new completion/user turn; an already open tool-result stream retains its original effort.",
 			"web_summary_delta": "After the last verified record receipt, Chat can show provisional public summaries in reasoning_content. Overlap checks and Responses wait for verification. Reader content, hidden thinking and signatures from the candidate are excluded.",
 			"anthropic_output":  "Only upstream-signed thinking and nonempty redacted data are emitted. Signed thinking is buffered until block completion; signatures are never synthesized.",

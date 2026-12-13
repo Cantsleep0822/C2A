@@ -9,3 +9,8 @@ max_history_length: 12000    # 附件阈值
 remove_invalid_account: false # 自动移除会话失效的账号
 detailed_api_log: false      # 默认只保存统计
 tool_mode: native           # native：结构化工具；legacy：显式选择旧文本协议
+# 留空沿用原调用规则。思考强度可以指定 auto、low、medium、high、xhigh 或 max。
+auto_mode_model: ""
+auto_mode_effort: ""
+session_title_model: ""
+session_title_effort: ""
