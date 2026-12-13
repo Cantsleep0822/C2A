@@ -1034,6 +1034,7 @@ const handoffStageTitles = {
   recovery_page_accepted: "当前分页已接收，等待读取后续分页",
   waiting_for_output: "恢复记录已接收，等待新输出",
   candidate_thinking: "候选模型正在思考",
+  candidate_thinking_done: "候选思考块已结束，等待输出",
   candidate_content: "正在校验候选输出",
 };
 
@@ -1047,8 +1048,8 @@ const logRequestKinds = {
 const logContinuationModes = {
   same_conversation: "原网页会话内续接",
   tool_evidence: "证据续接 · 新网页会话",
-  native_fork: "上游原生历史分支",
-  native_pending_fork: "上游原生待回执分支",
+  native_fork: "旧版原生历史分支",
+  native_pending_fork: "旧版待回执分支",
 };
 
 const logTimelineStages = {
@@ -1058,7 +1059,7 @@ const logTimelineStages = {
   output_limit_observed: "上游输出上限耗尽且未返回内容",
   tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
   tool_timeout_verified: "已核实上游工具回执等待超时",
-  native_fork_denied: "原生分叉权限不足，核验原会话证据",
+  native_fork_denied: "旧版分叉未获授权，转为核验原会话记录",
   recovery_start: "恢复证据已整理",
   opening: "开始连接候选会话",
   reading_record: "上游生成已确认，等待读取记录",
@@ -1067,7 +1068,7 @@ const logTimelineStages = {
   recovery_page_size_fallback: "上游拒绝合并回执，切换到兼容分页",
   recovery_pool_unavailable: "当前没有可接手的候选账号",
   recovery_attempts_exhausted: "本次换号已达到候选尝试上限",
-  recovery_web_tool_blocked: "续接流选中了未注册的网页工具",
+  recovery_web_tool_blocked: "拦截到未注册的网页工具，正在核实是否已执行",
   web_tool_snapshot_pending: "停止请求已确认，等待原助手消息保存",
   web_tool_stop_pending: "原助手消息已保存，等待停止状态更新",
   web_tool_stop_verified: "已核实原生成停止、工具回执和已发送正文",
@@ -1148,6 +1149,9 @@ const logRecoveryReasons = {
   source_history_incomplete: "原会话历史或工具配对不完整",
   source_recovery_record_invalid: "先前的恢复记录分页、回执或调用无法完整验证",
   source_state_not_portable: "原会话依赖无法验证的上游状态",
+  source_image_digest_mismatch: "图片内容与确认过的原图指纹不一致，已停止交付",
+  source_tool_use_limit: "上轮达到工具次数上限，缺少可核实的结束记录或独立新请求",
+  native_fork_active_turn: "旧版分叉未识别到已结束的上游回合",
   source_media_not_portable: "原会话包含无法验证的附件或内容",
   source_media_unavailable: "原会话图片读取失败或超时",
   source_turn_not_complete: "原会话尚未形成完整结束点",
@@ -1192,8 +1196,12 @@ function logIngressDetails(log) {
   const elapsed = entry.elapsed_ms < 1 ? "不足 1 ms" : `${logNumbers.format(entry.elapsed_ms)} ms`;
   const read = entry.read_ms < 1 ? "不足 1 ms" : `${logNumbers.format(entry.read_ms)} ms`;
   const start = new Date(entry.started_at);
-  const local = `${fmtTime(start)}.${String(start.getMilliseconds()).padStart(3, "0")}`;
-  return logMeta("网关开始处理", local, "浏览器本地时间，收到请求头后开始计时") +
+  const precise = date => `${fmtTime(date)}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+  const local = precise(start);
+  const finish = Number.isFinite(entry.elapsed_ms) && Number.isFinite(start.getTime())
+    ? logMeta("网关结束时间", precise(new Date(start.getTime() + entry.elapsed_ms)), "按网关开始时间和总耗时计算，精度约 1 ms")
+    : "";
+  return logMeta("网关开始处理", local, "浏览器本地时间，收到请求头后开始计时") + finish +
     logMeta("网关总耗时", elapsed, "从进入网关到处理结束，含请求体读取") +
     logMeta("读取请求体", read, `${received} · ${length}`) +
     (entry.failure ? logMeta("转发前终止", entry.failure, "未向模型提交本次请求") : "");
@@ -1222,6 +1230,7 @@ function logNativeDetails(log) {
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
+    ${log.stop_reason === "tool_use_limit" ? logMeta("工具次数上限", "当前生成已结束", "已保留上游返回的正文，工作流是否完成请核对终止型工具") : ""}
     ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "在上游执行，不是客户端工具调用") : ""}
     ${log.original_request_id && log.cause_code === "request_cancelled" ? logMeta("重复请求", "原连接中断，交付情况不确定", "本次未重新执行。请核对原请求编号及本地工具结果。") : d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
@@ -1266,14 +1275,14 @@ async function loadLiveLogs(generation) {
     }
     panel.innerHTML = `<div class="logs-live-head"><strong>进行中的流式调用</strong><span>${total > streams.length ? `显示最近 ${streams.length} 条，共 ${total} 条` : `${total} 条`}</span></div>` + streams.map((s) => `
       <article class="logs-live-stream">
-        <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
+        <div class="logs-live-head"><b>${esc(s.model || s.endpoint)}</b><span>解析后已运行 ${fmtLogDuration(s.elapsed_ms)}</span></div>
         <div class="logs-live-metrics">
           <code>${esc(s.request_id)}</code>
           ${s.handoff ? `<span>${s.handoff.stage === "web_tool_resume_opening" ? "原会话" : "候选 " + Number(s.handoff.attempt)} · ${esc(handoffStageTitles[s.handoff.stage] || s.handoff.stage)} · 当前阶段 ${fmtLogDuration(s.handoff_stage_ms)} · 恢复累计 ${fmtLogDuration(s.handoff_ms)}</span>` : ""}
           ${s.thinking_block_ms || s.thinking ? `<span>${s.thinking ? "思考中" : "思考块"} ${fmtLogDuration(s.thinking_block_ms)}</span>` : ""}
-          ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于请求开始后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
+          ${s.summary_updates ? `<span>已收到 ${s.summary_updates} 次摘要 · 最近更新于解析后 ${fmtLogDuration(s.last_summary_ms)}</span>` : ""}
         </div>
-        ${s.latest_summary ? `<p>${esc(s.latest_summary)}</p>` : ""}
+        ${s.latest_summary ? `<p>${s.handoff && s.handoff.stage !== "web_tool_resume_opening" ? `<small>候选 ${Number(s.handoff.attempt)} 公开摘要 · 待验证</small> ` : ""}${esc(s.latest_summary)}</p>` : ""}
       </article>`).join("") + (detailed ? "" : `<small>开启详细请求日志后可查看网页公开思考摘要。</small>`);
   } catch {
     if (generation === liveLogsGeneration && !panel.classList.contains("hidden")) {
@@ -1307,7 +1316,7 @@ async function loadLogs() {
         const first = logFirstFrame(l);
         const firstTone = first === 0 ? "muted" : first <= 3000 ? "ok" : first <= 10000 ? "warn" : "err";
         const firstLabel = l.native_diagnostics?.first_client_ms ? "首个内容帧" : "首字";
-        const kind = logRequestKinds[l.native_diagnostics?.request_kind];
+        const kind = logRequestKinds[l.native_diagnostics?.request_kind] || (l.original_request_id && l.native_diagnostics?.previous_failure ? "原失败回退" : "");
         const outcome = logOutcome(l);
         const total = l.native_diagnostics?.ingress?.elapsed_ms ?? l.duration_ms;
         const durationTone = total === 0 ? "muted" : total <= 30000 ? "ok" : total <= 60000 ? "warn" : "err";
@@ -1403,9 +1412,9 @@ async function showLogDetail(id) {
         ${!d?.ingress ? logMeta("总耗时", fmtSeconds(l.duration_ms), speed) : d.ingress.before_native_ms != null ? logMeta("解析后处理耗时", fmtSeconds(l.duration_ms), speed) : ""}
         ${d?.first_event_ms ? logMeta("首个上游事件", fmtSeconds(d.first_event_ms), "从请求解析完毕开始计时") : ""}
         ${logFirstFrame(l) ? logMeta(d?.first_client_ms ? "首个客户端内容帧" : "首个网关输出", fmtSeconds(logFirstFrame(l)), d?.ingress ? "含请求体读取和解析" : "") : ""}
-        ${l.first_upstream_ms ? logMeta("解析后流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
+        ${(l.first_upstream_ms || l.first_reasoning_ms || l.first_text_ms || l.first_tool_ms) ? logMeta("解析后流式内容", `思考 ${fmtSeconds(l.first_reasoning_ms)} · 正文 ${fmtSeconds(l.first_text_ms)}`, `工具 ${fmtSeconds(l.first_tool_ms)}`) : ""}
         ${l.thinking_block_ms ? logMeta("思考块耗时", fmtLogDuration(l.thinking_block_ms), "网关观测") : ""}
-        ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
+        ${l.summary_updates ? logMeta("网页公开思考摘要", `${l.summary_updates} 次更新`, `解析后首段 ${fmtSeconds(l.first_summary_ms)} · 末段 ${fmtSeconds(l.last_summary_ms)}`) : ""}
         ${logMeta("可见思考", l.thinking_tokens == null ? "未记录" : `${l.thinking_tokens} 估算 Token`)}
         ${logIngressFailure(l) ? "" : logMeta("日志用量来源", "网关估算", "列表输出含可见思考，模型输出区单列正文和工具")}
         ${logNativeDetails(l)}
@@ -1452,6 +1461,7 @@ function logOutcome(log) {
     if (log.quota_phase) return log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
     return "工具回执暂停";
   }
+  if (log.stop_reason === "tool_use_limit" || log.error?.startsWith("native_tool_use_limit:") || logErrorFields(log)?.code === "native_tool_use_limit") return "达到上游工具次数上限";
   if (!log.success) return log.status_code === 499 ? "连接已取消" : "失败";
   if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";
   if (log.continuation_status === "resumed") {

@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 `v1.4.10`。[庭院 Ultracode 对账与修复](docs/ULTRACODE_2026-12-13.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 `v1.4.11`。[Ultracode 469 条请求核对与修复](docs/ULTRACODE_1411.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。调用方省略思考选项时沿用网页默认值，显式档位按原值提交。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
 
@@ -12,7 +12,7 @@
 - 默认 `TOOL_MODE=native`，工具 schema 通过上游 `tools` 字段发送，接收上游 `tool_use` 和 JSON 参数增量。
 - 客户端执行工具后，结果通过同一 Claude.ai 会话的 `/tool_result` 回传，继续读取原 completion 连接。
 - 账号与会话绑定，按 API 密钥隔离，校验调用 ID、重复结果、模型与工具集合；过期、取消和协议失败明确返回错误。
-- 明确的生成前失败可按重试配置处理。提交结果未知的上游生成按原请求停止，额度分叉沿用已有的完整校验流程。原生工具结果按调用 ID 去重。
+- 明确的生成前失败可按重试配置处理。提交结果未知的上游生成按原请求停止。已结束回合直接核验原会话记录，移除了跨账号分叉。工具结果按调用 ID 去重，无法确认的挂起回执不迁移。
 - Chat 和 Responses 实时输出网页公开思考摘要。Messages 保留真实签名；调用详情显示上游、思考、正文及工具的首次到达时间。
 - Turso 持久化账号、密钥、UI 配置和日志；环境变量覆盖部署配置。`/healthz` 与 `/readyz` 分别检查进程和数据库。
 - 扩展网页搜索、抓取和代码执行的配置与事件通路，保留云端结果和引用；支持远程 MCP 与自由文本工具兼容。具体成熟度与配置见 [工具能力说明](docs/NATIVE_TOOLS.md)。
@@ -52,7 +52,8 @@
 - 生成前的额度或容量限制返回 429 和 `Retry-After`。不可恢复的工具/额度/空输出续接返回 424，已开始的 SSE 发送错误事件，均保留原始原因和 `retryable:false`。Claude Code 自动降级请求沿用原终止状态；显式幂等键重提保持 422。
 - 空 `max_tokens` 会尝试有证据的续接；已有部分答案的 `max_tokens` 保留截断语义。网页自身输出上限不会因客户端降低 `max_tokens` 而延长。
 - 恢复时保留原图，每页最多 1 张，合计最多 32 张、解码后 8 MiB。去重后恢复文本最多 4 MiB。跨请求留存原请求最多 8 MiB，单轮最多 512 条回执，另有内容与参数字节上限。超限会明确暂停。接手账号读取恢复记录和图片会消耗额度，后台调用详情显示累计接收页数。
-- 默认尝试最多 2 个候选。读取恢复记录时若明确遇到额度限制且尚未产生任务输出或交付操作，可逐个增加到最多 4 个。显式设置 `NATIVE_QUOTA_FORK_ATTEMPTS=1` 到 `4` 可指定固定上限。设置 `NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 可禁用全部此类恢复。
+- 最后一页确认后，Chat 可直接显示候选公开摘要。涉及原文重叠或未闭合输出时等待校验，正文和可执行工具仍在验证后交付。没有原图指纹的旧记录仍可能因预览不符而暂停。
+- 以下 FORK 变量保留旧名称以兼容现有部署。默认尝试最多 2 个候选。读取恢复记录时若明确遇到额度限制且尚未产生任务输出或交付操作，可逐个增加到最多 4 个。显式设置 `NATIVE_QUOTA_FORK_ATTEMPTS=1` 到 `4` 可指定固定上限。设置 `NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 可禁用全部此类恢复。
 - Token 数是本地估算；图片按尺寸或有界默认值计数，不把 Base64 当文本。未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
 - `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 

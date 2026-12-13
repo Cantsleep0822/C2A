@@ -271,8 +271,42 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 				}
 			}
 		}
+		var previewChat bool
 		emit = func(e service.NativeEvent) {
+			if e.Type == "handoff_summary" || e.Type == "verified_summary" || e.Type == "summary_end" {
+				timing.mark(&timing.firstUpstream)
+				timing.progress.observe(e)
+				// Only Chat supports provisional display without opening a signed
+				// block or committing a Responses output item. Withhold previews
+				// while a text overlap is pending or a JSON schema is in force.
+				if outputSchema != nil || endpoint == "messages" || e.WaitForVerification {
+					return
+				}
+				if e.Type == "handoff_summary" {
+					if endpoint != "chat/completions" {
+						return
+					}
+					previewChat = true
+					if !c.Writer.Written() && e.SessionID != "" {
+						c.Header("X-Native-Session-ID", e.SessionID)
+					}
+				}
+				if e.Type == "verified_summary" && previewChat && e.Previewed {
+					return
+				}
+				if wire == nil {
+					startOutput()
+				}
+				wire.handoffSummary(e)
+				if wire.sseWriter.err != nil {
+					cancel()
+				}
+				return
+			}
 			if e.Type == "handoff_progress" {
+				if e.Handoff.Stage == "opening" {
+					previewChat = false
+				}
 				timing.progress.observe(e)
 				continuationComment(gin.H{"mode": e.ContinuationMode, "status": "checking", "stage": e.Handoff.Stage, "attempt": e.Handoff.Attempt})
 				return
@@ -583,7 +617,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	diagnostics.OutputLimit = r.OutputLimit
 	diagnostics.FirstClientMs = timing.firstClient
 	diagnostics.BufferedOutput = stream && (diagnostics.BufferedToolOutput || out.ContinuationMode == service.NativeQuotaContextMode || out.ContinuationMode == service.NativeWebToolResumeMode ||
-		out.ContinuationMode == "native_fork" || c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
+		c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
 	diagnostics.ReportedUsage = reportedNativeUsage(out.Usage)
 	if err == nil && out.StopReason == "tool_use" && out.TerminalTool != "" {
 		diagnostics.TerminalTool = out.TerminalTool
@@ -687,6 +721,10 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	repository.RecordAPICall(entry, &repository.UsageRecord{Account: out.Account, Model: model, Endpoint: endpoint, CreatedAt: timing.started.UTC(), Success: err == nil, DurationMs: entry.DurationMs, FirstTokenMs: firstTokenMs, TextUsage: u})
 }
 
+func nativeIncomplete(reason string) bool {
+	return reason == "max_tokens" || reason == "model_context_window_exceeded" || reason == "tool_use_limit"
+}
+
 func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, id string, created int64) gin.H {
 	if id == "" {
 		id = shortID()
@@ -747,8 +785,11 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 			message["tool_calls"] = calls
 			finish = "tool_calls"
 		}
-		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
+		if nativeIncomplete(out.StopReason) {
 			finish = "length"
+			if out.StopReason == "tool_use_limit" {
+				message["native_stop_reason"] = out.StopReason
+			}
 		}
 		return gin.H{"id": "chatcmpl-" + id, "object": "chat.completion", "created": created, "model": model, "choices": []gin.H{{"index": 0, "message": message, "finish_reason": finish}}, "usage": gin.H{"prompt_tokens": u.InputTokens, "completion_tokens": u.OutputTokens + u.ThinkingTokens, "total_tokens": u.InputTokens + u.OutputTokens + u.ThinkingTokens}}
 	default:
@@ -770,9 +811,13 @@ func nativeResponsesObject(model string, out service.NativeTurn, u repository.Te
 		}
 	}
 	obj := responseEnvelope("resp_"+id, model, "completed", text.String(), created)
-	if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
+	if nativeIncomplete(out.StopReason) {
 		obj["status"] = "incomplete"
-		obj["incomplete_details"] = gin.H{"reason": "max_output_tokens"}
+		reason := "max_output_tokens"
+		if out.StopReason == "tool_use_limit" {
+			reason = out.StopReason
+		}
+		obj["incomplete_details"] = gin.H{"reason": reason}
 	}
 	output := u.OutputTokens + u.ThinkingTokens
 	obj["usage"] = gin.H{"input_tokens": u.InputTokens, "output_tokens": output, "total_tokens": u.InputTokens + output}
@@ -1018,10 +1063,14 @@ func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, in
 		if out.StopReason == "tool_use" {
 			reason = "tool_calls"
 		}
-		if out.StopReason == "max_tokens" || out.StopReason == "model_context_window_exceeded" {
+		if nativeIncomplete(out.StopReason) {
 			reason = "length"
 		}
-		n.chat.finish(reason, u, includeUsage)
+		if out.StopReason == "tool_use_limit" {
+			n.chat.finishDelta(gin.H{"native_stop_reason": out.StopReason}, reason, u, includeUsage)
+		} else {
+			n.chat.finish(reason, u, includeUsage)
+		}
 		return
 	}
 	items := make([]gin.H, len(n.items))

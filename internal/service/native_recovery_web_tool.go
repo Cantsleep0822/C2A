@@ -20,6 +20,42 @@ const (
 	webToolStopPending           = "web_tool_stop_pending"
 )
 
+// A CLI filesystem and the website sandbox have independent filesystems.
+// Intercept a provider-owned mutation at block start, before treating it as
+// completed work. Custom names and explicitly enabled hosted execution keep
+// their existing behavior. This check runs only on the relevant tool starts.
+func (s *nativeSession) wrongWorkspace(block NativeBlock) bool {
+	switch block.Name {
+	case "bash_tool", "create_file", "str_replace":
+	default:
+		return false
+	}
+	if block.Field("tool_origin") != "first_party" || !IsClaudeCodeInstructions(s.system) ||
+		len(s.managed) != 0 || nativeHasContainer(s.metadata["container"]) {
+		return false
+	}
+	var localShell, localEditor bool
+	for _, tool := range s.tools {
+		typ, _ := tool["type"].(string)
+		name, _ := tool["name"].(string)
+		if family, server := BuiltinToolKind(typ); server {
+			if family == "code_execution" {
+				return false
+			}
+			continue
+		}
+		switch name {
+		case block.Name:
+			return false
+		case "Bash":
+			localShell = true
+		case "Edit", "Write":
+			localEditor = true
+		}
+	}
+	return localShell && localEditor
+}
+
 func (s *nativeSession) stopBlockedWebTool(ctx context.Context) bool {
 	aborter, ok := s.backend.(nativeCompletionAborter)
 	if !ok {
@@ -50,9 +86,6 @@ func (s *nativeSession) prepareRecoveryAfterBlockedWebTool(ctx context.Context, 
 	}
 	receipt := s.receipts[len(s.receipts)-1]
 	delivery := receipt.Source
-	if receipt.Candidate != nil {
-		delivery = *receipt.Candidate
-	}
 	if !blocked.ToolBlocked || blocked.ID == "" || receipt.ID == "" || receipt.ID != s.lastClientCall || receipt.ToolCall == nil ||
 		receipt.ToolCall.Type != "tool_use" || receipt.ToolCall.ID != receipt.ID || delivery.Delivery != nativeReceiptAccepted ||
 		delivery.Account != s.account || delivery.ConversationID != s.conversationID() {
@@ -64,7 +97,7 @@ func (s *nativeSession) prepareRecoveryAfterBlockedWebTool(ctx context.Context, 
 	text := visibleResumeText(out.Blocks[:len(out.Blocks)-1])
 	var lastPending string
 	reader, _ := s.backend.(nativeRecoveryImageReader)
-	reason := s.waitForStoppedSnapshot(ctx, func(probe context.Context, snapshot *nativeForkSnapshot) (string, bool) {
+	reason := s.waitForStoppedSnapshot(ctx, func(probe context.Context, snapshot *nativeSourceSnapshot) (string, bool) {
 		reason := verifyBlockedWebToolSnapshot(probe, snapshot, s.parent, receipt, blocked.ID, text, reader)
 		pending := reason == webToolSnapshotPending || reason == webToolStopPending
 		if pending && reason != lastPending {
@@ -131,7 +164,7 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 		emit(NativeEvent{Type: "handoff_progress", SessionID: s.id, ContinuationMode: NativeWebToolResumeMode,
 			Handoff: NativeHandoffProgress{Stage: "web_tool_resume_opening", Attempt: 1}})
 	}
-	probe, cancel := context.WithTimeout(ctx, m.forkPolicy.budget)
+	probe, cancel := context.WithTimeout(ctx, m.recoveryPolicy.budget)
 	err := m.openNativeCandidate(probe, s, parent, request)
 	cancel()
 	if err != nil {
@@ -152,7 +185,8 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 		return fail("web_tool_resume_unconfirmed")
 	}
 	s.closedBlocks = map[int]string{}
-	s.pendingForkTools = history
+	s.toolHistory = history
+	s.quotaContextActive = true
 	next, err := m.readTurn(ctx, s, NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID()}, nil, false, r.Observe)
 	if err != nil {
 		var ne *NativeError
@@ -223,11 +257,11 @@ func repeatedResumePrefix(text string, blocks []NativeBlock) string {
 	return ""
 }
 
-func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeForkSnapshot, parent string, receipt nativeRecoveryReceipt, blockedID, text string, reader nativeRecoveryImageReader) string {
+func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeSourceSnapshot, parent string, receipt nativeRecoveryReceipt, blockedID, text string, reader nativeRecoveryImageReader) string {
 	if snapshot.Upgraded || nativeHasContainer(snapshot.Project) && string(snapshot.Project) != `""` {
 		return "source_state_not_portable"
 	}
-	branch, err := nativeForkBranch(snapshot, parent)
+	branch, err := nativeSourceBranch(snapshot, parent)
 	if err != nil {
 		// The first read can still contain just the recovery opener. Once
 		// the selected assistant exists, a broken chain is never transient.
@@ -302,7 +336,7 @@ func verifyBlockedWebToolSnapshot(ctx context.Context, snapshot *nativeForkSnaps
 	return ""
 }
 
-func onlyRecoveryHuman(snapshot *nativeForkSnapshot, parent string) bool {
+func onlyRecoveryHuman(snapshot *nativeSourceSnapshot, parent string) bool {
 	if len(snapshot.Messages) != 1 {
 		return false
 	}

@@ -38,8 +38,17 @@ type nativeRecoveryConversation struct {
 }
 
 func nativeRecoveryImageID(mime, data string) string {
-	hash := sha256.Sum256([]byte(mime + "\x00" + data))
-	return "image_" + hex.EncodeToString(hash[:])
+	// Same historical digest, without making a full-size concatenated copy.
+	h := sha256.New()
+	h.Write([]byte(mime))
+	h.Write([]byte{0})
+	var chunk [8192]byte
+	for len(data) > 0 {
+		n := copy(chunk[:], data)
+		h.Write(chunk[:n])
+		data = data[n:]
+	}
+	return "image_" + hex.EncodeToString(h.Sum(nil))
 }
 
 func (media *nativeRecoveryMedia) extract(value any) (any, error) {

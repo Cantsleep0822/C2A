@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"claude2api/internal/utils"
@@ -67,21 +69,62 @@ type nativeSourceMedia struct {
 	bytes         int
 	ingress       json.RawMessage
 	requestImages map[string]map[string]any
+	receiptImages map[string]string
 }
 
-func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]any, label string) (map[string]any, error) {
-	const prefix = "Recovery image reference: "
-	id, ok := strings.CutPrefix(label, prefix+"image_")
-	if !ok || len(id) != 64 {
-		return nil, errors.New("source_recovery_record_invalid")
+// Bind the image hash to its exact position in an accepted tool receipt.
+// Only image receipts pay for hashing. Do not store the payload, a preview
+// URL, or a filename as an identity. The parent checkpoint scopes this map.
+func receiptImageKey(call string, index int) string {
+	return systemDigest(call + "\x00" + strconv.Itoa(index))
+}
+
+func rememberReceiptImages(known map[string]string, result NativeResult) map[string]string {
+	if result.ID == "" || len(known) >= nativeRecoveryMediaCount {
+		return known
 	}
+	remember := func(index int, part map[string]any) {
+		if part["type"] != "image" || len(known) >= nativeRecoveryMediaCount {
+			return
+		}
+		source, ok := utils.APIImageSource(part)
+		if !ok || source["type"] != "base64" {
+			return
+		}
+		mime, _ := source["media_type"].(string)
+		data, _ := source["data"].(string)
+		if mime == "" || data == "" || len(data) > nativeRecoveryEncodedMediaLimit {
+			return
+		}
+		if known == nil {
+			known = make(map[string]string)
+		}
+		known[receiptImageKey(result.ID, index)] = nativeRecoveryImageID(mime, data)
+	}
+	switch blocks := result.Content.(type) {
+	case []any:
+		for i, block := range blocks {
+			part, _ := block.(map[string]any)
+			remember(i, part)
+		}
+	case []map[string]any:
+		for i, part := range blocks {
+			remember(i, part)
+		}
+	}
+	return known
+}
+
+func (m *nativeSourceMedia) indexRequestImages() {
 	if len(m.ingress) != 0 {
 		// Prefer the authenticated request's exact image over a preview read.
 		// The previous record's content hash must match the caller's bytes.
-		var request nativeRecoveryConversation
+		var request struct{ Messages, Input any }
 		var media nativeRecoveryMedia
-		if json.Unmarshal(m.ingress, &request) == nil {
-			if _, err := media.extract(request); err == nil {
+		dec := json.NewDecoder(bytes.NewReader(m.ingress))
+		dec.UseNumber()
+		if dec.Decode(&request) == nil {
+			if _, err := media.visit([]any{request.Messages, request.Input}, 0); err == nil {
 				m.requestImages = make(map[string]map[string]any, len(media.seen))
 				for i := 0; i < len(media.blocks); i += 2 {
 					text, _ := media.blocks[i]["text"].(string)
@@ -91,11 +134,24 @@ func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]a
 		}
 		m.ingress = nil
 	}
-	if image := m.requestImages[label]; image != nil {
-		return image, nil
+}
+
+func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]any, label string) (map[string]any, error) {
+	const prefix = "Recovery image reference: "
+	id, ok := strings.CutPrefix(label, prefix+"image_")
+	if !ok || len(id) != 64 {
+		return nil, errors.New("source_recovery_record_invalid")
 	}
 	image := part
 	if source, inline := utils.APIImageSource(part); !inline || source["type"] != "base64" {
+		fileID, _ := part["file_uuid"].(string)
+		if _, err := uuid.Parse(fileID); err != nil {
+			return nil, errors.New("source_media_not_portable")
+		}
+		m.indexRequestImages()
+		if original := m.requestImages[label]; original != nil {
+			return original, nil
+		}
 		var err error
 		image, err = m.image(ctx, part)
 		if err != nil {
@@ -106,7 +162,7 @@ func (m *nativeSourceMedia) recordedImage(ctx context.Context, part map[string]a
 	mime, _ := source["media_type"].(string)
 	data, _ := source["data"].(string)
 	if data == "" || label != prefix+nativeRecoveryImageID(mime, data) {
-		return nil, errors.New("source_media_not_portable")
+		return nil, errors.New("source_image_digest_mismatch")
 	}
 	return image, nil
 }
@@ -161,6 +217,26 @@ func (m *nativeSourceMedia) result(ctx context.Context, block *NativeBlock) erro
 				return errors.New("source_history_incomplete")
 			}
 		case "image":
+			// The provider may transcode an image when generating a preview.
+			// Use the caller's byte-identical original when the checkpoint
+			// confirms both the receipt and the position. Never guess by order.
+			id, _ := block.Field("tool_use_id").(string)
+			if id != "" && len(m.receiptImages) != 0 {
+				if digest := m.receiptImages[receiptImageKey(id, i)]; digest != "" {
+					image, err := m.recordedImage(ctx, part, "Recovery image reference: "+digest)
+					if err != nil {
+						return err
+					}
+					parts[i] = image
+					continue
+				}
+			}
+			// Some saved results retain the actual inline block.
+			if src, ok := utils.APIImageSource(part); ok && src["type"] == "base64" {
+				if data, _ := src["data"].(string); data != "" {
+					continue
+				}
+			}
 			image, err := m.image(ctx, part)
 			if err != nil {
 				return err

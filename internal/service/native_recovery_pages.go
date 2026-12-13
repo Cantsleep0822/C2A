@@ -203,7 +203,7 @@ func (s *nativeSession) reserveRecoveredActions(raw json.RawMessage, ids map[str
 	}
 	reserve := func(call NativeBlock) {
 		ids[call.ID] = struct{}{}
-		_ = s.admitToolAction(actions, call, false)
+		_ = s.admitToolAction(actions, call)
 	}
 	for _, receipt := range record.Receipts {
 		if receipt.Call == nil || receipt.ID == "" || receipt.Call.ID != receipt.ID ||

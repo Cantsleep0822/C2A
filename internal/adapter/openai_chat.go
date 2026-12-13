@@ -273,7 +273,11 @@ func (s *chatStream) send(delta gin.H, finish any) {
 }
 
 func (s *chatStream) finish(reason string, usage repository.TextUsage, includeUsage bool) {
-	s.send(gin.H{}, reason)
+	s.finishDelta(gin.H{}, reason, usage, includeUsage)
+}
+
+func (s *chatStream) finishDelta(delta gin.H, reason string, usage repository.TextUsage, includeUsage bool) {
+	s.send(delta, reason)
 	if includeUsage {
 		s.data(gin.H{
 			"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model,

@@ -223,3 +223,26 @@ func (n *nativeOutput) finishReasoning(index int) {
 	item["summary"] = []gin.H{part}
 	n.response.emit("response.output_item.done", gin.H{"output_index": idx, "item": item})
 }
+
+// Chat combines the visible summaries across consecutive thinking blocks.
+// Responses output indexes are created only after the candidate is verified.
+func (n *nativeOutput) handoffSummary(e service.NativeEvent) {
+	index := e.Index
+	if n.chat != nil {
+		index = -1
+	}
+	if e.Type == "summary_end" {
+		if n.response != nil {
+			n.finishReasoning(index)
+		}
+		return
+	}
+	if e.Progress == "" || n.message != nil {
+		return
+	}
+	before := n.sseWriter.frames
+	n.reasoningUpdate(index, e.Progress)
+	if n.timing != nil && n.sseWriter.frames > before {
+		n.timing.mark(&n.timing.firstClient)
+	}
+}

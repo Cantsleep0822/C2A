@@ -11,13 +11,13 @@ import (
 
 // A successful HTTP response can still carry an explicit quota rejection
 // before the first generation event. Keep every byte for the normal reader.
-func peekNativeForkPrelude(body io.ReadCloser) (replayed io.ReadCloser, first nativeWireEvent, problem string) {
+func peekNativePrelude(body io.ReadCloser) (replayed io.ReadCloser, first nativeWireEvent, problem string) {
 	reader := bufio.NewReaderSize(body, 4096)
 	var replay bytes.Buffer
 	var lineBuffer bytes.Buffer
 	var rest io.Reader = reader
 	defer func() {
-		replayed = &nativeForkReplayBody{Reader: io.MultiReader(bytes.NewReader(replay.Bytes()), rest), closer: body}
+		replayed = &nativeSourceReplayBody{Reader: io.MultiReader(bytes.NewReader(replay.Bytes()), rest), closer: body}
 	}()
 	var data []string
 	var limitNotice json.RawMessage
@@ -29,7 +29,7 @@ func peekNativeForkPrelude(body io.ReadCloser) (replayed io.ReadCloser, first na
 		replay.Write(part)
 		lineBuffer.Write(part)
 		if err != nil && err != bufio.ErrBufferFull {
-			rest = nativeForkReadFailure{cause: err}
+			rest = nativeSourceReadFailure{cause: err}
 			return nil, first, "SSE closed before identifying the new generation"
 		}
 		if replay.Len() > 1<<20 {
@@ -147,7 +147,7 @@ func nativeOpeningQuota(event nativeWireEvent) *NativeError {
 }
 
 func checkNativeSourceOpeningQuota(body io.ReadCloser) (io.ReadCloser, error) {
-	replayed, first, problem := peekNativeForkPrelude(body)
+	replayed, first, problem := peekNativePrelude(body)
 	if problem == "" {
 		if failure := nativeOpeningQuota(first); failure != nil {
 			replayed.Close()
@@ -157,10 +157,10 @@ func checkNativeSourceOpeningQuota(body io.ReadCloser) (io.ReadCloser, error) {
 	return replayed, nil
 }
 
-func verifyNativeForkStart(body io.ReadCloser, model string) (io.ReadCloser, error) {
-	replayed, event, problem := peekNativeForkPrelude(body)
+func verifyNativeCandidateStart(body io.ReadCloser, model string) (io.ReadCloser, error) {
+	replayed, event, problem := peekNativePrelude(body)
 	if problem != "" {
-		return nil, forkError("generation_unconfirmed", "Candidate "+problem)
+		return nil, recoveryError("generation_unconfirmed", "Candidate "+problem)
 	}
 	if failure := nativeOpeningQuota(event); failure != nil {
 		return nil, failure
@@ -170,21 +170,21 @@ func verifyNativeForkStart(body io.ReadCloser, model string) (io.ReadCloser, err
 		return nil, nativeStreamError(event.Error.Type)
 	case "message_start":
 		if event.Message.UUID == "" || event.Message.Model != "" && CanonicalModel(event.Message.Model) != CanonicalModel(model) {
-			return nil, forkError("generation_unconfirmed", "Candidate model or assistant identity did not match")
+			return nil, recoveryError("generation_unconfirmed", "Candidate model or assistant identity did not match")
 		}
 		return replayed, nil
 	default:
-		return nil, forkError("generation_unconfirmed", "Candidate emitted output before identifying the new generation")
+		return nil, recoveryError("generation_unconfirmed", "Candidate emitted output before identifying the new generation")
 	}
 }
 
-type nativeForkReplayBody struct {
+type nativeSourceReplayBody struct {
 	io.Reader
 	closer io.Closer
 }
 
-func (b *nativeForkReplayBody) Close() error { return b.closer.Close() }
+func (b *nativeSourceReplayBody) Close() error { return b.closer.Close() }
 
-type nativeForkReadFailure struct{ cause error }
+type nativeSourceReadFailure struct{ cause error }
 
-func (r nativeForkReadFailure) Read([]byte) (int, error) { return 0, r.cause }
+func (r nativeSourceReadFailure) Read([]byte) (int, error) { return 0, r.cause }

@@ -32,11 +32,11 @@ type claudeNativeBackend struct {
 	toolSettings     map[string]any
 	completionID     string
 	omittedTools     []string
-	copiedToolIDs    map[string]struct{}
 	webGeneration    repository.NativeWebGeneration
 	instructionsSent bool
 	lastSystem       string
 	toolNoteSent     bool
+	receiptImages    map[string]string
 	promptState      *repository.NativePromptState
 }
 
@@ -143,7 +143,13 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent) {
 		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent}
 	}
-	return &repository.NativeContinuation{ConversationID: b.conversation, OrganizationID: b.client.orgUUID, EnabledSettings: enabled, PromptState: b.promptState}
+	state := b.promptState
+	if len(b.receiptImages) > 0 && state != nil {
+		copy := *state
+		copy.ReceiptImages = maps.Clone(b.receiptImages)
+		state = &copy
+	}
+	return &repository.NativeContinuation{ConversationID: b.conversation, OrganizationID: b.client.orgUUID, EnabledSettings: enabled, PromptState: state}
 }
 
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
@@ -455,6 +461,9 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 		}
 		backend.conversation = saved.ConversationID
 		backend.promptState = saved.PromptState
+		if saved.PromptState != nil {
+			backend.receiptImages = maps.Clone(saved.PromptState.ReceiptImages)
+		}
 		backend.toolSettings = make(map[string]any, len(saved.EnabledSettings))
 		for _, name := range saved.EnabledSettings {
 			backend.toolSettings[name] = true

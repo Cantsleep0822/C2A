@@ -38,9 +38,8 @@ type nativeReceiptDelivery struct {
 
 type nativeRecoveryReceipt struct {
 	NativeResult
-	Source    nativeReceiptDelivery  `json:"source_delivery"`
-	Candidate *nativeReceiptDelivery `json:"candidate_delivery,omitempty"`
-	ToolCall  *NativeBlock           `json:"tool_call,omitempty"`
+	Source   nativeReceiptDelivery `json:"source_delivery"`
+	ToolCall *NativeBlock          `json:"tool_call,omitempty"`
 }
 
 // Keep only the current completion's real receipts. Never regenerate a tool
@@ -77,15 +76,9 @@ func (s *nativeSession) keepReceipt(result NativeResult, delivery string, call N
 	s.receiptBytes += size
 }
 
-func (s *nativeSession) keepCandidateReceipt(id string, delivery *nativeReceiptDelivery) {
-	if last := len(s.receipts) - 1; last >= 0 && s.receipts[last].ID == id {
-		s.receipts[last].Candidate = delivery
-	}
-}
-
 func (m *NativeManager) submitNativeReceipt(ctx context.Context, s *nativeSession, result NativeResult, call NativeBlock) error {
 	err := s.backend.Submit(ctx, result)
-	if m.forkBackend != nil && m.forkPolicy.enabled {
+	if m.recoveryPolicy.enabled {
 		delivery := nativeReceiptUnconfirmed
 		if err == nil {
 			delivery = nativeReceiptAccepted
@@ -138,7 +131,7 @@ func nativeReceiptSize(v any, depth int) int {
 }
 
 func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, cause *NativeError, blocks ...NativeBlock) {
-	if m.forkBackend == nil || !m.forkPolicy.enabled {
+	if !m.recoveryPolicy.enabled {
 		return
 	}
 	preserveNativeSource(s.backend)
@@ -169,9 +162,6 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 	}
 	if !cause.QuotaRetryAt.IsZero() {
 		evidence["quota_retry_at"] = cause.QuotaRetryAt.UTC().Format(time.RFC3339)
-	}
-	if cause.candidateReceipt != nil {
-		evidence["candidate_tool_result"] = cause.candidateReceipt
 	}
 	// Version 2 keeps binary media once, with references in both the immutable
 	// request and receipts. This avoids base64-encoding the entire JSON again.
@@ -214,7 +204,7 @@ func (m *NativeManager) retainQuotaRecovery(s *nativeSession, sessionID string, 
 // Expiry is also called by unrelated successful requests. Snapshot references
 // under the session lock and perform failure-only persistence off that path.
 func (m *NativeManager) queueQuotaRecovery(s *nativeSession, cause *NativeError) {
-	if m.forkBackend == nil || !m.forkPolicy.enabled {
+	if !m.recoveryPolicy.enabled {
 		return
 	}
 	preserveNativeSource(s.backend)

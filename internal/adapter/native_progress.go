@@ -59,7 +59,7 @@ func trackNativeStream(requestID, endpoint, model string, started time.Time) *na
 }
 
 func (p *nativeStreamProgress) observe(e service.NativeEvent) {
-	if e.Type != "handoff_progress" && e.Type != "thinking_progress" && ((e.Type != "start" && e.Type != "stop") || e.Block.Type != "thinking" || e.Block.WebInternal) {
+	if e.Type != "handoff_progress" && e.Type != "handoff_summary" && e.Type != "verified_summary" && e.Type != "thinking_progress" && ((e.Type != "start" && e.Type != "stop") || e.Block.Type != "thinking" || e.Block.WebInternal) {
 		return
 	}
 	now := time.Now()
@@ -73,28 +73,61 @@ func (p *nativeStreamProgress) observe(e service.NativeEvent) {
 		if p.handoff != e.Handoff {
 			p.handoffStageSince = now
 		}
+		if e.Handoff.Attempt != p.handoff.Attempt || e.Handoff.Stage == "opening" {
+			// An interrupted source block no longer consumes thinking time while
+			// the candidate connects or reads historical tool results.
+			if !p.thinkingSince.IsZero() {
+				p.thinkingElapsed += now.Sub(p.thinkingSince)
+				p.thinkingSince = time.Time{}
+				clear(p.thinkingBlocks)
+			}
+			p.latestSummary = ""
+		}
 		p.handoff = e.Handoff
+		// Use a separate index for the candidate. A source block may still
+		// be open when the source stream is interrupted.
+		if e.Handoff.Stage == "candidate_thinking" {
+			p.startThinking(-1, now)
+		} else {
+			p.stopThinking(-1, now)
+		}
+	case "handoff_summary":
+		if e.Handoff.Attempt == p.handoff.Attempt && p.handoff.Stage == "candidate_thinking" {
+			p.updateSummary(e.Progress, now)
+		}
+	case "verified_summary":
+		if !e.Previewed {
+			p.updateSummary(e.Progress, now)
+		}
 	case "start":
-		if p.thinkingBlocks == nil {
-			p.thinkingBlocks = make(map[int]struct{})
-		}
-		if len(p.thinkingBlocks) == 0 {
-			p.thinkingSince = now
-		}
-		p.thinkingBlocks[e.Index] = struct{}{}
+		p.startThinking(e.Index, now)
 		if e.Block.Thinking == "" {
 			p.updateSummary(e.Block.ReasoningText(), now)
 		}
 	case "stop":
-		delete(p.thinkingBlocks, e.Index)
-		if len(p.thinkingBlocks) == 0 && !p.thinkingSince.IsZero() {
-			p.thinkingElapsed += now.Sub(p.thinkingSince)
-			p.thinkingSince = time.Time{}
-		}
+		p.stopThinking(e.Index, now)
 	case "thinking_progress":
 		if _, active := p.thinkingBlocks[e.Index]; active {
 			p.updateSummary(e.Progress, now)
 		}
+	}
+}
+
+func (p *nativeStreamProgress) startThinking(index int, now time.Time) {
+	if p.thinkingBlocks == nil {
+		p.thinkingBlocks = make(map[int]struct{})
+	}
+	if len(p.thinkingBlocks) == 0 {
+		p.thinkingSince = now
+	}
+	p.thinkingBlocks[index] = struct{}{}
+}
+
+func (p *nativeStreamProgress) stopThinking(index int, now time.Time) {
+	delete(p.thinkingBlocks, index)
+	if len(p.thinkingBlocks) == 0 && !p.thinkingSince.IsZero() {
+		p.thinkingElapsed += now.Sub(p.thinkingSince)
+		p.thinkingSince = time.Time{}
 	}
 }
 

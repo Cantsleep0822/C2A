@@ -73,6 +73,7 @@ type NativeBlock struct {
 	Freeform     bool                       `json:"-"`
 	InternalName string                     `json:"-"`
 	WebInternal  bool                       `json:"-"`
+	previewCount int                        // Local display bookkeeping, never unmarshaled or sent upstream.
 	ToolBlocked  bool                       `json:"-"`
 }
 
@@ -144,18 +145,20 @@ func (b NativeBlock) Field(key string) any {
 
 // NativeEvent is independent of the public API's streaming syntax.
 type NativeEvent struct {
-	SessionID        string
-	Account          string
-	ConversationID   string
-	ContinuationMode string
-	OmittedTools     []string
-	Type             string
-	Index            int
-	Block            NativeBlock
-	Delta            map[string]any
-	Progress         string // Public website summary, separate from signed thinking.
-	Metadata         map[string]json.RawMessage
-	Handoff          NativeHandoffProgress
+	SessionID           string
+	Account             string
+	ConversationID      string
+	ContinuationMode    string
+	OmittedTools        []string
+	Type                string
+	Index               int
+	Block               NativeBlock
+	Delta               map[string]any
+	Progress            string // Public website summary, separate from signed thinking.
+	Metadata            map[string]json.RawMessage
+	Handoff             NativeHandoffProgress
+	WaitForVerification bool
+	Previewed           bool
 }
 
 type NativeHandoffProgress struct {
@@ -258,7 +261,6 @@ type NativeError struct {
 	previousTurn          *NativeTurn
 	quotaHints            []repository.AccountRateLimit
 	quotaUsage            *repository.AccountUsage
-	candidateReceipt      *nativeReceiptDelivery
 }
 
 func (e *NativeError) Error() string { return e.Message }

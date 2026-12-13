@@ -36,6 +36,7 @@ type nativeQuotaContextReader struct {
 	read            bool
 	answerStart     int
 	progress        func(string)
+	summary         func(string)
 	observe         NativeObserver
 	attempt         int
 	receiptAccepted bool
@@ -77,6 +78,8 @@ func (t *nativeQuotaContextReader) observeBlock(block NativeBlock) {
 		if !t.sawThinking {
 			t.sawThinking = true
 			t.report("candidate_thinking")
+		} else if t.progress != nil {
+			t.progress("candidate_thinking")
 		}
 	case "text", "tool_use":
 		if !t.sawOutput {
@@ -165,9 +168,6 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 	conversation := s.conversationID()
 	for index, r := range s.receipts {
 		delivery := r.Source
-		if r.Candidate != nil {
-			delivery = *r.Candidate
-		}
 		if r.ToolCall == nil {
 			return nil, nil, "recovery_tool_call_unavailable"
 		}
@@ -306,11 +306,11 @@ func (s *nativeSession) acceptsQuotaContextTool(block NativeBlock) bool {
 }
 
 func quotaContextToolHistory(s *nativeSession) nativePendingToolHistory {
-	history := s.pendingForkTools
+	history := s.toolHistory
 	history.actions, history.enforced = maps.Clone(history.actions), false
 	for _, receipt := range s.receipts {
 		if receipt.ToolCall != nil {
-			_ = s.admitToolAction(&history, *receipt.ToolCall, false)
+			_ = s.admitToolAction(&history, *receipt.ToolCall)
 		}
 	}
 	history.enforced, history.clientConfirmed = true, false
@@ -325,7 +325,7 @@ func blockQuotaContext(cause *NativeError, observe NativeObserver, reason string
 
 func (m *NativeManager) quotaContextBlockReason(ctx context.Context, s *nativeSession, cause *NativeError) string {
 	switch {
-	case !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery:
+	case !m.recoveryPolicy.enabled || !m.recoveryPolicy.contextRecovery:
 		return "recovery_disabled"
 	case ctx.Err() != nil:
 		return "request_cancelled"
@@ -422,7 +422,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			}
 		}
 	}()
-	listCtx, stopList := context.WithTimeout(ctx, m.forkPolicy.budget)
+	listCtx, stopList := context.WithTimeout(ctx, m.recoveryPolicy.budget)
 	accounts, err := m.accounts(listCtx)
 	stopList()
 	if err != nil {
@@ -442,7 +442,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 	textPages := (len(evidence) + nativeRecoveryPageBytes - 1) / nativeRecoveryPageBytes
 	compact := textPages > 1 && len(media.blocks)/2 < textPages
 	pages := nativeRecoveryPages(evidence, media.blocks, !compact)
-	limit := m.forkPolicy.attempts
+	limit := m.recoveryPolicy.attempts
 	for attempts < limit && ctx.Err() == nil {
 		select {
 		case <-m.stop:
@@ -486,6 +486,11 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		}
 		if emit != nil {
 			attemptNumber := attempts
+			reader.summary = func(text string) {
+				emit(NativeEvent{Type: "handoff_summary", SessionID: s.id, Progress: text,
+					Handoff:             NativeHandoffProgress{Stage: "candidate_thinking", Attempt: attemptNumber},
+					WaitForVerification: anchor != "" || len(original.unfinishedOutput) != 0})
+			}
 			reader.progress = func(stage string) {
 				emit(NativeEvent{Type: "handoff_progress", SessionID: s.id, ContinuationMode: NativeQuotaContextMode,
 					Handoff: NativeHandoffProgress{Stage: stage, Attempt: attemptNumber}})
@@ -496,16 +501,9 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		candidate.quotaContextActive, candidate.quotaContextReader = true, reader
 		candidate.system, candidate.tools, candidate.freeform = s.system, tools, s.freeform
 		candidate.managed = map[string]ManagedNativeTool{nativeQuotaContextTool: reader}
-		candidate.pendingForkTools = history
-		candidate.pendingForkTools.actions = maps.Clone(history.actions)
+		candidate.toolHistory = history
+		candidate.toolHistory.actions = maps.Clone(history.actions)
 		candidate.contextToolIDs = maps.Clone(s.contextToolIDs)
-		copied := nativeCopiedToolIDs(s.backend)
-		if len(copied) != 0 {
-			if candidate.contextToolIDs == nil {
-				candidate.contextToolIDs = make(map[string]struct{}, len(copied))
-			}
-			maps.Copy(candidate.contextToolIDs, copied)
-		}
 		request := NativeRequest{Owner: s.owner, Model: s.model,
 			System: joinNativeText(s.system, nativeQuotaContextInstruction+"\n\n"+nativeRecoveryResumeNote),
 			Text:   nativeQuotaContextPrompt, Tools: tools,
@@ -556,7 +554,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			// A candidate reading only gateway evidence cannot have executed
 			// caller tools. Allow another eligible account on a definite quota
 			// stop, without extending retries for other failures.
-			if attempts == limit && attempts < m.forkPolicy.quotaAttempts && len(eligible) > 0 &&
+			if attempts == limit && attempts < m.recoveryPolicy.quotaAttempts && len(eligible) > 0 &&
 				(failure.IsUpstreamQuota() || failure.Code == "native_account_rate_limited") &&
 				!reader.sawOutput && !failure.NoRetry && len(candidate.pending) == 0 && len(candidate.webCalls) == 0 {
 				limit++
@@ -580,7 +578,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 }
 
 func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *nativeSession, r NativeRequest, reader *nativeQuotaContextReader, anchor string) (NativeTurn, error) {
-	probe, stopProbe := context.WithTimeout(ctx, m.forkPolicy.budget)
+	probe, stopProbe := context.WithTimeout(ctx, m.recoveryPolicy.budget)
 	defer stopProbe()
 	backend, err := m.backend(probe, s.account, s.model, r.Thinking.Explicit)
 	s.backend = backend
@@ -618,12 +616,49 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	return turn, nil
 }
 
-// Only publish new answer text and validated client calls. Private reader
-// output, hidden thinking and any required overlap stay out of the response.
+// Copy only the public strings. Neither provider-private metadata nor raw
+// thinking/signatures from another generation belong in the recovered turn.
+func publicSummaries(block NativeBlock) []string {
+	if block.Type != "thinking" || block.WebInternal || len(block.Extra["summaries"]) == 0 {
+		return nil
+	}
+	var values []any
+	if json.Unmarshal(block.Extra["summaries"], &values) != nil {
+		return nil
+	}
+	var texts []string
+	for _, value := range values {
+		if text := summaryText(value); strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+	}
+	return texts
+}
+
+// The last receipt must have been acknowledged before the block started.
+// Reader calls, page boundaries and hidden deltas never reach this path.
+func (t *nativeQuotaContextReader) preview(index int, b *NativeBlock, text string) {
+	if t == nil || t.summary == nil || !t.receiptAccepted || index < t.answerStart ||
+		b.Type != "thinking" || b.WebInternal || strings.TrimSpace(text) == "" {
+		return
+	}
+	t.summary(text)
+	b.previewCount++
+}
+
+// Summary blocks cannot satisfy either the overlap or the usable-answer check.
 func nativeContinuationAnswer(blocks []NativeBlock, anchor string) ([]NativeBlock, error) {
 	var answers []NativeBlock
 	for _, block := range blocks {
 		if block.WebInternal {
+			continue
+		}
+		if block.Type == "thinking" {
+			if texts := publicSummaries(block); len(texts) > 0 {
+				public := NativeBlock{Type: "thinking", previewCount: min(block.previewCount, len(texts))}
+				public.Set("summaries", texts)
+				answers = append(answers, public)
+			}
 			continue
 		}
 		if block.Type == "tool_use" {
@@ -667,6 +702,15 @@ func emitNativeQuotaContext(turn, original NativeTurn, emit func(NativeEvent)) {
 	}
 	for index := len(original.Blocks); index < len(turn.Blocks); index++ {
 		block := turn.Blocks[index]
+		if block.Type == "thinking" {
+			// The adapter can commit verified summaries without re-sending any
+			// previews. Late display updates are included only at this point.
+			for i, text := range publicSummaries(block) {
+				emit(NativeEvent{Type: "verified_summary", Index: index, Progress: text, Previewed: i < block.previewCount})
+			}
+			emit(NativeEvent{Type: "summary_end", Index: index})
+			continue
+		}
 		if block.Type == "tool_use" {
 			emitNativeToolInput(emit, index, block)
 			emit(NativeEvent{Type: "stop", Index: index, Block: block})

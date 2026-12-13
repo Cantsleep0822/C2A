@@ -30,16 +30,16 @@ func (m *NativeManager) openNativeCandidate(probe context.Context, s *nativeSess
 	}
 	if body == nil {
 		unlink()
-		return forkError("generation_unconfirmed", "Candidate did not return a generation stream")
+		return recoveryError("generation_unconfirmed", "Candidate did not return a generation stream")
 	}
-	verified, err := verifyNativeForkStart(body, s.model)
+	verified, err := verifyNativeCandidateStart(body, s.model)
 	unlink()
 	if err != nil {
 		return err
 	}
 	s.stream = verified
 	if probe.Err() != nil || streamCtx.Err() != nil {
-		return forkError("generation_unconfirmed", "Candidate did not open a confirmed generation")
+		return recoveryError("generation_unconfirmed", "Candidate did not open a confirmed generation")
 	}
 	s.opening = false
 	done := make(chan struct{})
@@ -70,14 +70,10 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.stream, s.events, s.generationStarted = candidate.stream, candidate.events, candidate.generationStarted
 	s.pending, s.pendingCalls, s.closedBlocks = candidate.pending, candidate.pendingCalls, candidate.closedBlocks
 	s.metadata, s.serverCalls, s.serverPending, s.webCalls = candidate.metadata, candidate.serverCalls, candidate.serverPending, candidate.webCalls
-	if !candidate.quotaContextActive {
-		// A native branch starts a new completion with its own observations.
-		s.webHistory = candidate.webHistory
-	}
 	// Evidence candidates can use only client tools. Keep the original web
 	// records alongside the original receipts, without transferring a sandbox.
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending
-	s.pendingForkTools, s.quotaContextActive = candidate.pendingForkTools, candidate.quotaContextActive
+	s.toolHistory, s.quotaContextActive = candidate.toolHistory, candidate.quotaContextActive
 	s.contextToolIDs = candidate.contextToolIDs
 	s.toolCorrections = max(s.toolCorrections, candidate.toolCorrections)
 	if candidate.lastClientCall != "" {
@@ -86,7 +82,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	if candidate.lastServerCall != "" {
 		s.lastServerCall = candidate.lastServerCall
 	}
-	s.forkHeld, s.opening, s.restored, s.quotaFailure = false, false, false, nil
+	s.protectCheckpoint, s.opening, s.restored, s.quotaFailure = false, false, false, nil
 	s.closedPending = false
 	s.last = time.Now()
 	if old != nil {

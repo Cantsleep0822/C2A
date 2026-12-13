@@ -14,7 +14,7 @@ const nativePendingQuiesceAfter = 5 * time.Minute
 
 // Called with s.mu held. Network cleanup must not block pool/status requests.
 func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
-	if !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery || s.closed || s.closedPending ||
+	if !m.recoveryPolicy.enabled || !m.recoveryPolicy.contextRecovery || s.closed || s.closedPending ||
 		s.pendingStopInFlight || s.events == nil || len(s.pending) != 1 || now.Sub(s.last) < nativePendingQuiesceAfter {
 		return
 	}

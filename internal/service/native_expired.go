@@ -5,27 +5,28 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strings"
 	"time"
 
 	"claude2api/internal/repository"
 )
 
 type nativeSnapshotReader interface {
-	forkSnapshot(context.Context) (*nativeForkSnapshot, error)
+	sourceSnapshot(context.Context) (*nativeSourceSnapshot, error)
 }
 
-func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeForkSnapshot, error) {
+func readNativeRecoverySnapshot(ctx context.Context, s *nativeSession) (*nativeSourceSnapshot, error) {
 	return s.recoverySnapshot(ctx, false)
 }
 
-func (s *nativeSession) recoverySnapshot(ctx context.Context, waitingForStop bool) (*nativeForkSnapshot, error) {
+func (s *nativeSession) recoverySnapshot(ctx context.Context, waitingForStop bool) (*nativeSourceSnapshot, error) {
 	reader, ok := s.backend.(nativeSnapshotReader)
 	if !ok || !s.parentKnown {
 		return nil, errors.New("source_snapshot_unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	snapshot, err := reader.forkSnapshot(ctx)
+	snapshot, err := reader.sourceSnapshot(ctx)
 	if err != nil || ctx.Err() != nil || snapshot == nil || snapshot.ID != s.conversationID() {
 		return nil, errors.New("source_snapshot_unavailable")
 	}
@@ -99,11 +100,11 @@ func nativeClientToolTimedOut(call, result NativeBlock) bool {
 // never crossed this gateway. Stopping the completion can leave its last such
 // call unanswered. No real result, first-party action or final answer is safe
 // to discard. The caller's actual receipt remains the only executed result.
-func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call NativeBlock) ([]NativeBlock, string) {
+func (s *nativeSession) verifyToolTimeout(snapshot *nativeSourceSnapshot, call NativeBlock) ([]NativeBlock, string) {
 	if snapshot == nil || call.ID == "" || !s.pending[call.ID] {
 		return nil, "tool_timeout_unverified"
 	}
-	branch, err := nativeForkBranch(snapshot, s.parent)
+	branch, err := nativeSourceBranch(snapshot, s.parent)
 	if err != nil {
 		// The conversation read can still expose only the human message
 		// while the assistant is streaming. Distinguish that from a broken
@@ -197,7 +198,7 @@ func (s *nativeSession) verifyToolTimeout(snapshot *nativeForkSnapshot, call Nat
 	return content[start:], ""
 }
 
-func nativeSnapshotHasMessage(snapshot *nativeForkSnapshot, id string) bool {
+func nativeSnapshotHasMessage(snapshot *nativeSourceSnapshot, id string) bool {
 	for _, raw := range snapshot.Messages {
 		var message struct {
 			ID string `json:"uuid"`
@@ -210,7 +211,7 @@ func nativeSnapshotHasMessage(snapshot *nativeForkSnapshot, id string) bool {
 }
 
 func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativeSession, r NativeRequest, original NativeTurn, failure *NativeError, emit func(NativeEvent)) (NativeTurn, error) {
-	if !m.forkPolicy.enabled || !m.forkPolicy.contextRecovery || r.CloseAfterTurn || len(r.Results) != 1 || len(s.pending) != 1 {
+	if !m.recoveryPolicy.enabled || !m.recoveryPolicy.contextRecovery || r.CloseAfterTurn || len(r.Results) != 1 || len(s.pending) != 1 {
 		return original, failure
 	}
 	id := r.Results[0].ID
@@ -258,7 +259,7 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 		return original, failure
 	}
 	last := len(s.receipts) - 1
-	if last < 0 || s.receipts[last].ID != id || (s.receipts[last].Source.Delivery != nativeReceiptUnconfirmed && s.receipts[last].Source.Delivery != nativeReceiptNotSubmitted) || s.receipts[last].Candidate != nil {
+	if last < 0 || s.receipts[last].ID != id || (s.receipts[last].Source.Delivery != nativeReceiptUnconfirmed && s.receipts[last].Source.Delivery != nativeReceiptNotSubmitted) {
 		blockQuotaContext(failure, r.Observe, "receipt_delivery_unconfirmed")
 		return original, failure
 	}
@@ -296,7 +297,7 @@ func (m *NativeManager) recoverExpiredNativeResult(ctx context.Context, s *nativ
 // verifiably expired on the selected branch. Never resend the stop or receipt.
 func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock) ([]NativeBlock, string) {
 	var tail []NativeBlock
-	reason := s.waitForStoppedSnapshot(ctx, func(_ context.Context, snapshot *nativeForkSnapshot) (string, bool) {
+	reason := s.waitForStoppedSnapshot(ctx, func(_ context.Context, snapshot *nativeSourceSnapshot) (string, bool) {
 		var why string
 		tail, why = s.verifyToolTimeout(snapshot, call)
 		return why, why == nativeTimeoutSourceActive || why == nativeTimeoutSourceUnstored
@@ -307,7 +308,7 @@ func (s *nativeSession) confirmStoppedTool(ctx context.Context, call NativeBlock
 // A scoped stop can be acknowledged before the assistant is published.
 // Only the verifier can identify a pending state. Never repeat the stop,
 // the receipt, or a generation while waiting for the terminal snapshot.
-func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(context.Context, *nativeForkSnapshot) (string, bool)) string {
+func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(context.Context, *nativeSourceSnapshot) (string, bool)) string {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	delays := [...]time.Duration{150, 300, 600, 1200, 2400, 2000}
@@ -334,8 +335,8 @@ func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(
 	}
 }
 
-// Completed main sessions can use verified history when cross-account native
-// copying is denied. A caller's transcript alone is not proof of that history.
+// Only the source snapshot can establish the completed history. The caller's
+// transcript supplies media only when it matches a recorded fingerprint.
 func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeSession, saved *repository.NativeContinuation, r NativeRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -353,13 +354,17 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	if snapshot.Upgraded || nativeHasContainer(snapshot.Project) && string(snapshot.Project) != `""` {
 		return errors.New("source_state_not_portable")
 	}
-	branch, err := nativeForkBranch(snapshot, s.parent)
+	branch, err := nativeSourceBranch(snapshot, s.parent)
 	if err != nil {
 		return errors.New("source_history_incomplete")
 	}
 	var stop string
 	_ = json.Unmarshal(branch[len(branch)-1].Fields["stop_reason"], &stop)
-	if stop != "end_turn" && stop != "stop_sequence" {
+	// tool_use_limit is a terminal response, not an outstanding tool call.
+	// Accept a distinct follow-up only for a complete, closed transcript
+	// with actual text after the last matched result. Never extend the turn.
+	toolLimit := stop == "tool_use_limit"
+	if !toolLimit && stop != "end_turn" && stop != "stop_sequence" {
 		return errors.New("source_turn_not_complete")
 	}
 	var history []json.RawMessage
@@ -368,6 +373,10 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	checker := &nativeSession{system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
 	reader, _ := s.backend.(nativeRecoveryImageReader)
 	media := &nativeSourceMedia{reader: reader, ingress: r.OriginalRequest}
+	if saved != nil && saved.PromptState != nil && saved.Account == s.account && saved.Owner == s.owner &&
+		saved.SessionID == s.id && saved.ConversationID == snapshot.ID && saved.ParentID == s.parent {
+		media.receiptImages = saved.PromptState.ReceiptImages
+	}
 	webHistory := nativeWebToolHistory{}
 	webCalls := map[string]bool{}
 	var pages nativeRecoveryPageHistory
@@ -388,6 +397,16 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 		if json.Unmarshal(message.Fields["content"], &blocks) != nil {
 			return errors.New("source_history_incomplete")
 		}
+		if index == len(branch)-1 {
+			var truncated bool
+			raw := message.Fields["truncated"]
+			if role != "assistant" || (len(raw) > 0 && (json.Unmarshal(raw, &truncated) != nil || truncated)) {
+				return errors.New("source_history_incomplete")
+			}
+			if toolLimit && (r.Continue || len(r.Results) != 0 || strings.TrimSpace(r.Text) == "" || !closedToolLimit(blocks)) {
+				return errors.New("source_tool_use_limit")
+			}
+		}
 		if index == 0 && role == "human" && len(blocks) == 1 && nativeRecoveryOpener(blocks[0]) {
 			recoveryBranch = true
 			continue
@@ -404,7 +423,7 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 			case "tool_use":
 				web := block.Field("tool_origin") == "first_party"
 				pageRead := recoveryBranch && index == 1 && !pages.complete() && !web && block.Name == nativeQuotaContextTool
-				if role != "assistant" || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
+				if role != "assistant" || nativeWebIncomplete(*block) || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
 					return errors.New("source_state_not_portable")
 				}
 				if recoveryBranch && !pages.complete() && (!pageRead || len(pending) != 0) {
@@ -418,11 +437,11 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 					// Recovery pages and paired web records have their own evidence fields.
 					continue
 				}
-				_ = checker.admitToolAction(&actions, *block, false)
+				_ = checker.admitToolAction(&actions, *block)
 			case "tool_result":
 				id, _ := block.Field("tool_use_id").(string)
 				call, exists := pending[id]
-				if !exists || role != "assistant" {
+				if !exists || role != "assistant" || (block.Name != "" && block.Name != call.Name) || nativeWebIncomplete(*block) {
 					return errors.New("source_history_incomplete")
 				}
 				delete(pending, id)
@@ -482,11 +501,34 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	}
 	s.recoveryHistory, s.recoveryTask = history, m.recoveryTask(r)
 	s.webHistory, s.webCalls = webHistory, webCalls
-	s.pendingForkTools = actions
+	s.toolHistory = actions
 	s.contextToolIDs = maps.Clone(s.contextToolIDs)
 	if s.contextToolIDs == nil {
 		s.contextToolIDs = map[string]struct{}{}
 	}
 	maps.Copy(s.contextToolIDs, seen)
 	return nil
+}
+
+func closedToolLimit(blocks []NativeBlock) bool {
+	var sawReceipt, finalText bool
+	for _, block := range blocks {
+		switch block.Type {
+		case "tool_use", "tool_result":
+			if nativeWebIncomplete(block) {
+				return false
+			}
+			sawReceipt, finalText = block.Type == "tool_result", false
+		case "text":
+			if nativeWebIncomplete(block) {
+				return false
+			}
+			if strings.TrimSpace(block.Text) != "" {
+				finalText = true
+			}
+		}
+	}
+	// The caller subsequently checks every call/result pair, including
+	// native IDs and all existing restrictions on web sandbox state.
+	return sawReceipt && finalText
 }
