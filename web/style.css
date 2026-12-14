@@ -543,7 +543,7 @@ button.model-pill:hover {
   font-size: 13px;
 }
 .account-batch strong, #account-select-filtered { color: #9b4229; }
-.batch-actions { margin-left: auto; display: flex; gap: 8px; }
+.batch-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 .batch-actions .btn { background: var(--bg); }
 .batch-actions .btn:hover:not(:disabled) { background: var(--hover); }
 .account-table .empty, .log-table .empty { padding: 36px 12px; white-space: normal; }

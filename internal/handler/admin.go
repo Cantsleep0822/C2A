@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"claude2api/internal/config"
 	"claude2api/internal/repository"
@@ -33,6 +34,45 @@ func AdminAccounts(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"accounts": public, "native": capacity, "web_revision": web.Revision})
+}
+
+// AdminExportAccounts 导出所选账号的 sessionKey，每行一个。
+func AdminExportAccounts(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	var body struct {
+		IDs []uint `json:"ids" binding:"required,min=1,unique,dive,gt=0"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择要导出的账号"})
+		return
+	}
+	accounts, err := repository.LoadAccountsContext(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "账号数据库读取失败或超时，请检查 Turso 连接"})
+		return
+	}
+	selected := make(map[uint]struct{}, len(body.IDs))
+	for _, id := range body.IDs {
+		selected[id] = struct{}{}
+	}
+	keys := make([]string, 0, len(body.IDs))
+	for i := range accounts {
+		if _, ok := selected[accounts[i].ID]; !ok {
+			continue
+		}
+		key := strings.TrimSpace(service.SessionKey(&accounts[i]))
+		if key != "" && !strings.ContainsFunc(key, unicode.IsSpace) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "所选账号没有可导出的 sessionKey"})
+		return
+	}
+	c.Header("Content-Disposition", `attachment; filename="claude2api-session-keys.txt"`)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-Exported-Count", strconv.Itoa(len(keys)))
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(strings.Join(keys, "\n")+"\n"))
 }
 
 // AdminImportAccounts 批量导入账号。

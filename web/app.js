@@ -229,6 +229,7 @@ function initAdmin(initialPage = "overview", currentRole = "admin") {
 const selectedAccounts = new Set();
 let ACCOUNTS = [];
 let changingAccounts = false;
+let exportingAccounts = false;
 let detailAccount = "";
 let detailRequest = 0;
 
@@ -258,14 +259,16 @@ const CONFIG_DEFAULTS = {
   remove_invalid_account: false,
 };
 
-async function api(path, method = "GET", body = null, stream = false) {
+async function api(path, method = "GET", body = null, stream = false, signal) {
   const opt = { method, headers: {} };
   if (authToken) opt.headers.Authorization = "Bearer " + authToken;
   if (body) {
     opt.headers["Content-Type"] = "application/json";
     opt.body = JSON.stringify(body);
   }
-  const result = stream ? { response: await fetch(path, opt) } : await requestJSON(path, opt, method === "POST" ? 60000 : 30000);
+  const result = stream
+    ? { response: await fetch(path, { ...opt, cache: "no-store", signal }) }
+    : await requestJSON(path, opt, method === "POST" ? 60000 : 30000);
   const res = result.response;
   if (res.status === 401) {
     clearAuth();
@@ -441,6 +444,7 @@ function updateAccountSelection(rows = filteredAccounts()) {
   const selectAll = $("#account-select-filtered");
   selectAll.classList.toggle("hidden", rows.length <= selected.length);
   selectAll.textContent = `选择全部 ${rows.length} 个匹配账号`;
+  $("#account-export").disabled = changingAccounts || exportingAccounts || !selected.length;
   $("#account-disable").disabled = changingAccounts || selected.length === disabled;
   $("#account-restore").disabled = changingAccounts || !disabled;
   $("#account-delete").disabled = changingAccounts || !selected.length;
@@ -645,6 +649,47 @@ async function importAccounts() {
   } finally {
     btn.disabled = false;
     btn.textContent = "开始导入";
+  }
+}
+
+async function exportAccounts() {
+  const button = $("#account-export");
+  if (button.disabled) return;
+  const ids = selectedRows().map(a => a.id);
+  if (!ids.length) return;
+  if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) {
+    return showMsg("账号信息不完整，请刷新页面后重试", "err");
+  }
+
+  exportingAccounts = true;
+  button.disabled = true;
+  button.textContent = "导出中…";
+  try {
+    const response = await api("/api/accounts/export", "POST", { ids }, true, AbortSignal.timeout(60000));
+    const count = Number(response.headers.get("X-Exported-Count"));
+    if (!Number.isSafeInteger(count) || count < 1 || count > ids.length) {
+      throw new Error("服务返回了无效的导出文件，请稍后重试");
+    }
+
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "claude2api-session-keys.txt";
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    const skipped = ids.length - count;
+    showMsg(`已导出 ${count} 个账号${skipped ? `，跳过 ${skipped} 个没有可导出 sessionKey 或已不存在的账号` : ""}`, "ok");
+  } catch (e) {
+    const message = e.name === "TimeoutError" || e.name === "AbortError" ? "请求超时，请稍后重试" : e.message;
+    showMsg("导出失败：" + message, "err");
+  } finally {
+    exportingAccounts = false;
+    button.textContent = "导出";
+    updateAccountSelection();
   }
 }
 
@@ -2185,6 +2230,7 @@ $("#import-mask").addEventListener("click", (e) => {
   if (e.target === $("#import-mask")) $("#import-mask").classList.add("hidden");
 });
 $("#btn-del-expired").addEventListener("click", () => changeAccounts("delete_expired", ACCOUNTS));
+$("#account-export").addEventListener("click", exportAccounts);
 for (const action of ["disable", "restore", "delete"]) {
   $("#account-" + action).addEventListener("click", () => changeAccounts(action));
 }

@@ -60,6 +60,7 @@ func NewMainEngine() *gin.Engine {
 
 	admin.GET("/accounts", handler.AdminAccounts)
 	admin.POST("/accounts/batch", handler.AdminChangeAccounts)
+	admin.POST("/accounts/export", handler.AdminExportAccounts)
 	admin.POST("/accounts/import", handler.AdminImportAccounts)
 	admin.POST("/accounts/refresh", handler.AdminRefreshAccount)
 	admin.GET("/config", handler.AdminGetConfig)
