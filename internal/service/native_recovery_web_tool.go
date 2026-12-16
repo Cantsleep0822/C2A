@@ -32,12 +32,15 @@ func (s *nativeSession) wrongWorkspace(block NativeBlock) bool {
 	}
 	// Older streams can omit tool_origin. These names are routed to the
 	// web sandbox below unless the caller explicitly registered them.
-	if !IsClaudeCodeInstructions(s.system) ||
-		len(s.managed) != 0 || nativeHasContainer(s.metadata["container"]) {
+	return len(s.managed) == 0 && !nativeHasContainer(s.metadata["container"]) && localCLIWorkspace(s.system, s.tools, block)
+}
+
+func localCLIWorkspace(system string, tools []map[string]any, block NativeBlock) bool {
+	if len(tools) == 0 || !IsClaudeCodeInstructions(system) {
 		return false
 	}
 	var localShell, localEditor bool
-	for _, tool := range s.tools {
+	for _, tool := range tools {
 		typ, _ := tool["type"].(string)
 		name, _ := tool["name"].(string)
 		if family, server := BuiltinToolKind(typ); server {
@@ -154,19 +157,12 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 	// the client's own tools are eligible, never the private record reader.
 	request := NativeRequest{
 		Owner: s.owner, Model: s.model, Thinking: s.thinking, Continue: true, Observe: r.Observe,
-		Text: "Continue after the last client result and text above. Do not repeat completed actions or prior output. Use only registered client tools for the workspace.",
+		Text: "Continue from the last result without repeating actions or text. Use only client tools for local work.",
 	}
 	for _, tool := range s.tools {
 		if quotaContextClientTool(s, tool) {
 			request.Tools = append(request.Tools, tool)
-			switch tool["name"] {
-			case "Bash":
-				request.Text += " Use Bash for shell commands."
-			case "Write":
-				request.Text += " Use Write to create local files."
-			case "Edit":
-				request.Text += " Use Edit to change local files."
-			}
+
 		}
 	}
 	if len(request.Tools) == 0 {

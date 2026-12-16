@@ -42,6 +42,9 @@ func (b NativeBlock) ReasoningText() string {
 	if b.Thinking != "" {
 		return b.Thinking
 	}
+	if len(b.Extra["summaries"]) == 0 {
+		return ""
+	}
 	var summaries []any
 	_ = json.Unmarshal(b.Extra["summaries"], &summaries)
 	parts := make([]string, 0, len(summaries))

@@ -25,7 +25,7 @@ func (s *nativeSession) correctUnavailableTool(ctx context.Context, block Native
 		return nativeProtocolError("unavailable_tool correction limit or input violated")
 	}
 	s.toolCorrections++
-	message := "unavailable_tool is an unavailable placeholder. No client action was executed. Choose an exact registered client-tool name; do not infer that any requested action succeeded."
+	message := "Tool unavailable. Nothing ran. Choose an exact registered tool name."
 	if s.quotaContextReader != nil && !s.quotaContextReader.receiptAccepted {
 		message += " Read all read_recovery_record pages before taking any task action."
 	}
@@ -58,7 +58,7 @@ func (s *nativeSession) correctDuplicateBash(ctx context.Context, block NativeBl
 		}
 		s.toolCorrections++
 		observe.record(NativeObservation{Stage: "duplicate_tool_not_executed", Reason: "Bash"})
-		result := NativeResult{ID: block.ID, IsError: true, Content: "The gateway suppressed this duplicate Bash action. No new command ran. The earlier client receipt, including any permission decision or error, still applies. Continue from the recorded results or report the blocker."}
+		result := NativeResult{ID: block.ID, IsError: true, Content: "Duplicate Bash call blocked. Nothing ran. Honor the earlier result, including denials or errors."}
 		// Never store a gateway refusal as if the caller had run the command.
 		return true, s.backend.Submit(ctx, result)
 	}

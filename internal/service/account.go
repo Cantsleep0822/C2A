@@ -181,45 +181,77 @@ func PublicAccounts() []PublicAccount {
 	return out
 }
 
-func StartAccountStatusMonitor() {
+// Stop the monitor before closing the database. Saving is conditional on
+// the account revision, including when an administrator changes credentials.
+func StartAccountStatusMonitor() func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
-			time.Sleep(time.Duration(config.Get().StatusCheckIntervalSeconds) * time.Second)
-			checkAccountStatuses()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(config.Get().StatusCheckIntervalSeconds) * time.Second):
+			}
+			accounts, err := repository.LoadAccountsContext(ctx)
+			if err != nil {
+				continue
+			}
+			for i := range accounts {
+				if ctx.Err() != nil {
+					return
+				}
+				if !accounts[i].Disabled && SessionKey(&accounts[i]) != "" {
+					_, _ = validateStoredAccount(ctx, &accounts[i])
+				}
+			}
 		}
 	}()
+	return func() { cancel(); <-done }
 }
 
-func RefreshAccount(email string) (*repository.Account, bool, error) {
-	account, err := repository.AccountByEmailContext(context.Background(), email)
+func LookupImportAccount(ctx context.Context, key string) (*UserInfo, error) {
+	client := NewClaudeAI(key, config.Get().Proxy, key)
+	defer client.client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	client.requestContext = ctx
+	return client.GetUserInfo()
+}
+
+func RefreshAccount(ctx context.Context, email string) (*repository.Account, bool, error) {
+	account, err := repository.AccountByEmailContext(ctx, email)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}
-	if err != nil || account.Disabled {
+	if err != nil || account == nil || account.Disabled || SessionKey(account) == "" {
 		return account, false, err
 	}
-	if SessionKey(account) == "" {
-		return nil, false, nil
+	remove, err := validateStoredAccount(ctx, account)
+	if remove || err != nil {
+		return nil, remove, err
 	}
+	updated, err := repository.AccountByEmailContext(ctx, email)
+	return updated, false, err
+}
 
-	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, email)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+func validateStoredAccount(parent context.Context, account *repository.Account) (bool, error) {
+	client := NewClaudeAI(SessionKey(account), config.Get().Proxy, account.Email)
 	defer client.client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
+	defer cancel()
 	client.requestContext = ctx
 	observed, lookupErr := client.lookupAccount(ctx)
+	if parent.Err() != nil {
+		return false, parent.Err()
+	}
 	result := accountValidationResult(*account, observed, lookupErr)
 	remove := IsRejectedAccountSession(lookupErr) && config.Get().RemoveInvalidAccount
-	// The lookup may have exhausted its timeout. Saving the observation gets
-	// its own bounded database deadline, including when the lookup timed out.
-	if !repository.SaveAccountValidation(context.Background(), *account, result, remove) {
-		return nil, false, errors.New("account validation could not be saved")
+	if !repository.SaveAccountValidation(parent, *account, result, remove) {
+		return false, errors.New("account validation could not be saved")
 	}
-	if remove {
-		return nil, true, nil
-	}
-	updated, err := repository.AccountByEmailContext(context.Background(), email)
-	return updated, false, err
+	return remove, nil
 }
 
 func accountValidationResult(account repository.Account, observed *ClaudeAccount, err error) repository.Account {
@@ -253,7 +285,7 @@ func AccountModels(account *repository.Account) []repository.AccountModel {
 		return models
 	}
 	for _, model := range account.Models {
-		if account.SubscriptionPlan == "claude_free" && !strings.HasPrefix(model.ID, "claude-sonnet-") && !strings.HasPrefix(model.ID, "claude-haiku-") {
+		if !planAllowsModel(account.SubscriptionPlan, model.ID) {
 			continue
 		}
 		models = append(models, model)
@@ -261,14 +293,29 @@ func AccountModels(account *repository.Account) []repository.AccountModel {
 	return models
 }
 
-func AccountSupportsModel(account *repository.Account, model string) bool {
+func planAllowsModel(plan, id string) bool {
+	return plan != "" && (plan != "claude_free" || strings.HasPrefix(id, "claude-sonnet-") || strings.HasPrefix(id, "claude-haiku-"))
+}
+
+// Avoid allocating a filtered catalog for each account during pool selection.
+func modelAvailability(account *repository.Account, model string) (listed, supported bool) {
 	base := strings.TrimSuffix(model, "-thinking")
-	for _, available := range AccountModels(account) {
-		if CanonicalModel(available.ID) == CanonicalModel(base) && (base == model || available.Thinking) {
-			return true
+	canonical := CanonicalModel(base)
+	for _, available := range account.Models {
+		if !planAllowsModel(account.SubscriptionPlan, available.ID) {
+			continue
+		}
+		listed = true
+		if model == "" || (CanonicalModel(available.ID) == canonical && (base == model || available.Thinking)) {
+			return true, true
 		}
 	}
-	return false
+	return listed, false
+}
+
+func AccountSupportsModel(account *repository.Account, model string) bool {
+	_, ok := modelAvailability(account, model)
+	return ok
 }
 
 // AccountSelectionLimit returns when any listed model becomes available if the
@@ -303,13 +350,4 @@ func AccountSelectionLimit(account *repository.Account, model string) time.Time 
 		}
 	}
 	return earliest
-}
-
-func checkAccountStatuses() {
-	for _, account := range repository.LoadAccounts() {
-		if account.Disabled || SessionKey(&account) == "" {
-			continue
-		}
-		RefreshAccount(account.Email)
-	}
 }

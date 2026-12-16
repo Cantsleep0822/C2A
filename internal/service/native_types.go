@@ -16,6 +16,8 @@ const MaxNativeRequestBytes = 20 << 20
 
 // NativeRequest contains actual tool schemas, never a textual tool protocol.
 type NativeRequest struct {
+	ResponseID, PreviousResponseID string
+	NoResponseLink                 bool
 	// Immutable ingress JSON is retained by reference for failure evidence.
 	// Recovery may read the conversation fields through a scoped tool result.
 	OriginalRequest                                 json.RawMessage               `json:"-"`
@@ -27,7 +29,6 @@ type NativeRequest struct {
 	Thinking                                        ThinkingOptions
 	ContainerID                                     string
 	Continue, CloseAfterTurn                        bool
-	QuotedConversation                              bool
 	Owner, Model, ResumeID, HistoryID, Text, System string
 	Images                                          [][]byte
 	Tools                                           []map[string]any
@@ -37,7 +38,7 @@ type NativeRequest struct {
 	ResultInline                                    string // Trailing text in the same user message as the receipt.
 	ResultClientContext                             bool   `json:"-"`
 	SeparateUserTurn                                bool   `json:"-"` // A distinct Chat user message after the last tool receipt.
-	HasToolHistory                                  bool
+	HasToolHistory, Incremental                     bool
 	Managed                                         map[string]ManagedNativeTool
 	Freeform                                        NativeTextFormats
 }
@@ -205,6 +206,7 @@ func (observer NativeObserver) record(event NativeObservation) {
 }
 
 type NativeTurn struct {
+	ResponseID, PreviousResponseID string
 	// This request failed before the model accepted any of its input.
 	NoModelUsage              bool `json:"-"`
 	ContinuationPhase         string

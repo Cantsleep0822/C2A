@@ -22,7 +22,7 @@ Tunnel 不是关闭所有 WAF：自有 Cloudflare 域名的安全规则仍然适
 
 1. **创建隧道。** 在 Cloudflare 的 Tunnel 管理页创建 remotely-managed / cloudflared 隧道。界面入口可能显示 Networking → Tunnels，或 Zero Trust → Networks → Connectors。使用可在 Cloudflare 管理 DNS 的域名。
 2. **取得运行令牌。** 连接器安装命令中 `--token` 后面的长字符串就是所需令牌。只复制令牌，不要复制整段命令；不需要 Account API Token、Global API Key、cert.pem 或 tunnel UUID。
-3. **更新 Render。** 上传本目录源码并使用根目录 Dockerfile 重新构建。在 Render Environment 设置 `CLOUDFLARE_TUNNEL_TOKEN`；`CLOUDFLARE_TUNNEL_PROTOCOL` 默认 `http2`。保存并重新部署。保持现有 `ADMIN_PASSWORD`、Turso 变量和 `TOOL_MODE=native`。
+3. **更新 Render。** 上传本目录源码并使用根目录 Dockerfile 重新构建。在 Render Environment 设置 `CLOUDFLARE_TUNNEL_TOKEN`；`CLOUDFLARE_TUNNEL_PROTOCOL` 默认 `http2`。保存并重新部署。保留原有 `ADMIN_PASSWORD`、Turso 和限额续接变量。网关固定使用 native 协议。
 4. **添加域名路由。** 在此隧道的 Published application / Public hostname 中填写域名，例如 `api.example.com`。Service 类型选择 **HTTP**，URL 填写 **`127.0.0.1:10000`**，完整服务地址是 **`http://127.0.0.1:10000`**。如果你改过 `PORT`，同步修改这里的端口。
 5. **确认 DNS。** Dashboard 通常自动创建指向 `<tunnel-id>.cfargotunnel.com` 的 CNAME。如域名已有 A/AAAA/CNAME，需要解决记录冲突。无需在 Render 的 Custom Domains 中绑定这个域名，也无需在容器配置 TLS 证书。
 6. **切换客户端。** 打开 `https://api.example.com`，重新登录，在“系统设置 → 连接诊断”检查隧道。将客户端的服务地址改成该 HTTPS 域名。OpenAI 兼容客户端通常使用 `https://api.example.com/v1`；Claude Code 的 `ANTHROPIC_BASE_URL` 使用 `https://api.example.com`。切换/重启后新建会话，避免续接已丢失的内存连接。

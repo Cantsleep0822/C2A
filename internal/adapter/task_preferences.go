@@ -1,9 +1,6 @@
 package adapter
 
 import (
-	"encoding/json"
-	"strings"
-
 	"claude2api/internal/config"
 	"claude2api/internal/service"
 )
@@ -30,31 +27,4 @@ func (p modelPreference) applyEffort(thinking *service.ThinkingOptions) {
 		thinking.Effort, thinking.EffortField = p.effort, p.field
 		thinking.Explicit = p.effort != "auto"
 	}
-}
-
-// Legacy handlers have already normalized system instructions in buildPrompt.
-// Don't override an ongoing tool conversation even if it omitted tools this turn.
-func legacyModelOptions(raw json.RawMessage, model string, messages []Message, standalone bool) (string, service.ThinkingOptions, error) {
-	var pref modelPreference
-	if standalone {
-		var instructions []string
-		for _, msg := range messages {
-			if msg.Role == "tool" || len(msg.ToolCalls) != 0 {
-				instructions = nil
-				break
-			}
-			if nativeInstructionRole(msg.Role) && msg.Content != "" {
-				instructions = append(instructions, msg.Content)
-			}
-		}
-		pref = taskPreference(nativeRequestKind(strings.Join(instructions, "\n\n")))
-	}
-	if pref.model != "" {
-		model = pref.model
-	}
-	thinking, err := service.ParseThinking(raw, model)
-	if err == nil {
-		pref.applyEffort(&thinking)
-	}
-	return model, thinking, err
 }

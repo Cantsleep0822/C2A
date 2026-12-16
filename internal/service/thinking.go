@@ -29,19 +29,13 @@ func CanonicalModel(model string) string {
 	return strings.TrimSuffix(strings.TrimSpace(model), "-thinking")
 }
 
-func ParseThinking(raw json.RawMessage, model string) (ThinkingOptions, error) {
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return ThinkingOptions{}, fmt.Errorf("invalid request body")
-	}
-	return ParseThinkingOptions(body, model)
-}
-
 func ParseThinkingOptions(body map[string]json.RawMessage, model string) (ThinkingOptions, error) {
 	out := ThinkingOptions{Type: "adaptive"}
 	// The adapter may already have canonicalized the model used for routing.
 	var requestedModel string
-	_ = json.Unmarshal(body["model"], &requestedModel)
+	if raw := body["model"]; len(raw) != 0 {
+		_ = json.Unmarshal(raw, &requestedModel)
+	}
 	out.Explicit = strings.HasSuffix(strings.TrimSpace(model), "-thinking") || strings.HasSuffix(strings.TrimSpace(requestedModel), "-thinking")
 	setEffort := func(field string, value json.RawMessage) error {
 		if len(value) == 0 || string(value) == "null" {

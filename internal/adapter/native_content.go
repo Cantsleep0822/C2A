@@ -181,6 +181,9 @@ func (n *nativeOutput) reasoningUpdate(index int, text string) {
 	progress := n.reasoning[index]
 	if progress == nil {
 		progress = &strings.Builder{}
+		if n.reasoning == nil {
+			n.reasoning = make(map[int]*strings.Builder)
+		}
 		n.reasoning[index] = progress
 		if n.response != nil {
 			idx := len(n.items)

@@ -42,9 +42,16 @@ func LatestVersion() (string, error) {
 	versionCache.latest, versionCache.err = fetchLatestVersion()
 	versionCache.checkedAt = time.Now()
 	if versionCache.err != nil {
-		slog.Warn("[版本检查] 读取 GitHub VERSION 失败", "err", utils.RedactMedia(versionCache.err.Error()))
+		slog.Warn("[版本检查] 读取 VERSION 失败", "err", utils.RedactMedia(versionCache.err.Error()))
 	}
 	return versionCache.latest, versionCache.err
+}
+
+func SemanticVersion(version string) string {
+	if tail, ok := strings.CutPrefix(version, "V"); ok {
+		return "v" + tail
+	}
+	return version
 }
 
 func fetchLatestVersion() (string, error) {
@@ -62,14 +69,14 @@ func fetchLatestVersion() (string, error) {
 		return "", err
 	}
 	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub VERSION HTTP %d: %s", response.StatusCode, body)
+		return "", fmt.Errorf("VERSION HTTP %d", response.StatusCode)
 	}
 	var latest string
 	if _, err := fmt.Sscan(string(body), &latest); err != nil {
-		return "", fmt.Errorf("GitHub VERSION 解析失败: %w，response=%s", err, body)
+		return "", fmt.Errorf("VERSION 解析失败: %w", err)
 	}
-	if !semver.IsValid(latest) {
-		return "", fmt.Errorf("GitHub VERSION 不是语义化版本: %s", body)
+	if !semver.IsValid(SemanticVersion(latest)) {
+		return "", fmt.Errorf("VERSION 不是语义化版本")
 	}
 	return latest, nil
 }

@@ -16,8 +16,6 @@ services:
         sync: false
       - key: TURSO_AUTH_TOKEN
         sync: false
-      - key: TOOL_MODE
-        value: native
       - key: GOMEMLIMIT
         value: 400MiB
       - key: GOGC

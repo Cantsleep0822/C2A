@@ -53,7 +53,6 @@ turso db tokens create YOUR_DATABASE_NAME
 | `TURSO_DATABASE_URL` | Turso libSQL 数据库 URL |
 | `TURSO_AUTH_TOKEN` | 该数据库的读写令牌 |
 | `ADMIN_PASSWORD` | Blueprint 自动生成，可在 Render 环境设置中查看；也可自行设置 |
-| `TOOL_MODE` | 保持 `native` |
 | `CLOUDFLARE_TUNNEL_TOKEN` | 第 2 步取得的运行令牌；在 Render **Environment** 手动新增 |
 | `CLOUDFLARE_TUNNEL_PROTOCOL` | `http2`，Blueprint 已提供此默认值 |
 | `PORT` | 保持 `10000`，或记住你的实际端口以便第 4 步同步配置 |
@@ -66,7 +65,7 @@ Blueprint 不会自动创建 Cloudflare 隧道，也不会自动取得令牌。�
 
 如果习惯用 Render Secret File，可以创建仅含令牌的 `/etc/secrets/cloudflare-tunnel-token`，设置 `CLOUDFLARE_TUNNEL_TOKEN_FILE=/etc/secrets/cloudflare-tunnel-token`，并删除或清空 `CLOUDFLARE_TUNNEL_TOKEN`。两种方式只能选一种。令牌文件、协议或可执行程序配置错误会阻止正常启动；不要把令牌放进 Git、后台运行设置或 Turso。
 
-`/healthz` 检查进程，`/readyz` 检查数据库连接及已启用的隧道连接。Render 健康检查继续使用 `/healthz`，避免 Cloudflare 短暂断线导致实例重启并丢失内存中的工具会话。状态接口不返回账号或密钥。UI 的可修改配置持久化到数据库；`ADMIN_PASSWORD`、`PORT`、`TOOL_MODE`、`CLAUDE_PROXY` 等已设置的环境变量始终优先。
+`/healthz` 检查进程，`/readyz` 检查数据库连接及已启用的隧道连接。Render 健康检查继续使用 `/healthz`，避免 Cloudflare 短暂断线导致实例重启并丢失内存中的工具会话。状态接口不返回账号或密钥。UI 的可修改配置持久化到数据库；`ADMIN_PASSWORD`、`PORT`、`CLAUDE_PROXY` 等已设置的环境变量始终优先。
 
 ## 4. 将自有域名路由到容器端口
 
@@ -158,7 +157,7 @@ curl.exe -si -H "X-API-Key: $env:GATEWAY_API_KEY" -H "Content-Type: application/
 
 普通函数由客户端执行，搜索／抓取／代码执行交给上游云端，MCP 由网关连接指定远程服务执行。客户端回传结果时必须使用原始工具 ID。工具续接通常可从 ID 自动找到会话；后续普通用户消息若含此前工具调用历史，也会使用最后一个调用 ID 恢复会话。自定义客户端应保存响应头 `X-Native-Session-ID` 并在后续请求带上，以便可靠复用无工具调用的会话。
 
-会话绑定同一 API 密钥、账号和模型。等待结果期间固定活动工具集合和 system，新用户轮次可以替换。客户端工具按 Clove 的流程逐个交付。`tool_choice` 接受 `auto`，工具续接使用原始调用 ID 和 `X-Native-Session-ID`。云端工具、MCP、自由文本兼容的配置与成熟度见 [工具兼容范围](NATIVE_TOOLS.md)。
+会话按 API 密钥和模型隔离，正常生成沿用原账号。限额换号需核验可转移的历史或证据。Responses 可用 `previous_response_id` 连接同一进程内最新的活跃响应，见[增量追问](../README.md#减少多轮请求的重复输入)。等待结果期间固定活动工具集合和 system，新用户轮次可以替换。客户端工具按 Clove 的流程逐个交付。`tool_choice` 接受 `auto` 和 `none`，工具续接使用原始调用 ID 和 `X-Native-Session-ID`。云端工具、MCP、自由文本兼容的配置与成熟度见 [工具兼容范围](NATIVE_TOOLS.md)。
 
 工具结果可以附带用户文字，网关把文字作为标记块追加到最后一个上游结果；额外图片或文档仍应放到下一用户轮次。工具结果内部的完整内容块和 `is_error` 会保留。
 

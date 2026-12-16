@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"claude2api/internal/config"
 	"claude2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -22,10 +21,6 @@ func nativeOwner(c *gin.Context) string {
 	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
-}
-
-func useNative() bool {
-	return config.Get().ToolMode != "legacy"
 }
 
 func nativeTools(input []map[string]any) ([]map[string]any, service.NativeTextFormats, error) {
@@ -134,44 +129,73 @@ func nativeTools(input []map[string]any) ([]map[string]any, service.NativeTextFo
 	return out, freeform, nil
 }
 
-// The audited Clove web request has no verified tool_choice/strict contract.
-// Reject unsupported controls instead of converting them into instructions.
-func checkNativeOptions(body map[string]json.RawMessage) error {
-	if raw := body["tool_choice"]; len(raw) != 0 && string(raw) != "null" {
-		var choice any
-		_ = json.Unmarshal(raw, &choice)
-		valid := choice == "auto"
-		if m, ok := choice.(map[string]any); ok {
-			valid = m["type"] == "auto"
-		}
-		if !valid {
-			return fmt.Errorf("native web mode currently supports tool_choice=auto only")
+// The web transport has no verified forced choice contract. Omit the
+// descriptors entirely for "none", including remote discovery.
+func nativeToolChoice(raw json.RawMessage) (bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false, nil
+	}
+	var choice string
+	if json.Unmarshal(raw, &choice) != nil {
+		var object struct{ Type string }
+		if json.Unmarshal(raw, &object) == nil {
+			choice = object.Type
 		}
 	}
-	if raw := body["previous_response_id"]; len(raw) != 0 && string(raw) != "null" {
-		return fmt.Errorf("use X-Native-Session-ID with full input instead of previous_response_id")
+	switch choice {
+	case "auto":
+		return false, nil
+	case "none":
+		return true, nil
+	default:
+		return false, fmt.Errorf("tool_choice must be auto or none on the web transport")
 	}
-	return nil
 }
 
 func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.RawMessage, endpoint, model string, input any) (service.NativeRequest, error) {
 	r := service.NativeRequest{Owner: nativeOwner(c), Model: model, ResumeID: c.GetHeader("X-Native-Session-ID"), OriginalRequest: raw}
-	if err := checkNativeOptions(body); err != nil {
+	noTools, err := nativeToolChoice(body["tool_choice"])
+	if err != nil {
 		return r, err
 	}
-	r.OutputLimit = requestedNativeOutputLimit(body, endpoint)
+	if raw := body["previous_response_id"]; len(raw) != 0 && string(raw) != "null" {
+		if endpoint != "responses" || json.Unmarshal(raw, &r.PreviousResponseID) != nil || !strings.HasPrefix(r.PreviousResponseID, "resp_") || len(r.PreviousResponseID) > 128 {
+			return r, fmt.Errorf("previous_response_id must be a Responses ID issued by this gateway")
+		}
+		if other := body["conversation"]; len(other) != 0 && string(other) != "null" {
+			return r, fmt.Errorf("conversation and previous_response_id are mutually exclusive")
+		}
+	}
+	if endpoint == "responses" {
+		r.ResponseID = "resp_" + shortID()
+		if store := body["store"]; len(store) != 0 && string(store) != "null" {
+			var keep bool
+			if json.Unmarshal(store, &keep) != nil {
+				return r, fmt.Errorf("store must be a boolean")
+			}
+			r.NoResponseLink = !keep
+		}
+	}
+	r.OutputLimit, err = requestedNativeOutputLimit(body, endpoint)
+	if err != nil {
+		return r, err
+	}
 	r.ToolsProvided = len(body["tools"]) > 0 && string(body["tools"]) != "null" || len(body["mcp_servers"]) > 0 && string(body["mcp_servers"]) != "null"
 	if container := body["container"]; len(container) > 0 && string(container) != "null" {
 		if json.Unmarshal(container, &r.ContainerID) != nil {
 			return r, fmt.Errorf("container must be the ID returned by this native session; skills/container configuration is not supported")
 		}
 	}
-	var err error
 	r.Thinking, err = service.ParseThinkingOptions(body, model)
 	if err != nil {
 		return r, err
 	}
-	r.Tools, r.Managed, r.Freeform, err = prepareNativeTools(c.Request.Context(), body, endpoint)
+	if noTools {
+		r.ToolsProvided = true
+		r.Tools = []map[string]any{}
+	} else {
+		r.Tools, r.Managed, r.Freeform, err = prepareNativeTools(c.Request.Context(), body, endpoint)
+	}
 	if err != nil {
 		return r, err
 	}
@@ -186,15 +210,17 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		if err := validateNativeSystemMessages(req.Messages); err != nil {
 			return r, err
 		}
-		messages, images = normalizeAnthropicMessages(req.Messages, true)
+		messages, images = normalizeAnthropicMessages(req.Messages)
 		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
 	case *openAIChatRequest:
-		messages, images = normalizeOpenAIChatMessages(req.Messages, true)
+		messages, images = normalizeOpenAIChatMessages(req.Messages)
 	case *responsesRequest:
-		messages, images, responseItems = normalizeResponseInput(req.Input, true)
-		r.System = req.Instructions
-		r.SystemProvided = len(body["instructions"]) > 0 && string(body["instructions"]) != "null"
+		messages, images, responseItems = normalizeResponseInput(req.Input)
+		r.SystemProvided = len(req.Instructions) > 0 && string(req.Instructions) != "null"
+		if r.SystemProvided && json.Unmarshal(req.Instructions, &r.System) != nil {
+			return r, fmt.Errorf("instructions must be a string")
+		}
 		if len(messages) == 0 && !r.SystemProvided {
 			return r, fmt.Errorf("input must contain a message")
 		}
@@ -236,11 +262,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			continue
 		}
 		conversation = append(conversation, m)
-		if len(m.ToolCalls) > 0 || m.Role == "tool" {
+		if m.HasCall || m.Role == "tool" {
 			r.HasToolHistory = true
 		}
-		for _, call := range m.ToolCalls {
-			r.HistoryID = call.ID
+		if m.HasCall {
+			r.HistoryID = m.LastCallID
 		}
 	}
 	r.System = strings.Join(baseInstructions, "\n\n")
@@ -274,7 +300,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		r.SystemProvided = true
 	}
 	kind := nativeRequestKind(r.System)
-	if r.ResumeID != "" || r.HasToolHistory {
+	if r.PreviousResponseID != "" { // A new Responses turn does not implicitly inherit prior instructions or tools.
+		r.SystemProvided = true
+		r.ToolsProvided = true
+	}
+	if r.ResumeID != "" || r.PreviousResponseID != "" || r.HasToolHistory {
 		if endpoint == "messages" && len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
 			r.Continue = true
 			return r, nil
@@ -286,6 +316,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		for start > 0 && messages[start-1].Role == "user" {
 			start--
 		}
+		r.Incremental = start == 0 && (r.ResumeID != "" || r.PreviousResponseID != "")
 		var texts []string
 		images = nil
 		for _, message := range messages[start:] {
@@ -294,6 +325,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 		r.Text = strings.Join(texts, "\n\n")
 	} else {
+		quoteRoles := false
 		if len(r.Tools) == 0 && len(r.Managed) == 0 {
 			pref := taskPreference(kind)
 			if pref.model != "" && pref.model != r.Model {
@@ -305,19 +337,15 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 				}
 			}
 			pref.applyEffort(&r.Thinking)
-			// Keep the Chat review format and its historical fallback only
-			// when neither the caller nor the administrator chose a level.
-			if endpoint == "chat/completions" && kind == "permission_check" {
-				r.QuotedConversation = true
-				if r.Thinking.Effort == "" {
-					r.Thinking.Effort = "high"
-				}
+			// Preserve the review effort unless the caller or administrator chose one.
+			if endpoint == "chat/completions" && kind == "permission_check" && r.Thinking.Effort == "" {
+				r.Thinking.Effort = "high"
 			}
 		}
 		var parts []string
 		for _, m := range messages {
 			if m.Role != "user" {
-				r.QuotedConversation = true
+				quoteRoles = true
 				break
 			}
 		}
@@ -325,7 +353,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 			if m.Content == "" {
 				continue
 			}
-			if r.QuotedConversation {
+			if quoteRoles {
 				parts = append(parts, m.Role+": "+m.Content)
 			} else {
 				parts = append(parts, m.Content)
@@ -333,11 +361,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 		r.Text = strings.Join(parts, "\n\n")
 	}
-	switch kind {
-	case "session_title", "permission_check":
-		r.QuotedConversation = true
-	}
-	r.Images, err = prepareImages(images)
+	r.Images, err = prepareImages(c.Request.Context(), images)
 	return r, err
 }
 

@@ -33,6 +33,10 @@ func RedactMedia(value any) any {
 			}
 		}
 		for key, child := range item {
+			if item["type"] == "mcp" && strings.EqualFold(key, "headers") {
+				item[key] = "[redacted]"
+				continue
+			}
 			switch strings.ToLower(key) {
 			case "authorization", "authorization_token", "api_key", "apikey", "x-api-key", "sessionkey", "cookie", "password", "auth_token":
 				item[key] = "[redacted]"

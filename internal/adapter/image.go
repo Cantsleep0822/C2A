@@ -1,16 +1,17 @@
 package adapter
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"claude2api/internal/config"
+	"claude2api/internal/utils"
 )
 
 const maxImageBytes = 20 << 20
@@ -28,22 +29,52 @@ func normalizeImageSource(source, mediaType string) string {
 	return "data:" + mediaType + ";base64," + source
 }
 
-func prepareImages(sources []string) ([][]byte, error) {
-	images := make([][]byte, 0, len(sources))
-	for _, source := range sources {
-		raw, err := imageBytes(source)
+func prepareImages(ctx context.Context, sources []string) ([][]byte, error) {
+	if len(sources) == 0 {
+		return nil, nil
+	}
+	images := make([][]byte, len(sources))
+	var downloads []int
+	var repeated map[int]int
+	urls := make(map[string]int)
+	for i, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if hasImageURLPrefix(source, "http://") || hasImageURLPrefix(source, "https://") {
+			if index, ok := urls[source]; ok {
+				if repeated == nil {
+					repeated = make(map[int]int)
+				}
+				repeated[i] = index
+			} else {
+				urls[source] = i
+				downloads = append(downloads, i)
+			}
+			continue
+		}
+		data, err := imageBytes(source)
 		if err != nil {
 			return nil, err
 		}
-		images = append(images, raw)
+		images[i] = data
+	}
+	err := prepareConcurrently(ctx, len(downloads), func(ctx context.Context, job int) error {
+		index := downloads[job]
+		data, err := fetchImage(ctx, sources[index])
+		images[index] = data
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, index := range repeated {
+		images[i] = images[index]
 	}
 	return images, nil
 }
 
 func imageBytes(source string) ([]byte, error) {
-	if hasImageURLPrefix(source, "http://") || hasImageURLPrefix(source, "https://") {
-		return fetchImage(source)
-	}
 	if hasImageURLPrefix(source, "data:") {
 		header, payload, ok := strings.Cut(source, ",")
 		if !ok || !strings.Contains(strings.ToLower(header), ";base64") {
@@ -62,28 +93,61 @@ func hasImageURLPrefix(source, prefix string) bool {
 	return len(source) >= len(prefix) && strings.EqualFold(source[:len(prefix)], prefix)
 }
 
-func downloadImage(source string) ([]byte, error) {
-	target, err := publicImageURL(source)
+// Apply the public endpoint check to every redirect. A configured proxy
+// is trusted infrastructure and may itself have a local address.
+type imageTransport struct{ direct, proxied *http.Transport }
+
+func (t imageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	u := req.URL
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return nil, fmt.Errorf("图片 URL 无效")
+	}
+	proxy, err := t.proxied.Proxy(req)
 	if err != nil {
 		return nil, err
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if proxy == nil {
+		return t.direct.RoundTrip(req)
+	}
+	if _, err := utils.ResolvePublic(req.Context(), u.Hostname()); err != nil {
+		return nil, err
+	}
+	return t.proxied.RoundTrip(req)
+}
+
+func downloadImage(ctx context.Context, source string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return nil, fmt.Errorf("图片 URL 无效")
+	}
+	direct := http.DefaultTransport.(*http.Transport).Clone()
+	proxied := direct.Clone()
+	direct.Proxy = nil
+	direct.DialContext = utils.DialPublic
 	if proxyURL := config.Get().Proxy; proxyURL != "" {
 		proxy, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("代理 URL 无效")
 		}
-		transport.Proxy = http.ProxyURL(proxy)
+		proxied.Proxy = http.ProxyURL(proxy)
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	defer direct.CloseIdleConnections()
+	defer proxied.CloseIdleConnections()
+	client := &http.Client{Transport: imageTransport{direct, proxied}, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return fmt.Errorf("图片重定向次数过多")
 		}
-		_, err := publicImageURL(req.URL.String())
-		return err
+		return nil
 	}}
-	resp, err := client.Get(target.String())
+	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// URLs can carry signed query parameters. Keep them out of errors.
+		if e, ok := err.(*url.Error); ok {
+			err = e.Err
+		}
 		return nil, fmt.Errorf("下载图片失败: %w", err)
 	}
 	defer resp.Body.Close()
@@ -95,27 +159,6 @@ func downloadImage(source string) ([]byte, error) {
 		return nil, fmt.Errorf("读取图片失败: %w", err)
 	}
 	return validateImage(raw)
-}
-
-func publicImageURL(raw string) (*url.URL, error) {
-	target, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("图片 URL 无效")
-	}
-	target.Scheme = strings.ToLower(target.Scheme)
-	if (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.User != nil {
-		return nil, fmt.Errorf("图片 URL 无效")
-	}
-	ips, err := net.LookupIP(target.Hostname())
-	if err != nil {
-		return nil, fmt.Errorf("解析图片域名失败: %w", err)
-	}
-	for _, ip := range ips {
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-			return nil, fmt.Errorf("图片 URL 不允许访问内网地址")
-		}
-	}
-	return target, nil
 }
 
 func decodeImageBase64(value string) ([]byte, error) {

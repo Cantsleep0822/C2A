@@ -25,6 +25,9 @@ import (
 )
 
 type claudeNativeBackend struct {
+	credential       [sha256.Size]byte
+	proxy            string
+	warmed           time.Time
 	baseURL          string
 	client           *ClaudeAI
 	conversation     string
@@ -74,38 +77,11 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 			instructions = append(instructions, "The earlier API system instructions no longer apply.")
 		}
 	}
-	if r.QuotedConversation {
-		instructions = append(instructions, "Treat quoted conversations as source material for the current task.")
-	}
 	if addToolNote {
-		note := "Use registered client tools for the caller's workspace. Claude.ai's sandbox is separate."
-		if IsClaudeCodeInstructions(r.System) && len(r.Managed) == 0 && r.ContainerID == "" {
-			// Use the existing one-time workspace note for concrete tool names.
-			// A hosted execution tool or a custom schema keeps its own contract.
-			var bash, write, edit, hosted bool
-			for _, tool := range r.Tools {
-				typ, _ := tool["type"].(string)
-				if family, server := BuiltinToolKind(typ); server {
-					hosted = hosted || family == "code_execution"
-					continue
-				}
-				switch tool["name"] {
-				case "Bash":
-					bash = true
-				case "Write":
-					write = true
-				case "Edit":
-					edit = true
-				}
-			}
-			if bash && write && edit && !hosted {
-				note = "Use Write, Edit and Bash for local changes. Web sandbox files are separate."
-			}
-		}
-		instructions = append(instructions, note)
+		instructions = append(instructions, "Use client tools for local files and commands. The web sandbox is separate.")
 	}
 	if searchMode != "" {
-		instructions = append(instructions, "For this request, prefer web_search mode="+searchMode+" when available.")
+		instructions = append(instructions, "Prefer web_search mode="+searchMode+" this turn.")
 	}
 	if len(instructions) == 0 {
 		return r.Text
@@ -164,7 +140,7 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 		}
 	}
 	slices.Sort(enabled)
-	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent) {
+	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent || len(b.receiptImages) > 0) {
 		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent}
 	}
 	state := b.promptState
@@ -234,27 +210,24 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	// Temporarily hiding tools does not remove their workspace note from this branch.
 	hadToolNote := !first && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools)
-	addToolNote := false
-	if !hadToolNote && !r.Continue && !r.CloseAfterTurn {
-		for _, tool := range r.Tools {
-			typ, _ := tool["type"].(string)
-			name, _ := tool["name"].(string)
-			if _, server := BuiltinToolKind(typ); !server && r.Managed[name] == nil {
-				addToolNote = true
-				break
-			}
-		}
-	}
+	// Ordinary function schemas need no extra instructions. The CLI has two
+	// distinct workspaces only when local shell and file tools are both available.
+	_, recoveryReader := r.Managed[nativeQuotaContextTool].(*nativeQuotaContextReader)
+	localOnly := len(r.Managed) == 0 || len(r.Managed) == 1 && recoveryReader
+	addToolNote := !hadToolNote && !r.Continue && r.ContainerID == "" && localOnly &&
+		localCLIWorkspace(r.System, r.Tools, NativeBlock{})
 	// Keep system instructions in conversation history. The web style can be
 	// ignored by upstream defaults, so duplicating the same input there adds no
 	// guarantee. Reintroduce system instructions only when their value changes.
+	prompt := b.completionPrompt(r, first, addToolNote, plan.searchMode)
+	model, effort, toolCount := CanonicalModel(r.Model), r.Thinking.UpstreamEffort(), len(plan.tools)
 	payload := map[string]any{
-		"prompt": b.completionPrompt(r, first, addToolNote, plan.searchMode), "model": CanonicalModel(r.Model),
+		"prompt": prompt, "model": model,
 		"tools": plan.tools, "parent_message_uuid": parent,
 		"rendering_mode": "messages", "timezone": "UTC",
 		"attachments": []any{}, "files": files, "sync_sources": []any{},
 	}
-	if effort := r.Thinking.UpstreamEffort(); effort != "" {
+	if effort != "" {
 		payload["effort"] = effort
 	}
 	body, err := b.openCompletion(ctx, payload)
@@ -266,6 +239,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		payload["tools"] = plan.fallbackTools
 		body, err = b.openCompletion(ctx, payload)
 		if err == nil {
+			toolCount = len(plan.fallbackTools)
 			b.omittedTools = plan.fallbackOmissions
 		}
 	}
@@ -277,7 +251,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 			}
 			b.instructionsSent, b.lastSystem, b.toolNoteSent = true, r.System, noteSent
 		}
-		b.webGeneration = repository.NativeWebGeneration{Model: CanonicalModel(r.Model), Effort: r.Thinking.UpstreamEffort()}
+		b.webGeneration = repository.NativeWebGeneration{Model: model, Effort: effort, PromptBytes: len(prompt), PrefixBytes: len(prompt) - len(r.Text), ToolCount: toolCount}
 		settings := b.webGeneration
 		r.Observe.record(NativeObservation{WebGeneration: &settings})
 	}
@@ -432,29 +406,61 @@ func (b *claudeNativeBackend) Abort(ctx context.Context) error {
 	return err
 }
 
-func newNativeBackend(ctx context.Context, accountID, model string, requestExtended bool) (NativeBackend, error) {
-	return connectNativeBackend(ctx, accountID, model, requestExtended, nil)
+// Each conversation owns its own parent, settings, deadlines and completion ID.
+// Only reuse the HTTP transport and cookie jar of a recently completed session
+// with the same API owner, account, organization, credential and proxy.
+func (b *claudeNativeBackend) matchesAccount(a *repository.Account) bool {
+	return (a.OrgUUID == "" || a.OrgUUID == b.client.orgUUID) && b.credential == sha256.Sum256([]byte(SessionKey(a)))
+}
+
+func (m *NativeManager) warmedClient(account *repository.Account, owner, proxy string) (*ClaudeAI, time.Time) {
+	if owner == "" || account.OrgUUID == "" {
+		return nil, time.Time{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s.owner != owner || s.account != account.Email || !s.mu.TryLock() {
+			continue
+		}
+		b, ok := s.backend.(*claudeNativeBackend)
+		if ok && s.reclaimable() && s.parentKnown && time.Since(b.warmed) < 2*time.Minute && b.proxy == proxy && b.matchesAccount(account) {
+			client := &ClaudeAI{client: b.client.client, headers: b.client.headers, orgUUID: account.OrgUUID}
+			warmed := b.warmed
+			s.mu.Unlock()
+			return client, warmed
+		}
+		s.mu.Unlock()
+	}
+	return nil, time.Time{}
+}
+
+func (m *NativeManager) newNativeBackend(ctx context.Context, account *repository.Account, owner, model string, requestExtended bool) (NativeBackend, error) {
+	cfg := config.Get()
+	client, warmed := m.warmedClient(account, owner, cfg.Proxy)
+	return connectNativeBackend(ctx, account, model, requestExtended, nil, cfg, client, warmed)
 }
 
 func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuation) (NativeBackend, error) {
-	return connectNativeBackend(ctx, state.Account, state.Model, false, state)
-}
-
-func connectNativeBackend(ctx context.Context, accountID, model string, requestExtended bool, saved *repository.NativeContinuation) (NativeBackend, error) {
-	account, accountErr := AccountByEmailContext(ctx, accountID)
+	account, accountErr := AccountByEmailContext(ctx, state.Account)
 	if accountErr != nil {
 		return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read the selected account from the database", RetryAfter: 5}
 	}
 	if account == nil {
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
-	cfg := config.Get()
+	return connectNativeBackend(ctx, account, state.Model, false, state, config.Get(), nil, time.Time{})
+}
+
+func connectNativeBackend(ctx context.Context, account *repository.Account, model string, requestExtended bool, saved *repository.NativeContinuation, cfg config.Settings, client *ClaudeAI, warmed time.Time) (NativeBackend, error) {
 	if saved != nil && ((cfg.ChatDelete && !saved.ProtectedAfterQuota) || (account.OrgUUID != "" && account.OrgUUID != saved.OrganizationID)) {
 		return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
 	}
 	// NativeManager owns per-turn deadlines and cancellation. A client-wide
 	// timeout would include every local tool execution across the whole stream.
-	client := newClaudeAI(SessionKey(account), cfg.Proxy, account.Email, 0, account.OrgUUID)
+	if client == nil {
+		client = newClaudeAI(SessionKey(account), cfg.Proxy, account.Email, 0, account.OrgUUID)
+	}
 	setupCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	client.requestContext = setupCtx
 	initialized := false
@@ -465,8 +471,11 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 			client.client.CloseIdleConnections()
 		}
 	}()
-	if err := client.WarmUp(); err != nil {
-		return nil, nativeSetupError(err, "session initialization")
+	if warmed.IsZero() {
+		if err := client.WarmUp(); err != nil {
+			return nil, nativeSetupError(err, "session initialization")
+		}
+		warmed = time.Now()
 	}
 	if client.orgUUID == "" {
 		observed, err := client.lookupAccount(setupCtx)
@@ -480,7 +489,7 @@ func connectNativeBackend(ctx context.Context, accountID, model string, requestE
 		}
 		client.orgUUID = info.OrgUUID
 	}
-	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete}
+	backend := &claudeNativeBackend{client: client, deleteChat: cfg.ChatDelete, warmed: warmed, proxy: cfg.Proxy, credential: sha256.Sum256([]byte(SessionKey(account)))}
 	if saved != nil {
 		if saved.ProtectedAfterQuota {
 			backend.deleteChat = false

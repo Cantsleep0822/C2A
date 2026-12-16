@@ -168,10 +168,6 @@ func SaveAccountValidation(parent context.Context, checked, result Account, remo
 	return out.Error == nil && out.RowsAffected == 1
 }
 
-func UpdateAccountQuota(email string, quota *AccountQuota, capturedAt time.Time) error {
-	return UpdateAccountQuotaContext(context.Background(), email, quota, capturedAt)
-}
-
 func UpdateAccountQuotaContext(parent context.Context, email string, quota *AccountQuota, capturedAt time.Time) error {
 	if db == nil {
 		return nil

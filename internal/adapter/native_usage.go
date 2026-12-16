@@ -1,59 +1,58 @@
 package adapter
 
 import (
-	"crypto/sha256"
 	"encoding/json"
-	"sync"
 
 	"claude2api/internal/repository"
 	"claude2api/internal/service"
 	"claude2api/internal/utils"
 )
 
-type configTokenEstimate struct {
-	digest [sha256.Size]byte
-	count  int
-}
+// Compute large input estimates while the upstream call is in progress.
+// Results, tools and media are already normalized and read-only. Bound both
+// CPU concurrency and retained request data if a call fails before dispatch.
+var estimateSlots = make(chan struct{}, 2)
 
-// CLI tool receipts commonly repeat the exact same system and tool schema.
-// Only their local tokenizer counts and digests are retained. On a bucket
-// collision, a different full digest always computes its own estimate.
-var nativeConfigCounts struct {
-	sync.RWMutex
-	entries [256]configTokenEstimate
-}
-
-func estimateNativeConfigTokens(text string) int {
-	if len(text) < 4096 {
-		return utils.EstimateTokens(text)
+func startInputEstimate(r service.NativeRequest) <-chan int {
+	if len(r.OriginalRequest) < 32<<10 {
+		return nil
 	}
-	digest := sha256.Sum256([]byte(text))
-	bucket := digest[0]
-	nativeConfigCounts.RLock()
-	entry := nativeConfigCounts.entries[bucket]
-	nativeConfigCounts.RUnlock()
-	if entry.count != 0 && entry.digest == digest {
-		return entry.count
+	select {
+	case estimateSlots <- struct{}{}:
+		result := make(chan int, 1)
+		r.OriginalRequest, r.Observe, r.Managed = nil, nil, nil
+		go func() {
+			defer func() { <-estimateSlots }()
+			result <- nativeInputTokens(r)
+		}()
+		return result
+	default:
+		return nil
 	}
-	count := utils.EstimateTokens(text)
-	nativeConfigCounts.Lock()
-	nativeConfigCounts.entries[bucket] = configTokenEstimate{digest: digest, count: count}
-	nativeConfigCounts.Unlock()
-	return count
 }
 
-func nativeUsage(r service.NativeRequest, out service.NativeTurn) repository.TextUsage {
-	u := repository.TextUsage{InputTokens: utils.EstimateTokens(r.Text) + estimateNativeConfigTokens(r.System) + utils.EstimateTokens(r.ResultContext)}
+func nativeInputTokens(r service.NativeRequest) int {
+	tokens := utils.EstimateTokens(r.Text) + utils.EstimateTokens(r.System) + utils.EstimateTokens(r.ResultContext)
 	if len(r.Tools) != 0 {
 		tools, _ := json.Marshal(r.Tools)
-		u.InputTokens += estimateNativeConfigTokens(string(tools))
+		tokens += utils.EstimateTokens(string(tools))
 	}
-	u.InputTokens += utils.EstimateTokens(r.ResultInline) + utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
+	tokens += utils.EstimateTokens(r.ResultInline) + utils.EstimateTokens(r.ResultFollowup) + utils.EstimateTokens(r.ResultSystem)
 	for _, result := range r.Results {
-		u.InputTokens += utils.EstimateContentTokens(result.Content)
+		tokens += utils.EstimateContentTokens(result.Content)
 	}
 	for _, image := range r.Images {
-		u.InputTokens += utils.EstimateImageBytes(image)
+		tokens += utils.EstimateImageBytes(image)
+	}
+	return tokens
+}
+
+func nativeUsage(r service.NativeRequest, out service.NativeTurn, pending <-chan int) repository.TextUsage {
+	var u repository.TextUsage
+	if pending != nil {
+		u.InputTokens = <-pending
+	} else {
+		u.InputTokens = nativeInputTokens(r)
 	}
 	for _, b := range out.Blocks {
 		u.OutputTokens += utils.EstimateTokens(b.Text) + utils.EstimateTokens(string(b.Input))

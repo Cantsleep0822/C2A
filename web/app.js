@@ -241,7 +241,6 @@ let pageSize = Number($("#page-size").value);
 const CONFIG_FIELDS = [
   "proxy",
   "retry_count",
-  "max_chat_history_length",
   "chat_delete",
   "detailed_api_log",
   "status_check_interval_seconds",
@@ -252,7 +251,6 @@ const CONFIG_FIELDS = [
 
 const CONFIG_DEFAULTS = {
   retry_count: 0,
-  max_chat_history_length: 12000,
   chat_delete: true,
   detailed_api_log: false,
   status_check_interval_seconds: 21600,
@@ -960,6 +958,7 @@ async function checkConnection() {
 }
 
 let chatHistory = [];
+let chatSession;
 let chatImages = [];
 let chatController;
 let chatModelRequest = 0;
@@ -1211,20 +1210,32 @@ async function sendTestChat() {
   const started = performance.now();
   let frame;
   try {
-    const res = await fetch("/v1/chat/completions", {
+    const previous = chatSession?.model === model ? chatSession.id : undefined;
+    chatSession = undefined;
+    const send = (id) => fetch("/v1/chat/completions", {
       method: "POST",
       signal: controller.signal,
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + key,
+        ...(id ? { "X-Native-Session-ID": id } : {}),
       },
       body: JSON.stringify({
         model,
         stream: true,
         reasoning_effort: effort,
-        messages: [...chatHistory, user],
+        messages: id ? [user] : [...chatHistory, user],
       }),
     });
+    let res = await send(previous);
+    // Replay history only when lookup failed before dispatch. Never retry
+    // a partial response, quota pause, or an unconfirmed generation.
+    if (previous && res.status === 422 && res.headers.get("X-Native-Error") === "native_session_lost" &&
+        !res.headers.has("X-Native-Session-ID") && !res.headers.has("X-Native-Original-Request-ID")) {
+      await res.body?.cancel().catch(() => {});
+      controller.signal.throwIfAborted();
+      res = await send();
+    }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw chatFailure(data, res.status, res.headers.get("request-id"));
@@ -1241,6 +1252,8 @@ async function sendTestChat() {
     if (chatController !== controller) return;
     controller.signal.throwIfAborted();
     if (!answer) throw new Error("未收到回答正文");
+    const id = res.headers.get("X-Native-Session-ID");
+    if (id) chatSession = { id, model };
     chatHistory.push(user, { role: "assistant", content: answer });
     hint.textContent = `第 ${chatHistory.length / 2} 轮 · 耗时 ${((performance.now() - started) / 1000).toFixed(1)} 秒`;
   } catch (e) {
@@ -1722,6 +1735,7 @@ function logNativeDetails(log) {
       ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
     ${web ? logMeta(web.existing ? "沿用的网页模型" : "已发送的网页模型", web.model) : ""}
+    ${web?.existing ? logMeta("网页请求", "沿用已有生成", "本次没有重新发送生成提示词或工具定义") : web?.prompt_bytes != null ? logMeta("网页提示词", `${logNumbers.format(web.prompt_bytes)} 字节 · ${web.tool_count || 0} 个工具`, `最近一次已打开的生成 · 前置指令 ${logNumbers.format(web.prefix_bytes || 0)} 字节（含调用方系统指令） · 工具定义、图片和回执另计`) : ""}
     ${d.effort || web?.effort ? logMeta("思考强度", d.effort === "auto" ? "自动 (auto)" : d.effort || web.effort, effortSource(d)) : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
@@ -1743,7 +1757,7 @@ function logNativeDetails(log) {
 function limitDetail(entry) {
   if (!entry.limit_stage && !entry.limit_source) return "";
   const stages = {
-    session_initialization: "初始化", account_lookup: "查询账号", conversation_creation: "创建会话",
+    session_initialization: "初始化", account_lookup: "查询账号", image_upload: "上传图片", conversation_creation: "创建会话",
     thinking_settings: "设置思考", conversation_settings: "设置会话工具", completion: "请求生成",
     stream_prelude: "生成前流事件", stream_error: "流式错误", usage_limit: "生成停止",
     tool_result: "提交回执", upstream_http: "上游请求",
@@ -2277,6 +2291,7 @@ $("#btn-chat-clear").addEventListener("click", () => {
   showChatBusy(false);
   $("#test-hint").textContent = "";
   chatHistory = [];
+  chatSession = undefined;
   chatImages = [];
   loadingImages = 0;
   $("#test-message").value = "";

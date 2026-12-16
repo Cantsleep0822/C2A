@@ -19,7 +19,9 @@ func main() {
 }
 
 func run() error {
-	config.Load()
+	if err := config.Load(); err != nil {
+		return err
+	}
 	if err := repository.InitDB(); err != nil {
 		return fmt.Errorf("数据库初始化失败: %w", err)
 	}
@@ -33,6 +35,7 @@ func run() error {
 	service.StartAccountQuotaMonitor()
 	defer service.CloseAccountQuotaMonitor()
 	defer service.CloseNativeSessions()
-	service.StartAccountStatusMonitor()
+	stopMonitor := service.StartAccountStatusMonitor()
+	defer stopMonitor()
 	return router.RunServer()
 }

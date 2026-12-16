@@ -14,7 +14,10 @@ func AdminLogin(c *gin.Context) {
 	var body struct {
 		Credential string `json:"credential"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
 	if body.Credential == config.Get().AdminPassword && body.Credential != "" {
 		middleware.SetAuthCookie(c, body.Credential)
 		c.JSON(http.StatusOK, gin.H{"role": "admin"})

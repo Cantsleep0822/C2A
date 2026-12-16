@@ -64,9 +64,53 @@ func compatibleNativeTools(active, requested []map[string]any) bool {
 	return true
 }
 
-// EqualToolJSON compares the wire values of tool descriptors. Keep the common
-// byte-identical case cheap, and compare decimal numbers without float64 rounding.
+// Compare decoded JSON directly on the hot receipt path. Object order
+// is irrelevant. Retain wire comparison for typed Go descriptors and use
+// exact decimal arithmetic for large schema bounds.
 func EqualToolJSON(a, b any) bool {
+	switch x := a.(type) {
+	case nil:
+		if b == nil {
+			return true
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x == y
+		}
+	case bool:
+		if y, ok := b.(bool); ok {
+			return x == y
+		}
+	case json.Number:
+		if y, ok := b.(json.Number); ok {
+			return x == y || equalToolNumber(x, y)
+		}
+	case map[string]any:
+		if y, ok := b.(map[string]any); ok {
+			if len(x) != len(y) || (x == nil) != (y == nil) {
+				return false
+			}
+			for key, left := range x {
+				right, present := y[key]
+				if !present || !EqualToolJSON(left, right) {
+					return false
+				}
+			}
+			return true
+		}
+	case []any:
+		if y, ok := b.([]any); ok {
+			if len(x) != len(y) || (x == nil) != (y == nil) {
+				return false
+			}
+			for i := range x {
+				if !EqualToolJSON(x[i], y[i]) {
+					return false
+				}
+			}
+			return true
+		}
+	}
 	left, errA := json.Marshal(a)
 	right, errB := json.Marshal(b)
 	if errA != nil || errB != nil {

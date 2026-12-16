@@ -28,6 +28,12 @@
 
 `max_uses`、域名限制和引用等参数随工具描述符转发。动态过滤使用的 `allowed_callers` 保留。显式直接调用转换为网页 `web_search_v0` 时使用该版本的调用方式。工具版本和参数的执行由网页上游决定。
 
+## 工具选择与会话
+
+默认采用 `auto`。`tool_choice: "none"` 或 `{"type":"none"}` 会跳过远程 MCP 发现并清空提交的工具描述符。已有生成在等待工具回执时不能删除活动工具。独立 JSON 输出依赖网关内部工具，不能与 `none` 同用。强制指定工具或强制调用会返回 400。工具选择语义参考 [Claude 工具定义](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools)。
+
+使用 Responses 的 `previous_response_id` 开启新用户轮次时，工具与指令需按需重发。其余入口用会话头续接时可以省略相同配置。独立远程服务按请求并行发现，工具定义仍按声明顺序合并，工具执行保持原顺序。
+
 ## 工具变更与等待期限
 
 `native.10` 将网页 `tool_use_block_update_delta` 当作诊断显示信息：即使出现新的字段，也不能修改工具 ID、名称或可执行参数；真正参数仍由初始 `input` 与 `input_json_delta` 提供。已完成块的迟到状态/摘要允许消费，不重新打开公开 API 块。单块保留最近 16 次显示更新，单 completion 最多记录 4096 个已结束块。
@@ -36,7 +42,7 @@
 
 失败、取消和过期清理使用与原 completion 匹配的 `completion_request_id` 调用 `stop_response`，单次最多等待 5 秒；正常退出等待有界清理完成。正常工具交付保持原连接。上游拒绝停止或进程被强制杀死时仍可能存在残留生成，日志会说明停止未确认。
 
-Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工具。`native.8` 允许在工具结果回传请求中新增工具、重排数组及修改工具描述、`cache_control`、`eager_input_streaming`；原调用 ID 和结果继续送到原 completion。新增定义会保存至下一次 completion，不能在已经启动的上游流中即时启用。
+Claude Code 可以在模型生成或本地工具执行期间继续发现 MCP 工具。网关允许在工具结果回传请求中新增工具、重排数组及修改工具描述、`cache_control`、`eager_input_streaming`；原调用 ID 和结果继续送到原 completion。新增定义会保存至下一次 completion，不能在已经启动的上游流中即时启用。
 
 活动工具的 schema、调用权限、执行器（客户端或远程 MCP）及 MCP 连接身份在等待结果期间固定。此类变更返回 409 和 `x-should-retry:false`，需按原定义回传结果后在下一 completion 修改。省略 `tools` 继承会话工具，显式 `tools: []` 在新 completion 清空。完整结束后的普通用户轮次可以替换工具和 system。
 

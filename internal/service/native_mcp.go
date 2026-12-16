@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"claude2api"
+	"claude2api/internal/utils"
 )
 
 // MCPConfig is supplied by the authenticated API caller. Credentials are only
@@ -113,44 +114,9 @@ func hasMCPStructuredText(content []map[string]any, structured json.RawMessage) 
 	return false
 }
 
-func publicMCPAddress(ip net.IP) bool {
-	return ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() &&
-		!ipInCIDR(ip, "100.64.0.0/10") && !ipInCIDR(ip, "198.18.0.0/15") && !ipInCIDR(ip, "192.0.0.0/24")
-}
-func ipInCIDR(ip net.IP, cidr string) bool {
-	_, network, _ := net.ParseCIDR(cidr)
-	return network.Contains(ip)
-}
-
 func newMCPClient() *http.Client {
 	transport := &http.Transport{TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second, MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second}
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("MCP DNS resolution failed")
-		}
-		if len(addresses) == 0 {
-			return nil, fmt.Errorf("MCP host has no addresses")
-		}
-		for _, addr := range addresses {
-			if !publicMCPAddress(addr.IP) {
-				return nil, fmt.Errorf("MCP requires a public HTTPS endpoint")
-			}
-		}
-		var last error
-		for _, addr := range addresses {
-			conn, e := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
-			if e == nil {
-				return conn, nil
-			}
-			last = e
-		}
-		return nil, last
-	}
+	transport.DialContext = utils.DialPublic
 	return &http.Client{Transport: transport, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("MCP redirects are not allowed") }}
 }
 
@@ -159,7 +125,7 @@ func DiscoverMCP(ctx context.Context, cfg MCPConfig) ([]map[string]any, map[stri
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return nil, nil, fmt.Errorf("MCP server requires an HTTPS URL without userinfo or fragment")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && !publicMCPAddress(ip) {
+	if ip := net.ParseIP(u.Hostname()); ip != nil && !utils.PublicAddress(ip) {
 		return nil, nil, fmt.Errorf("MCP requires a public HTTPS endpoint")
 	}
 	return discoverMCP(ctx, cfg, newMCPClient())
@@ -170,7 +136,7 @@ func discoverMCP(ctx context.Context, cfg MCPConfig, client *http.Client) ([]map
 	var initialized struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": strings.TrimPrefix(strings.TrimSpace(claude2api.Version), "v")}}, &initialized); err != nil {
+	if err := connection.rpc(ctx, "initialize", map[string]any{"protocolVersion": connection.version, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "native-web-gateway", "version": strings.TrimLeft(strings.TrimSpace(claude2api.Version), "vV")}}, &initialized); err != nil {
 		return nil, nil, err
 	}
 	if initialized.ProtocolVersion != "" {

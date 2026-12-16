@@ -203,9 +203,12 @@ type NativeOutputLimit struct {
 }
 
 type NativeWebGeneration struct {
-	Model    string `json:"model"`
-	Effort   string `json:"effort,omitempty"`
-	Existing bool   `json:"existing,omitempty"`
+	PromptBytes int    `json:"prompt_bytes,omitempty"`
+	PrefixBytes int    `json:"prefix_bytes,omitempty"`
+	ToolCount   int    `json:"tool_count,omitempty"`
+	Model       string `json:"model"`
+	Effort      string `json:"effort,omitempty"`
+	Existing    bool   `json:"existing,omitempty"`
 }
 
 type NativeLogMilestone struct {

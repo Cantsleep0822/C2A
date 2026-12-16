@@ -612,14 +612,15 @@ func ServeReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool) {
 		// Accounting is best effort: a new web prompt/attachment shape must not
 		// reject a request or hide the upstream quota response. Forward the
 		// original bytes and let Claude.ai validate its own completion schema.
-		_ = json.Unmarshal(body, &message)
-		// Decode dispatch metadata separately: a newer prompt/attachment shape
-		// must not erase the model used by admission, quota observation or logs.
-		var metadata struct {
-			Model string `json:"model"`
+		if err := json.Unmarshal(body, &message); err != nil {
+			// Recover the model even if a new upstream attachment shape is unknown.
+			var metadata struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(body, &metadata)
+			message.Model = metadata.Model
 		}
-		_ = json.Unmarshal(body, &metadata)
-		pc.model, message.Model = metadata.Model, metadata.Model
+		pc.model = message.Model
 		if trace := middleware.MirrorAuditFrom(r); trace != nil {
 			trace.Model = pc.model
 			trace.RequestShape = utils.MirrorRequestShape(body)

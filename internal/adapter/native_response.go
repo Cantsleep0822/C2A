@@ -126,14 +126,11 @@ func DeleteNativeSession(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stream, includeUsage bool, input any) {
+func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, endpoint, requestedModel string, stream, includeUsage bool, input any) {
 	started := time.Now()
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
-		apiError(c, http.StatusBadRequest, "request body must be an object")
-		return
-	}
-	key, digest, err := nativeAdmissionKey(c, body, endpoint, input)
+	model := modelOrDefault(requestedModel)
+	body := options.fields(requestedModel)
+	key, digest, err := nativeAdmissionKey(c, raw, endpoint, input)
 	if err != nil {
 		c.Set("native_admission_audit", admissionAudit(body, endpoint, model, stream, input))
 		nativeAPIError(c, err)
@@ -195,6 +192,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var heartbeat *sseWriter
 	var usage repository.TextUsage
 	usageComputed := false
+	var pendingEstimate <-chan int
 	r, err := prepareNative(c, raw, body, endpoint, model, input)
 	model = r.Model // Stream, response, accounting and logs use the same effective model.
 	timing.trace.details.Effort = r.Thinking.Effort
@@ -231,7 +229,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		c.Set("api_logged", true)
 		// Selecting an account alone does not submit input to the model.
 		if !usageComputed && (err == nil || out.Account != "" && !out.NoModelUsage) {
-			usage = nativeUsage(r, out)
+			usage = nativeUsage(r, out, pendingEstimate)
 		}
 		logNative(c, raw, endpoint, model, stream, r, out, err, timing, usage)
 	}()
@@ -252,6 +250,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		nativeAPIError(c, err)
 		return
 	}
+	pendingEstimate = startInputEstimate(r)
 	c.Header("X-Tool-Protocol", "native-web")
 	c.Header("X-Usage-Source", "estimated")
 	if len(r.Freeform) > 0 || len(r.Managed) > 0 || r.HasResultContext() {
@@ -263,7 +262,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 	var metadata map[string]json.RawMessage
 	var emit func(service.NativeEvent)
 	startOutput := func() {
-		wire = newNativeOutput(c, endpoint, model, metadata)
+		wire = newNativeOutput(c, endpoint, model, r.ResponseID, r.PreviousResponseID, metadata)
 		// Messages and Responses may have sent keepalives before the
 		// output object existed. Count these without changing dispatch.
 		if heartbeat != nil && heartbeat != wire.sseWriter {
@@ -448,7 +447,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		c.Header("X-Native-Continuation-Mode", out.ContinuationMode)
 	}
 	if err == nil && (!stream || endpoint != "chat/completions" || includeUsage || outputSchema != nil || len(deferredTool) != 0) {
-		usage = nativeUsage(r, out)
+		usage = nativeUsage(r, out, pendingEstimate)
 		usageComputed = true
 	}
 	if err == nil && outputSchema != nil {
@@ -528,7 +527,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, endpoint, model string, st
 		return
 	}
 	beforeWrite := len(c.Errors)
-	c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
+	c.JSON(200, nativeObject(endpoint, model, out, usage, time.Now().Unix()))
 	if len(c.Errors) > beforeWrite || c.Request.Context().Err() != nil {
 		err = &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Native JSON response delivery could not be confirmed"}
 	}
@@ -777,7 +776,8 @@ func nativeIncomplete(reason string) bool {
 	return reason == "max_tokens" || reason == "model_context_window_exceeded" || reason == "tool_use_limit"
 }
 
-func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, id string, created int64) gin.H {
+func nativeObject(endpoint, model string, out service.NativeTurn, u repository.TextUsage, created int64) gin.H {
+	id := strings.TrimPrefix(out.ResponseID, "resp_")
 	if id == "" {
 		id = shortID()
 	}
@@ -862,7 +862,7 @@ func nativeResponsesObject(model string, out service.NativeTurn, u repository.Te
 			signed = append(signed, b)
 		}
 	}
-	obj := responseEnvelope("resp_"+id, model, "completed", text.String(), created)
+	obj := responseEnvelope("resp_"+id, model, "completed", text.String(), created, out.PreviousResponseID)
 	if nativeIncomplete(out.StopReason) {
 		obj["status"] = "incomplete"
 		reason := "max_output_tokens"
@@ -883,49 +883,54 @@ func nativeResponsesObject(model string, out service.NativeTurn, u repository.Te
 
 type nativeOutput struct {
 	*sseWriter
-	timing              *nativeStreamTiming
-	metadata            map[string]json.RawMessage
-	endpoint, model, id string
-	created             int64
-	message             *messageStream
-	chat                *chatStream
-	response            *responseStream
-	blocks              map[int]service.NativeBlock
-	items               map[int]gin.H
-	toolIndexes         map[int]int
-	toolCount           int
-	argumentsSent       map[int]bool
-	messageIndexes      map[int]int
-	serverItems         map[string]int
-	reasoning           map[int]*strings.Builder
-	requestID           string
+	timing                        *nativeStreamTiming
+	metadata                      map[string]json.RawMessage
+	endpoint, model, id, previous string
+	created                       int64
+	message                       *messageStream
+	chat                          *chatStream
+	response                      *responseStream
+	blocks                        map[int]service.NativeBlock
+	items                         map[int]gin.H
+	toolIndexes                   map[int]int
+	toolCount                     int
+	argumentsSent                 map[int]bool
+	messageIndexes                map[int]int
+	serverItems                   map[string]int
+	reasoning                     map[int]*strings.Builder
+	requestID                     string
 }
 
-func newNativeOutput(c *gin.Context, endpoint, model string, metadata ...map[string]json.RawMessage) *nativeOutput {
-	n := &nativeOutput{endpoint: endpoint, model: model, id: shortID(), created: time.Now().Unix(), blocks: map[int]service.NativeBlock{}, items: map[int]gin.H{}, toolIndexes: map[int]int{}, argumentsSent: map[int]bool{}, messageIndexes: map[int]int{}, serverItems: map[string]int{}, reasoning: map[int]*strings.Builder{}}
+func newNativeOutput(c *gin.Context, endpoint, model, responseID, previous string, metadata map[string]json.RawMessage) *nativeOutput {
+	id := strings.TrimPrefix(responseID, "resp_")
+	if id == "" {
+		id = shortID()
+	}
+	n := &nativeOutput{endpoint: endpoint, model: model, id: id, previous: previous, created: time.Now().Unix(), metadata: metadata, blocks: map[int]service.NativeBlock{}, argumentsSent: map[int]bool{}}
 	n.sseWriter = newSSE(c)
 	n.sseWriter.writeTimeout = nativeStreamWriteTimeout
 	n.requestID = c.GetString("request_id")
-	if len(metadata) > 0 {
-		n.metadata = metadata[0]
-	}
 	switch endpoint {
 	case "messages":
+		n.messageIndexes = make(map[int]int)
 		n.message = &messageStream{n.sseWriter, -1}
 		msg := gin.H{"id": "msg_" + n.id, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": gin.H{"input_tokens": 0, "output_tokens": 0}}
 		if len(metadata) > 0 {
-			for key, value := range metadata[0] {
+			for key, value := range metadata {
 				msg[key] = value
 			}
 		}
 		n.message.event("message_start", gin.H{"type": "message_start", "message": msg})
 	case "chat/completions":
+		n.toolIndexes = make(map[int]int)
 		n.chat = &chatStream{n.sseWriter, "chatcmpl-" + n.id, model, n.created}
 		n.chat.send(gin.H{"role": "assistant"}, nil)
 	default:
+		n.items = make(map[int]gin.H)
+		n.toolIndexes = make(map[int]int)
+		n.serverItems = make(map[string]int)
 		n.response = &responseStream{sseWriter: n.sseWriter}
-		obj := responseObject("resp_"+n.id, model, "in_progress", "", n.created)
-		obj["output"] = []any{}
+		obj := responseEnvelope("resp_"+n.id, model, "in_progress", "", n.created, n.previous)
 		n.response.emit("response.created", gin.H{"response": obj})
 		n.response.emit("response.in_progress", gin.H{"response": obj})
 	}
@@ -1169,7 +1174,7 @@ func (n *nativeOutput) fail(err error, sessionID string) {
 		n.chat.done()
 		return
 	}
-	obj := responseObject("resp_"+n.id, n.model, "failed", "", n.created)
+	obj := responseEnvelope("resp_"+n.id, n.model, "failed", "", n.created, n.previous)
 	obj["error"] = payload
 	n.response.emit("response.failed", gin.H{"response": obj})
 }

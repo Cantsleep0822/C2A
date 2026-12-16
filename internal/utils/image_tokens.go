@@ -11,6 +11,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -62,68 +63,67 @@ func ToolArgumentField(parent map[string]any, key string) bool {
 // EstimateContentTokens excludes image encodings from text tokenization. It is
 // still an estimate: the website does not expose a Claude tokenizer contract.
 func EstimateContentTokens(value any) int {
-	images := 0
-	if blocks, ok := value.([]any); ok {
-		// Tool receipts have already been decoded. Estimate images before the
-		// JSON round trip below so it never copies their Base64 payloads.
-		var clean []any
-		for i, item := range blocks {
-			block, _ := item.(map[string]any)
-			if source, ok := APIImageSource(block); ok {
-				if clean == nil {
-					clean = slices.Clone(blocks)
-				}
-				images += EstimateImageTokens(source)
-				clean[i] = map[string]string{"type": "image"}
-			}
-		}
-		if clean != nil {
-			value = clean
-		}
+	if s, ok := value.(string); ok {
+		return EstimateTokens(s)
 	}
-	var data []byte
-	switch v := value.(type) {
-	case string:
-		return EstimateTokens(v)
-	case json.RawMessage:
-		data = v
-	default:
-		var err error
-		data, err = json.Marshal(value)
-		if err != nil {
+	if raw, ok := value.(json.RawMessage); ok {
+		var decoded any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if decoder.Decode(&decoded) != nil {
 			return 0
 		}
+		value = decoded
 	}
-	var decoded any
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if decoder.Decode(&decoded) != nil {
+	clean, images := withoutImageData(value)
+	data, err := json.Marshal(clean)
+	if err != nil {
 		return 0
 	}
-	var visit func(any) any
-	visit = func(value any) any {
-		switch v := value.(type) {
-		case map[string]any:
-			if source, ok := APIImageSource(v); ok {
-				images += EstimateImageTokens(source)
-				return map[string]any{"type": "image"}
+	return EstimateTokens(string(data)) + images
+}
+
+// Tool results already contain JSON values. Clone only paths with media,
+// leaving the exact original content available to delivery and recovery.
+func withoutImageData(value any) (any, int) {
+	total := 0
+	switch v := value.(type) {
+	case map[string]any:
+		if source, ok := APIImageSource(v); ok {
+			return map[string]string{"type": "image"}, EstimateImageTokens(source)
+		}
+		var out map[string]any
+		for k, child := range v {
+			if ToolArgumentField(v, k) {
+				continue
 			}
-			for key, child := range v {
-				// Executable input/schema data is text, even if it happens to
-				// resemble a media envelope.
-				if !ToolArgumentField(v, key) {
-					v[key] = visit(child)
+			if clean, n := withoutImageData(child); n != 0 {
+				if out == nil {
+					out = maps.Clone(v)
 				}
-			}
-		case []any:
-			for i, child := range v {
-				v[i] = visit(child)
+				out[k] = clean
+				total += n
 			}
 		}
-		return value
+		if out != nil {
+			return out, total
+		}
+	case []any:
+		var out []any
+		for i, child := range v {
+			if clean, n := withoutImageData(child); n != 0 {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = clean
+				total += n
+			}
+		}
+		if out != nil {
+			return out, total
+		}
 	}
-	clean, _ := json.Marshal(visit(decoded))
-	return EstimateTokens(string(clean)) + images
+	return value, 0
 }
 
 // Use a bounded vision approximation after scaling to the usual image

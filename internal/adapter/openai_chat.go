@@ -65,20 +65,13 @@ func GetModel(c *gin.Context) {
 }
 
 type openAIChatRequest struct {
+	nativeOptions
 	Model         string          `json:"model"`
 	Messages      []openAIMessage `json:"messages"`
 	Stream        bool            `json:"stream"`
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	Tools             json.RawMessage `json:"tools"`
-	ParallelToolCalls json.RawMessage `json:"parallel_tool_calls"`
-	ToolChoice        json.RawMessage `json:"tool_choice"`
-	MaxTokens         int             `json:"max_tokens"`
-	MaxCompletion     int             `json:"max_completion_tokens"`
-	Temperature       *float64        `json:"temperature"`
-	TopP              *float64        `json:"top_p"`
-	Stop              json.RawMessage `json:"stop"`
 }
 
 type openAIMessage struct {
@@ -94,25 +87,21 @@ type openAIToolCall struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
+		Name string `json:"name"`
 	} `json:"function"`
 	Custom struct {
-		Name  string `json:"name"`
-		Input string `json:"input"`
+		Name string `json:"name"`
 	} `json:"custom"`
 }
 
-// normalizeMessages 归一化消息并抽出图片。
-func normalizeOpenAIChatMessages(msgs []openAIMessage, native bool) ([]Message, []string) {
+// normalizeOpenAIChatMessages 归一化消息并抽出图片。
+func normalizeOpenAIChatMessages(msgs []openAIMessage) ([]Message, []string) {
 	var images []string
 	historyStart := 0
-	if native {
-		for i := len(msgs) - 1; i > 0; i-- {
-			if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
-				historyStart = i
-				break
-			}
+	for i := len(msgs) - 1; i > 0; i-- {
+		if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
+			historyStart = i
+			break
 		}
 	}
 	out := make([]Message, 0, len(msgs)-historyStart)
@@ -123,21 +112,13 @@ func normalizeOpenAIChatMessages(msgs []openAIMessage, native bool) ([]Message, 
 		var text string
 		var imgs []string
 		// The native result parser preserves structured receipt content.
-		if !native || m.Role != "tool" {
+		if m.Role != "tool" {
 			text, imgs = flattenContent(m.Content)
 		}
 		images = append(images, imgs...)
-		am := Message{Role: m.Role, Content: text, ToolCallID: m.ToolCallID, images: imgs}
-		for _, tc := range m.ToolCalls {
-			if tc.Type == "custom" {
-				am.ToolCalls = append(am.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Custom.Name, Arguments: tc.Custom.Input})
-				continue
-			}
-			am.ToolCalls = append(am.ToolCalls, ToolCall{
-				ID:        tc.ID,
-				Name:      tc.Function.Name,
-				Arguments: tc.Function.Arguments,
-			})
+		am := Message{Role: m.Role, Content: text, images: imgs}
+		if n := len(m.ToolCalls); n != 0 {
+			am.HasCall, am.LastCallID = true, m.ToolCalls[n-1].ID
 		}
 		out = append(out, am)
 	}
@@ -161,11 +142,11 @@ func flattenContent(raw json.RawMessage) (string, []string) {
 	var images []string
 	for _, item := range arr {
 		switch item["type"] {
-		case "text":
+		case "input_text", "output_text", "text":
 			if t, ok := item["text"].(string); ok {
 				texts = append(texts, t)
 			}
-		case "image_url":
+		case "input_image", "image_url":
 			var source string
 			switch image := item["image_url"].(type) {
 			case string:
@@ -192,66 +173,7 @@ func OpenAIChat(c *gin.Context) {
 		apiError(c, http.StatusBadRequest, "messages 不能为空")
 		return
 	}
-	model := modelOrDefault(req.Model)
-	if useNative() {
-		serveNative(c, raw, "chat/completions", model, req.Stream, req.StreamOptions.IncludeUsage, &req)
-		return
-	}
-	msgs, images := normalizeOpenAIChatMessages(req.Messages, false)
-
-	tools := parseTools(req.Tools)
-	prompt, err := buildPrompt(msgs, images, tools, allowParallel(req.ParallelToolCalls), req.ToolChoice)
-	if err != nil {
-		apiError(c, http.StatusBadRequest, "图片处理失败: "+err.Error())
-		return
-	}
-	prompt.RawRequest = raw
-	model, prompt.Thinking, err = legacyModelOptions(raw, model, msgs, len(tools) == 0 && c.GetHeader("X-Native-Session-ID") == "")
-	if err != nil {
-		apiError(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	prompt.MaxTokens, prompt.Temperature, prompt.TopP, prompt.Stop = req.MaxTokens, req.Temperature, req.TopP, parseStops(req.Stop)
-	if prompt.MaxTokens == 0 {
-		prompt.MaxTokens = req.MaxCompletion
-	}
-	if len(tools) > 0 {
-		if req.Stream {
-			openAIToolStream(c, model, prompt, req.StreamOptions.IncludeUsage)
-		} else {
-			openAIToolNonStream(c, model, prompt)
-		}
-		return
-	}
-
-	if req.Stream {
-		openAIStream(c, model, prompt, req.StreamOptions.IncludeUsage)
-	} else {
-		openAINonStream(c, model, prompt)
-	}
-}
-
-func openAINonStream(c *gin.Context, model string, prompt service.Prompt) {
-	content, usage, ok := runNonStream(c, "chat/completions", model, prompt)
-	if !ok {
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"id":      "chatcmpl-" + shortID(),
-		"object":  "chat.completion",
-		"created": time.Now().Unix(),
-		"model":   model,
-		"choices": []gin.H{{
-			"index":         0,
-			"message":       gin.H{"role": "assistant", "content": content},
-			"finish_reason": "stop",
-		}},
-		"usage": gin.H{
-			"prompt_tokens":     usage.InputTokens,
-			"completion_tokens": usage.OutputTokens + usage.ThinkingTokens,
-			"total_tokens":      usage.InputTokens + usage.OutputTokens + usage.ThinkingTokens,
-		},
-	})
+	serveNative(c, raw, &req.nativeOptions, "chat/completions", req.Model, req.Stream, req.StreamOptions.IncludeUsage, &req)
 }
 
 type chatStream struct {
@@ -259,10 +181,6 @@ type chatStream struct {
 	id      string
 	model   string
 	created int64
-}
-
-func newChatStream(c *gin.Context, model string) *chatStream {
-	return &chatStream{newSSE(c), "chatcmpl-" + shortID(), model, time.Now().Unix()}
 }
 
 // A Chat stream emits one choice per delta. Avoid rebuilding and sorting
@@ -309,115 +227,4 @@ func (s *chatStream) finishDelta(delta gin.H, reason string, usage repository.Te
 		})
 	}
 	s.done()
-}
-
-func openAIStream(c *gin.Context, model string, prompt service.Prompt, includeUsage bool) {
-	stream := newChatStream(c, model)
-	stream.send(gin.H{"role": "assistant"}, nil)
-	_, usage, err := runAndCollect("chat/completions", model, true, prompt, func(text string) {
-		stream.send(gin.H{"content": text}, nil)
-	})
-	if err != nil {
-		stream.send(gin.H{"content": "\n[错误] " + err.Error()}, nil)
-	}
-	stream.finish("stop", usage, includeUsage)
-}
-
-// openAIToolNonStream 带 tools 的非流式：解析标签协议后输出 tool_calls 或最终答案。
-func openAIToolNonStream(c *gin.Context, model string, prompt service.Prompt) {
-	raw, usage, ok := runNonStream(c, "chat/completions", model, prompt)
-	if !ok {
-		return
-	}
-
-	// 容错解析：上游不遵守标签协议时降级为纯文本，不报错。
-	parsed := ParseTaggedOutputTolerant(raw)
-
-	message := gin.H{"role": "assistant"}
-	finish := "stop"
-	if parsed.IsToolCall() {
-		toolCalls := make([]gin.H, 0, len(parsed.ToolCalls))
-		for _, tc := range parsed.ToolCalls {
-			toolCalls = append(toolCalls, gin.H{
-				"id":   newToolCallID(),
-				"type": "function",
-				"function": gin.H{
-					"name":      tc.Name,
-					"arguments": argsJSON(tc.Arguments),
-				},
-			})
-		}
-		if parsed.Thinking != "" {
-			message["content"] = "<think>" + parsed.Thinking + "</think>"
-		} else {
-			message["content"] = nil
-		}
-		message["tool_calls"] = toolCalls
-		finish = "tool_calls"
-	} else {
-		message["content"] = formatOpenAITaggedAnswer(parsed)
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"id":      "chatcmpl-" + shortID(),
-		"object":  "chat.completion",
-		"created": time.Now().Unix(),
-		"model":   model,
-		"choices": []gin.H{{
-			"index":         0,
-			"message":       message,
-			"finish_reason": finish,
-		}},
-		"usage": gin.H{
-			"prompt_tokens":     usage.InputTokens,
-			"completion_tokens": usage.OutputTokens + usage.ThinkingTokens,
-			"total_tokens":      usage.InputTokens + usage.OutputTokens + usage.ThinkingTokens,
-		},
-	})
-}
-
-// openAIToolStream 带 tools 的流式：把标签事件转成 OpenAI delta。
-func openAIToolStream(c *gin.Context, model string, prompt service.Prompt, includeUsage bool) {
-	stream := newChatStream(c, model)
-	stopReason := "stop"
-	toolIndex := 0
-
-	_, usage, err := runTaggedStream("chat/completions", model, prompt, func(ev TaggedStreamEvent) {
-		switch ev.Type {
-		case EventMessageStart:
-			stream.send(gin.H{"role": "assistant", "content": ""}, nil)
-		case EventBlockStart:
-			if ev.BlockType == BlockThinking {
-				stream.send(gin.H{"content": "<think>"}, nil)
-			}
-		case EventBlockDelta:
-			if ev.Text != "" {
-				stream.send(gin.H{"content": ev.Text}, nil)
-			}
-		case EventBlockEnd:
-			if ev.BlockType == BlockThinking {
-				stream.send(gin.H{"content": "</think>"}, nil)
-			}
-		case EventToolCall:
-			stopReason = "tool_calls"
-			// 先发出带 id/name 的分片，再发出 arguments 分片。
-			stream.send(gin.H{"tool_calls": []gin.H{{
-				"index":    toolIndex,
-				"id":       newToolCallID(),
-				"type":     "function",
-				"function": gin.H{"name": ev.Name, "arguments": ""},
-			}}}, nil)
-			if args := argsJSON(ev.Arguments); args != "" {
-				stream.send(gin.H{"tool_calls": []gin.H{{
-					"index":    toolIndex,
-					"function": gin.H{"arguments": args},
-				}}}, nil)
-			}
-			toolIndex++
-		}
-	})
-	if err != nil {
-		stream.send(gin.H{"content": "\n[错误] " + err.Error()}, nil)
-	}
-	stream.finish(stopReason, usage, includeUsage)
 }

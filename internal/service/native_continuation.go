@@ -11,7 +11,7 @@ import (
 )
 
 func (m *NativeManager) restoreCompleted(ctx context.Context, r NativeRequest) (*nativeSession, error) {
-	if m.resumeBackend == nil || (config.Get().ChatDelete && !m.recoveryPolicy.enabled) || r.Continue || r.CloseAfterTurn ||
+	if r.PreviousResponseID != "" || m.resumeBackend == nil || (config.Get().ChatDelete && !m.recoveryPolicy.enabled) || r.Continue || r.CloseAfterTurn ||
 		len(r.Results) != 0 || (r.ResumeID == "" && r.HistoryID == "") {
 		return nil, nil
 	}

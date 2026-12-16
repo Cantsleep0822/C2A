@@ -8,8 +8,10 @@ import (
 
 func NativeCapabilities(c *gin.Context) {
 	c.JSON(200, gin.H{
-		"protocol":          "native-web",
-		"upstream_verified": false,
+		"protocol":             "native-web",
+		"tool_choice":          []string{"auto", "none"},
+		"previous_response_id": gin.H{"scope": "latest live Responses turn, same API credential, model and process", "branching": false, "persistent": false, "store_false_linkable": false},
+		"upstream_verified":    false,
 		"quota_continuation": gin.H{
 			"mode":         "tool_evidence",
 			"trigger":      "For an existing conversation rejected before generation, verify the terminal checkpoint using the source conversation. Quota stops in flight require a known delivery state.",
@@ -78,7 +80,7 @@ func NativeCapabilities(c *gin.Context) {
 		"web_search":             "Direct search and compatible direct web_fetch use the Claude.ai hosted browser. Claude.ai chooses the search mode. An explicit mode=standard or extended on web_search is sent as a per-request preference.",
 		"web_tool_compatibility": "On a pre-stream HTTP 400 invalid_request_error, requests with direct browsing may retry once without optional Claude API server tool descriptors. Client tools, overrides, and requests with deferred tools or programmatic caller dependencies retain their original requirements. The fallback reports X-Native-Tools-Omitted and logs the omitted types.",
 		"structured_output":      "Standalone object outputs on Messages, Chat Completions and Responses use a native tool schema and local JSON Schema validation before SSE or JSON publication. This validates successful replies without grammar-constrained decoding. External schema resources and mixing structured output with caller tools or live sessions are unsupported.",
-		"unsupported":            []string{"grammar constrained decoding", "unrecognized Lark grammars", "OpenAI cached web search", "OpenAI Responses WebSocket", "OpenAI vector stores/file_search", "OpenAI file/container IDs", "MCP interactive approval", "MCP legacy SSE transport", "tool_choice other than auto", "strict tool argument decoding", "purchased API balance endpoints"},
+		"unsupported":            []string{"grammar constrained decoding", "unrecognized Lark grammars", "OpenAI cached web search", "OpenAI Responses WebSocket", "OpenAI vector stores/file_search", "OpenAI file/container IDs", "MCP interactive approval", "MCP legacy SSE transport", "forced tool_choice (any, required, named)", "strict tool argument decoding", "purchased API balance endpoints"},
 		"note":                   "Hosted tool availability and accepted tool versions depend on the Claude.ai account and web backend.",
 	})
 }

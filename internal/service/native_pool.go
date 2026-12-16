@@ -67,28 +67,15 @@ func (m *NativeManager) refreshMissingModels(ctx context.Context, accounts []rep
 	return accounts, nil
 }
 
-// Official quota deadlines remain valid until reset, including after restart.
-func nativeQuotaReset(a repository.Account, now time.Time) time.Time {
-	var reset time.Time
-	if a.UsageUpdatedAt == nil {
-		return reset
-	}
-	for _, limit := range usageLimits(a.Usage, *a.UsageUpdatedAt, now) {
-		if limit.Scope == "all" && limit.Until.After(reset) {
-			reset = limit.Until
-		}
-	}
-	return reset
-}
-
 func (m *NativeManager) accountReason(a repository.Account, model string, now time.Time) (string, time.Time) {
 	if !AccountUsable(&a) {
 		return "unusable", time.Time{}
 	}
-	if a.SubscriptionPlan == "" || len(AccountModels(&a)) == 0 {
+	listed, supported := modelAvailability(&a, model)
+	if !listed {
 		return "models_unknown", time.Time{}
 	}
-	if model != "" && !AccountSupportsModel(&a, model) {
+	if !supported {
 		return "model_unavailable", time.Time{}
 	}
 	if reset := m.quotas.blocked(a, model, now); !reset.IsZero() {
@@ -287,7 +274,7 @@ func (m *NativeManager) rememberSetupDenial(account string, stage nativeSetupSta
 }
 
 // chooseAccount is called with m.mu held; no database or network I/O here.
-func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time, use nativeAccountUse) (string, error) {
+func (m *NativeManager) chooseAccount(accounts []repository.Account, model string, now time.Time, use nativeAccountUse) (*repository.Account, error) {
 	counts := map[string]int{"total": len(accounts)}
 	chosen := ""
 	chosenIndex := -1
@@ -325,7 +312,7 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		// Rotate equal-load candidates so short sequential requests do not
 		// repeatedly drain the first account. Existing sessions stay pinned.
 		m.nextAccount = (chosenIndex + 1) % len(accounts)
-		return chosen, nil
+		return &accounts[chosenIndex], nil
 	}
 	e := &NativeError{Status: 503, Code: "native_accounts_missing", Message: "No accounts are stored in the database; import an account in the dashboard", Details: counts}
 	switch {
@@ -348,7 +335,7 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 	if !earliest.IsZero() {
 		e.RetryAfter = max(1, int(earliest.Sub(now).Seconds()+0.999))
 	}
-	return "", e
+	return nil, e
 }
 
 func nativeAccountSetupDenials(account repository.Account, now time.Time) map[nativeSetupStage]time.Time {

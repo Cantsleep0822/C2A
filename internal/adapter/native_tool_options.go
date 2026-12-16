@@ -183,6 +183,9 @@ func prepareNativeTools(ctx context.Context, body map[string]json.RawMessage, en
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if len(managedTools) == 0 {
+		return tools, nil, freeform, nil
+	}
 	tools = append(tools, managedTools...)
 	names := make(map[string]bool, len(tools))
 	for _, tool := range tools {

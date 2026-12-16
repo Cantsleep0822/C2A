@@ -1,7 +1,6 @@
 package service
 
 import (
-	"encoding/json"
 	"slices"
 
 	"claude2api/internal/repository"
@@ -54,51 +53,3 @@ func (account ClaudeAccount) userInfoForOrganization(id string) *UserInfo {
 	}
 	return info
 }
-
-// SseEvent 是 completion SSE 事件。
-type SseEvent struct {
-	Type         string `json:"type"`
-	StopReason   string `json:"stop_reason"`
-	ContentBlock struct {
-		Type string `json:"type"`
-	} `json:"content_block"`
-	Delta struct {
-		Type        string `json:"type"`
-		Text        string `json:"text"`
-		Thinking    string `json:"thinking"`
-		PartialJSON string `json:"partial_json"`
-		StopReason  string `json:"stop_reason"`
-	} `json:"delta"`
-	Error struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error"`
-}
-
-// Prompt 是协议适配层交给上游实现的输入。
-type Prompt struct {
-	Thinking    ThinkingOptions
-	Text        string
-	Images      [][]byte
-	TaggedTools bool
-	RawRequest  json.RawMessage
-	ForceInline bool
-	MaxTokens   int
-	Temperature *float64
-	TopP        *float64
-	Stop        []string
-}
-
-type CompletionResult struct {
-	Account    string
-	StatusCode int
-	Usage      *repository.UsageRecord
-}
-
-type CompletionError struct {
-	StatusCode int
-	Err        error
-}
-
-func (e *CompletionError) Error() string { return e.Err.Error() }
-func (e *CompletionError) Unwrap() error { return e.Err }

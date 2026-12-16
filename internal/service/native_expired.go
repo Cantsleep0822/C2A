@@ -355,6 +355,58 @@ func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeS
 	if err != nil {
 		return err
 	}
+	return m.prepareRecoveryHistory(ctx, s, saved, r, snapshot)
+}
+
+// Incremental requests omit completed turns. Resolve their known parent only
+// on handoff, without retaining another transcript or fetching one on the
+// normal path. The current (possibly incomplete) turn is accounted for by
+// observed blocks and receipts, never copied from the snapshot.
+func (m *NativeManager) recoverIncrementalHistory(ctx context.Context, s *nativeSession, r NativeRequest) error {
+	reader, ok := s.backend.(nativeSnapshotReader)
+	if !ok {
+		return errors.New("source_snapshot_unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	probe, stop := context.WithTimeout(ctx, 5*time.Second)
+	snapshot, err := reader.sourceSnapshot(probe)
+	stop()
+	if err != nil || snapshot == nil || snapshot.ID == "" || snapshot.ID != s.conversationID() {
+		return errors.New("source_snapshot_unavailable")
+	}
+	prior := &nativeSession{parent: s.recoveryParent, backend: s.backend}
+	r.System, r.Text, r.Tools, r.Managed, r.Freeform = s.system, s.recoveryTask, s.tools, s.managed, s.freeform
+	if err := m.prepareRecoveryHistory(ctx, prior, nil, r, snapshot); err != nil {
+		return err
+	}
+	if reason := s.quotaWebHistoryReason(); reason != "" {
+		return errors.New(reason)
+	}
+	for _, record := range s.webHistory.Records {
+		prior.webHistory.keep(record.Call)
+		prior.webHistory.keep(*record.Result)
+	}
+	maps.Copy(prior.webCalls, s.webCalls)
+	if reason := prior.quotaWebHistoryReason(); reason != "" {
+		return errors.New(reason)
+	}
+	if prior.toolHistory.actions == nil {
+		prior.toolHistory.actions = s.toolHistory.actions
+	} else {
+		maps.Copy(prior.toolHistory.actions, s.toolHistory.actions)
+	}
+	if len(prior.toolHistory.actions) > nativePendingToolHistoryLimit {
+		return errors.New("source_history_incomplete")
+	}
+	maps.Copy(prior.contextToolIDs, s.contextToolIDs)
+	s.recoveryParent, s.recoveryHistory = "", prior.recoveryHistory
+	s.contextToolIDs, s.toolHistory.actions = prior.contextToolIDs, prior.toolHistory.actions
+	s.webHistory, s.webCalls = prior.webHistory, prior.webCalls
+	return nil
+}
+
+func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSession, saved *repository.NativeContinuation, r NativeRequest, snapshot *nativeSourceSnapshot) error {
 	if snapshot.Upgraded || nativeHasContainer(snapshot.Project) && string(snapshot.Project) != `""` {
 		return errors.New("source_state_not_portable")
 	}

@@ -14,13 +14,13 @@ import (
 
 func AppVersion(c *gin.Context) {
 	var current string
-	if _, err := fmt.Sscan(claude2api.Version, &current); err != nil || !semver.IsValid(current) {
+	if _, err := fmt.Sscan(claude2api.Version, &current); err != nil || !semver.IsValid(service.SemanticVersion(current)) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "当前版本信息无法读取"})
 		return
 	}
 	latest, err := service.LatestVersion()
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, gin.H{"version": current, "web_revision": web.Revision, "latest_version": latest, "update_available": err == nil && semver.Compare(latest, current) > 0, "check_failed": err != nil, "check_enabled": service.UpdateCheckEnabled()})
+	c.JSON(http.StatusOK, gin.H{"version": current, "web_revision": web.Revision, "latest_version": latest, "update_available": err == nil && semver.Compare(service.SemanticVersion(latest), service.SemanticVersion(current)) > 0, "check_failed": err != nil, "check_enabled": service.UpdateCheckEnabled()})
 }
 
 func AppChangelog(c *gin.Context) {

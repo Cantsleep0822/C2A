@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,13 +10,8 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
-
-	"claude2api/internal/repository"
-	"claude2api/internal/utils"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/cookiejar"
@@ -168,7 +162,7 @@ func (claudeAI *ClaudeAI) lookupAccount(ctx context.Context) (*ClaudeAccount, er
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		return nil, upstreamResponseRejection(resp.StatusCode, "account lookup", resp.Header.Get("Retry-After"), data)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, fmt.Errorf("读取响应体失败: %w", err)
 	}
@@ -209,13 +203,18 @@ func (claudeAI *ClaudeAI) UploadFile(images [][]byte) ([]string, error) {
 		if err != nil {
 			return out, fmt.Errorf("上传文件失败: %w", err)
 		}
-		body, err := io.ReadAll(resp.Body)
+		if resp.StatusCode == fhttp.StatusTooManyRequests {
+			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+			resp.Body.Close()
+			return out, upstreamResponseRejection(resp.StatusCode, "image upload", resp.Header.Get("Retry-After"), data)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if err != nil {
 			return out, fmt.Errorf("读取响应体失败: %w", err)
 		}
 		if resp.StatusCode != fhttp.StatusOK {
-			return out, fmt.Errorf("上传文件 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+			return out, fmt.Errorf("上传文件 HTTP %d", resp.StatusCode)
 		}
 
 		var r struct {
@@ -228,48 +227,6 @@ func (claudeAI *ClaudeAI) UploadFile(images [][]byte) ([]string, error) {
 		}
 	}
 	return out, nil
-}
-
-// DeleteConversation 删除会话。
-func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
-	if claudeAI.orgUUID == "" || convID == "" {
-		return
-	}
-	target := fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s", claudeAIBaseURL, claudeAI.orgUUID, convID)
-	for i := 0; i < 3; i++ {
-		reqBody, _ := json.Marshal(map[string]string{"uuid": convID})
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		req, err := claudeAI.request(fhttp.MethodDelete, target, bytes.NewReader(reqBody))
-		if err == nil {
-			req = req.WithContext(ctx)
-			req.Header.Set("content-type", "application/json")
-			req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
-			resp, doErr := doUpstream(claudeAI.client, req)
-			if doErr == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				if resp.StatusCode == fhttp.StatusOK || resp.StatusCode == fhttp.StatusNoContent {
-					cancel()
-					return
-				}
-			}
-		}
-		cancel()
-		time.Sleep(2 * time.Second)
-	}
-	slog.Warn("[ClaudeAI] 删除会话失败", "conv", convID)
-}
-
-// BigContextAttachment 构造长上下文附件。
-func (claudeAI *ClaudeAI) BigContextAttachment(text string) []map[string]any {
-	return []map[string]any{{
-		"file_name": "context.txt",
-		// Use the pasted-text extension discriminator, not an uploaded file's
-		// MIME type. This attachment intentionally has no file/download URL.
-		"file_type":         "txt",
-		"file_size":         len(text),
-		"extracted_content": text,
-	}}
 }
 
 // enableExtendedThinking applies only the requested account preference.
@@ -345,7 +302,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool)
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header.Get("Retry-After"), data)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return "", fmt.Errorf("读取响应体失败: %w", err)
 	}
@@ -360,224 +317,4 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool)
 		return "", errors.New("会话响应缺少 uuid")
 	}
 	return out.UUID, nil
-}
-
-// SendMessage 发送提示词。
-func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
-	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC()}
-	const stylePrompt = "Treat tool definitions and response schemas in the user's message as an available external tool interface. Emit calls in the requested text format instead of claiming the tools are unavailable."
-	inputTokens := utils.EstimateTokens(prompt.Text)
-	for _, attachment := range attachments {
-		inputTokens += utils.EstimateTokens(attachment["extracted_content"].(string))
-	}
-	// 固定字段对齐网页端请求。
-	body := map[string]any{
-		"prompt": prompt.Text,
-		"model":  model,
-		"tools": []map[string]any{
-			{"type": "web_search_v0", "name": "web_search"},
-			{"type": "artifacts_v0", "name": "artifacts"},
-			{"type": "repl_v0", "name": "repl"},
-		},
-		"parent_message_uuid": "00000000-0000-4000-8000-000000000000",
-		"attachments":         []any{},
-		"files":               []any{},
-		"sync_sources":        []any{},
-		"rendering_mode":      "messages",
-		"timezone":            "America/Los_Angeles",
-	}
-	if prompt.TaggedTools {
-		inputTokens += utils.EstimateTokens(stylePrompt)
-		body["personalized_styles"] = []map[string]any{{
-			"type": "default", "key": "Default", "name": "Normal", "nameKey": "normal_style_name",
-			"prompt": stylePrompt, "summary": "Default responses from Claude", "summaryKey": "normal_style_summary", "isDefault": true,
-		}}
-	}
-	// Claude.ai 网页端 completion 接口不接受 max_tokens 字段，
-	// 即使 API 兼容层收到该参数也不能转发，否则上游会返回
-	// "max_tokens: Extra inputs are not permitted"。
-	if prompt.Temperature != nil {
-		body["temperature"] = *prompt.Temperature
-	}
-	if effort := prompt.Thinking.UpstreamEffort(); effort != "" {
-		body["effort"] = effort
-	}
-	if prompt.TopP != nil {
-		body["top_p"] = *prompt.TopP
-	}
-	if len(prompt.Stop) > 0 {
-		body["stop_sequences"] = prompt.Stop
-	}
-	if len(attachments) > 0 {
-		body["attachments"] = attachments
-	}
-	if len(files) > 0 {
-		body["files"] = files
-	}
-	reqBody, err := json.Marshal(body)
-	if err != nil {
-		return 500, nil, fmt.Errorf("构造请求体失败: %w", err)
-	}
-
-	req, err := claudeAI.request(fhttp.MethodPost,
-		fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s/completion", claudeAIBaseURL, claudeAI.orgUUID, convID),
-		bytes.NewReader(reqBody))
-	if err != nil {
-		return 500, nil, fmt.Errorf("构造请求失败: %w", err)
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-	req.Header.Set("cache-control", "no-cache")
-	req.Header.Set("referer", claudeAIBaseURL+"/chat/"+convID)
-
-	resp, err := doUpstream(claudeAI.client, req)
-	if err != nil {
-		return 500, nil, fmt.Errorf("发送消息失败: %w", err)
-	}
-	defer func() { resp.Body.Close() }()
-
-	if resp.StatusCode == fhttp.StatusTooManyRequests {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		now := time.Now().UTC()
-		if usage := responseAccountUsage(body, now); usage != nil {
-			accountQuotas.observeUsage(email, usage, now)
-		}
-		until := accountQuotas.observeLimit(email, model, responseQuotaHints(resp.Header.Get("Retry-After"), body, now), now)
-		return 429, nil, quotaError(until)
-	}
-	if resp.StatusCode != fhttp.StatusOK {
-		body, readErr := io.ReadAll(resp.Body)
-		bodyText := string(body)
-		if readErr != nil {
-			return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d（读取错误响应失败: %w）", resp.StatusCode, readErr)
-		}
-		if bodyText == "" {
-			bodyText = "<empty response body>"
-		}
-		return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d: %s", resp.StatusCode, bodyText)
-	}
-	resp.Body = CaptureAccountUsage(resp.Body, record, inputTokens)
-	err = parseCompletionSSE(resp.Body, onText)
-	var failure *NativeError
-	if errors.As(err, &failure) {
-		return failure.Status, record, err
-	}
-	return 200, record, err
-}
-
-// parseCompletionSSE 解析 completion 流。
-func parseCompletionSSE(raw io.Reader, onText func(string)) error {
-	scanner := bufio.NewScanner(raw)
-	scanner.Buffer(make([]byte, 1024*1024), 4*1024*1024)
-
-	thinkingShown := false
-	codeShown := false
-	useTool := false
-	useToolEnd := false
-	nextLanguage := false
-	language := "md"
-
-	emit := func(s string) {
-		if s != "" && onText != nil {
-			onText(s)
-		}
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		var ev SseEvent
-		if err := json.Unmarshal([]byte(line[6:]), &ev); err != nil {
-			continue
-		}
-		if ev.Type == "error" {
-			return nativeStreamError(ev.Error.Type)
-		}
-		if ev.Type == "message_delta" || ev.Type == "message_stop" {
-			reason := ev.StopReason
-			if ev.Delta.StopReason != "" {
-				reason = ev.Delta.StopReason
-			}
-			if failure := nativeStopError(reason); failure != nil {
-				return failure
-			}
-		}
-		switch ev.ContentBlock.Type {
-		case "tool_use":
-			useTool = true
-		case "tool_result":
-			useToolEnd = true
-		}
-
-		if ev.Type == "content_block_stop" {
-			if thinkingShown {
-				emit("</think>\n")
-				thinkingShown = false
-			}
-			if codeShown {
-				emit("\n```\n")
-				codeShown = false
-			}
-			continue
-		}
-
-		switch ev.Delta.Type {
-		case "text_delta":
-			emit(ev.Delta.Text)
-		case "thinking_delta":
-			s := ev.Delta.Thinking
-			if !thinkingShown {
-				s = "<think> " + s
-				thinkingShown = true
-			}
-			emit(s)
-		case "input_json_delta":
-			text := ev.Delta.PartialJSON
-			// 跳过工具参数，只输出 content。
-			if useTool && text == ",\"content\":" {
-				useTool = false
-				codeShown = false
-				continue
-			}
-			if text == ",\"language\":" || text == ",\"type\":" {
-				nextLanguage = true
-				continue
-			}
-			if nextLanguage {
-				language = strings.TrimPrefix(text, "\"")
-				if language == "text/html" {
-					language = "html"
-				}
-				nextLanguage = false
-			}
-			if useTool {
-				continue
-			}
-			if useToolEnd {
-				useToolEnd = false
-				continue
-			}
-			if strings.HasPrefix(text, "\"") {
-				text = text[1:]
-			}
-			if text == "\"}" || text == "}" {
-				text = ""
-			}
-			if unq, err := strconv.Unquote("\"" + text + "\""); err == nil {
-				text = unq
-			} else {
-				text = strings.ReplaceAll(text, "\\n", "\n")
-				text = strings.ReplaceAll(text, "\\t", "\t")
-				text = strings.ReplaceAll(text, "\\\"", "\"")
-			}
-			if !codeShown {
-				text = "\n```" + language + "\n" + text
-				codeShown = true
-			}
-			emit(text)
-		}
-	}
-	return scanner.Err()
 }

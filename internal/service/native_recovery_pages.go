@@ -19,12 +19,12 @@ const (
 
 // Multiple images in one tool_result can be rejected even below the byte
 // limit. Keep one original image per receipt and pack text independently.
-func nativeRecoveryPages(evidence []byte, media []map[string]any, legacy bool) [][]map[string]any {
+func nativeRecoveryPages(evidence []byte, media []map[string]any, singleFragment bool) [][]map[string]any {
 	if len(media)%2 != 0 {
 		return nil
 	}
 	textLimit := nativeRecoveryBatchTexts
-	if legacy {
+	if singleFragment {
 		textLimit = 1
 	}
 	var pages [][]map[string]any
@@ -38,11 +38,11 @@ func nativeRecoveryPages(evidence []byte, media []map[string]any, legacy bool) [
 			}
 			fragment := string(evidence[:end])
 			size := 0
-			if !legacy {
+			if !singleFragment {
 				wire, _ := json.Marshal(fragment)
 				size = len(wire) + 32
 			}
-			if !legacy && size > remaining && n > 0 {
+			if !singleFragment && size > remaining && n > 0 {
 				break
 			}
 			page = append(page, map[string]any{"type": "text", "text": fragment})
@@ -54,7 +54,7 @@ func nativeRecoveryPages(evidence []byte, media []map[string]any, legacy bool) [
 			source, _ := media[1]["source"].(map[string]any)
 			data, _ := source["data"].(string)
 			size := len(label) + len(data) + 256 // Image envelope including filename.
-			if legacy || size <= remaining || len(page) == 1 {
+			if singleFragment || size <= remaining || len(page) == 1 {
 				page = append(page, media[0], media[1])
 				media = media[2:]
 			}
@@ -63,7 +63,7 @@ func nativeRecoveryPages(evidence []byte, media []map[string]any, legacy bool) [
 	}
 	for i, page := range pages {
 		header := nativeRecoveryPageHeader(i+1, len(pages))
-		if !legacy {
+		if !singleFragment {
 			header = nativeRecoveryBatchHeader(i+1, len(pages))
 		}
 		page[0] = map[string]any{"type": "text", "text": header}
@@ -113,7 +113,7 @@ func nativeRecoveryOpener(block NativeBlock) bool {
 	if current, found := strings.CutSuffix(instructions, end+nativeQuotaContextPrompt); found {
 		instructions = current
 	} else {
-		instructions, ok = strings.CutSuffix(instructions, end+legacyNativeQuotaContextPrompt)
+		instructions, ok = strings.CutSuffix(instructions, end+previousNativeQuotaPrompt)
 	}
 	return ok && (instructions == nativeQuotaContextInstruction ||
 		strings.HasSuffix(instructions, "\n\n"+nativeQuotaContextInstruction) ||

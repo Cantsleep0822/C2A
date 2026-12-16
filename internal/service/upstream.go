@@ -103,7 +103,7 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 			// These are local operation labels. Never retain request paths,
 			// account identifiers or arbitrary provider error text.
 			switch stage {
-			case "conversation creation", "thinking settings", "session initialization", "account lookup", "completion", "tool_result":
+			case "conversation creation", "thinking settings", "session initialization", "account lookup", "image upload", "completion", "tool_result":
 				failure.limitStage = strings.ReplaceAll(stage, " ", "_")
 			case "":
 				failure.limitStage = "conversation_settings"

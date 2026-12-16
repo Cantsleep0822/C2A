@@ -36,7 +36,7 @@ type NativeManager struct {
 	setupDenied    map[string]nativeSetupWindow
 	quotas         *accountQuotaTracker
 	accounts       func(context.Context) ([]repository.Account, error)
-	accountAllowed func(context.Context, string) (bool, error)
+	accountLookup  func(context.Context, string) (*repository.Account, error)
 	backend        nativeBackendFactory
 	resumeBackend  func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions    int
@@ -69,12 +69,14 @@ type nativeFailure struct {
 }
 
 type nativeSession struct {
+	responseID                                string // Latest live Responses turn, protected by NativeManager.mu.
 	thinking                                  ThinkingOptions
 	serverPending                             map[string]bool
 	metadata                                  map[string]json.RawMessage
 	paused                                    bool
 	mu                                        sync.Mutex
 	id, owner, account, model, parent, system string
+	selected                                  *repository.Account // Fresh snapshot, released before opening a new backend.
 	priorSystems                              map[[sha256.Size]byte]struct{}
 	lastResultSystemBytes                     int
 	tools                                     []map[string]any
@@ -110,6 +112,7 @@ type nativeSession struct {
 	recoveryRequest                           json.RawMessage
 	recoveryRequestOmitted                    bool
 	recoveryTask                              string
+	recoveryParent                            string // Last completed turn omitted by an incremental request.
 	recoveryHistory                           []json.RawMessage
 	quotaContextActive                        bool
 	retriedRecoveryWebTool                    bool
@@ -132,32 +135,16 @@ type nativePacket struct {
 	size  int
 }
 
-type nativeBackendFactory func(ctx context.Context, account, model string, requestExtended bool) (NativeBackend, error)
+type nativeBackendFactory func(ctx context.Context, account *repository.Account, owner, model string, requestExtended bool) (NativeBackend, error)
 
-func NewNativeManager(accounts func() []repository.Account, backend func(context.Context, string, string) (NativeBackend, error)) *NativeManager {
-	return newNativeManager(accounts, func(ctx context.Context, account, model string, _ bool) (NativeBackend, error) {
-		return backend(ctx, account, model)
-	})
-}
-
-func newNativeManager(accounts func() []repository.Account, backend nativeBackendFactory) *NativeManager {
-	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: func(context.Context) ([]repository.Account, error) { return accounts(), nil }, backend: backend, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
-	m.accountAllowed = func(ctx context.Context, email string) (bool, error) {
-		rows, err := m.accounts(ctx)
-		if err != nil {
-			return false, err
-		}
-		for i := range rows {
-			if rows[i].Email == email {
-				return AccountUsable(&rows[i]), nil
-			}
-		}
-		return false, nil
-	}
+func newNativeManager() *NativeManager {
+	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: repository.LoadAccountsContext, accountLookup: AccountByEmailContext, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
+	m.backend = m.newNativeBackend
+	m.resumeBackend = resumeNativeBackend
 	m.turnTimeout = 20 * time.Minute
 	m.toolTTL = 60 * time.Minute
 	m.quotas = newAccountQuotaTracker()
-	go func() {
+	m.cleanup.Go(func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		lastRecoveryPrune := time.Now()
@@ -174,7 +161,7 @@ func newNativeManager(accounts func() []repository.Account, backend nativeBacken
 				}
 			}
 		}
-	}()
+	})
 	return m
 }
 
@@ -188,14 +175,8 @@ func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
 	defer nativeManagerMu.Unlock()
 	if defaultNativeManager == nil {
-		defaultNativeManager = newNativeManager(repository.LoadAccounts, newNativeBackend)
-		defaultNativeManager.accounts = repository.LoadAccountsContext
-		defaultNativeManager.accountAllowed = func(ctx context.Context, email string) (bool, error) {
-			account, err := AccountByEmailContext(ctx, email)
-			return account != nil, err
-		}
+		defaultNativeManager = newNativeManager()
 		defaultNativeManager.refreshModels = refreshNativeModels
-		defaultNativeManager.resumeBackend = resumeNativeBackend
 		defaultNativeManager.quotas = accountQuotas
 		defaultNativeManager.recoveryPolicy = loadNativeRecoveryPolicy()
 	}
@@ -427,7 +408,7 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 	// Database access must not hold the global session lock: tool continuations
 	// and cancellation must remain available while Turso is slow.
 	var accounts []repository.Account
-	newSession := r.ResumeID == "" && r.HistoryID == "" && len(r.Results) == 0 && !r.HasToolHistory
+	newSession := r.PreviousResponseID == "" && r.ResumeID == "" && r.HistoryID == "" && len(r.Results) == 0 && !r.HasToolHistory
 	if newSession {
 		var err error
 		accounts, err = m.accounts(ctx)
@@ -442,6 +423,7 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 			m.quotas.hydrate(account)
 		}
 	}
+	waited := false
 	timer := time.NewTimer(m.waitTimeout)
 	defer timer.Stop()
 	for {
@@ -456,6 +438,20 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 		changed := m.changed
 		m.mu.Unlock()
 		s, err := m.tryLocate(r, accounts)
+		if waited && s != nil && newSession {
+			// Refresh only the winner after waiting, not every woken contender.
+			a, checkErr := m.accountLookup(ctx, s.account)
+			if checkErr != nil || !AccountUsable(a) || !AccountSupportsModel(a, r.Model) {
+				m.drop(s)
+				s.mu.Unlock()
+				if checkErr != nil {
+					return nil, nativeError(503, "native_database_unavailable", "Cannot verify account after waiting for capacity")
+				}
+				return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
+			}
+			s.selected = a
+			m.quotas.hydrate(*a)
+		}
 		var ne *NativeError
 		if errors.As(err, &ne) && ne.Code == "native_session_lost" {
 			if restored, restoreErr := m.restoreCompleted(ctx, r); restored != nil || restoreErr != nil {
@@ -473,6 +469,7 @@ func (m *NativeManager) locate(ctx context.Context, r NativeRequest) (*nativeSes
 		case <-timer.C:
 			return nil, err
 		case <-changed:
+			waited = true
 		}
 	}
 }
@@ -486,6 +483,21 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	default:
 	}
 	id := r.ResumeID
+	// Validate and lock under the same manager lock. A response ID names
+	// exactly one completed turn, never whatever happens to be current later.
+	if r.PreviousResponseID != "" {
+		var linked string
+		for _, session := range m.sessions {
+			if session.owner == r.Owner && session.responseID == r.PreviousResponseID {
+				linked = session.id
+				break
+			}
+		}
+		if linked == "" || id != "" && linked != id {
+			return nil, &NativeError{Status: 404, Code: "previous_response_not_found", NoRetry: true, Message: "Response is unavailable or no longer the latest turn of a live session"}
+		}
+		id = linked
+	}
 	if id == "" && len(r.Results) == 0 && r.HistoryID != "" {
 		id = m.calls[r.Owner+"\x00"+r.HistoryID]
 		if id == "" {
@@ -527,10 +539,10 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if err != nil {
 		return nil, err
 	}
-	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
+	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen.Email, selected: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
 	s.mu.Lock()
 	m.sessions[s.id] = s
-	m.busy[chosen]++
+	m.busy[chosen.Email]++
 	s.reserved = true
 	return s, nil
 }
@@ -610,7 +622,7 @@ func (m *NativeManager) Run(ctx context.Context, r NativeRequest, emit func(Nati
 			return previousOut, previousErr
 		}
 		if err == nil || out.generationStarted || out.toolResultAccepted || out.managedToolRan || visible || len(out.Blocks) > 0 ||
-			r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || r.HasToolHistory || r.Continue || ctx.Err() != nil {
+			r.PreviousResponseID != "" || r.ResumeID != "" || r.HistoryID != "" || len(r.Results) > 0 || r.HasToolHistory || r.Continue || ctx.Err() != nil {
 			return out, err
 		}
 		var ne *NativeError
@@ -657,6 +669,18 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		return out, err
 	}
 	defer s.mu.Unlock()
+	defer func() {
+		if err != nil {
+			return
+		}
+		out.ResponseID, out.PreviousResponseID = r.ResponseID, r.PreviousResponseID
+		m.mu.Lock()
+		s.responseID = ""
+		if !s.closed && !r.NoResponseLink && (s.parentKnown || len(s.pending) != 0) {
+			s.responseID = r.ResponseID
+		}
+		m.mu.Unlock()
+	}()
 	// New sessions reserve a slot before validation. Invalid container/continue
 	// requests must release it even when no backend has been opened yet.
 	defer func() {
@@ -676,13 +700,17 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	// Recheck local access before a retained conversation can accept another turn
 	// or tool result. New connections already perform this check when opened.
-	if s.backend != nil || s.restored {
-		allowed, checkErr := m.accountAllowed(ctx, s.account)
+	if s.backend != nil {
+		account, checkErr := m.accountLookup(ctx, s.account)
 		if checkErr != nil {
 			return out, nativeError(503, "native_database_unavailable", "Cannot verify account access")
 		}
-		if !allowed {
+		if account == nil || !AccountUsable(account) {
 			return out, nativeError(409, "account_unavailable", "The account is no longer available")
+		}
+		if web, ok := s.backend.(*claudeNativeBackend); ok && !web.matchesAccount(account) {
+			m.drop(s)
+			return out, nativeError(409, "account_unavailable", "The account credentials or organization changed. Start a new session")
 		}
 	}
 	inFlight := s.events != nil || s.quotaFailure != nil || s.closedPending
@@ -964,7 +992,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		if s.restored {
 			s.backend, err = m.resumeBackend(ctx, s.completed)
 		} else {
-			s.backend, err = m.backend(ctx, s.account, s.model, r.Thinking.Explicit)
+			selected := s.selected
+			s.selected = nil
+			s.backend, err = m.backend(ctx, selected, s.owner, s.model, r.Thinking.Explicit)
 		}
 		if err != nil {
 			setupFailed = true
@@ -1231,6 +1261,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
 			s.webHistory = nativeWebToolHistory{}
 			s.recoveryHistory = nil
+			s.recoveryParent = ""
+			if r.Incremental && completedTurn {
+				s.recoveryParent = s.parent
+			}
 			s.timeoutHistory, s.toolCorrections = nil, 0
 			s.recoveryTask = m.recoveryTask(r)
 		}
@@ -1289,7 +1323,7 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 		}
 		s.receipts, s.recoveryRequest, s.pendingCalls = nil, nil, nil
 		s.receiptBytes, s.receiptToolBytes = 0, 0
-		s.recoveryTask = ""
+		s.recoveryTask, s.recoveryParent = "", ""
 		s.recoveryHistory = nil
 		m.quotas.success(s.account, s.model, s.generationStarted)
 		m.releaseCompletion(s)
@@ -1994,14 +2028,6 @@ func emitNativeToolInput(emit func(NativeEvent), index int, block NativeBlock) {
 
 // Event framing supports CRLF, multi-line data, comments and arbitrary network
 // chunk boundaries. The small channel applies backpressure while tools run.
-func readNativeEvents(ctx context.Context, body io.Reader, finished ...chan struct{}) <-chan nativePacket {
-	var done chan struct{}
-	if len(finished) > 0 {
-		done = finished[0]
-	}
-	return readNativeEventsObserved(ctx, body, done, nil)
-}
-
 func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan struct{}, observe func(nativeWireEvent)) <-chan nativePacket {
 	out := make(chan nativePacket, 2)
 	go func() {

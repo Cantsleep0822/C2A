@@ -134,12 +134,30 @@ func prepareMCPTools(ctx context.Context, raw json.RawMessage, definitions []map
 			return nil, nil, fmt.Errorf("MCP server names must be unique and nonempty")
 		}
 		names[cfg.Name] = true
+	}
+	type discovery struct {
+		list     []map[string]any
+		handlers map[string]service.ManagedNativeTool
+	}
+	results := make([]discovery, len(configs))
+	err := prepareConcurrently(ctx, len(configs), func(ctx context.Context, i int) error {
+		cfg := configs[i]
+		if cfg.Restricted && len(cfg.Allowed) == 0 {
+			return nil
+		}
 		list, handlers, err := service.DiscoverMCP(ctx, cfg)
 		if err != nil {
-			return nil, nil, fmt.Errorf("MCP discovery for %q failed: %w", cfg.Name, err)
+			return fmt.Errorf("MCP discovery for %q failed: %w", cfg.Name, err)
 		}
-		tools = append(tools, list...)
-		for name, handler := range handlers {
+		results[i] = discovery{list, handlers}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, result := range results {
+		tools = append(tools, result.list...)
+		for name, handler := range result.handlers {
 			managed[name] = handler
 		}
 	}

@@ -1,10 +1,11 @@
 package adapter
 
 import (
-	"claude2api/internal/utils"
 	"encoding/json"
-	"github.com/gin-gonic/gin"
 	"net/http"
+
+	"claude2api/internal/utils"
+	"github.com/gin-gonic/gin"
 )
 
 // The web backend has no official tokenizer endpoint. Make the estimate
@@ -19,6 +20,12 @@ func CountTokens(c *gin.Context) {
 	if len(request.Messages) == 0 {
 		apiError(c, http.StatusBadRequest, "messages must be a nonempty array")
 		return
+	}
+	if none, err := nativeToolChoice(request.ToolChoice); err != nil {
+		apiError(c, http.StatusBadRequest, err.Error())
+		return
+	} else if none {
+		request.Tools = nil
 	}
 	data, _ := json.Marshal(struct {
 		System   json.RawMessage    `json:"system,omitempty"`

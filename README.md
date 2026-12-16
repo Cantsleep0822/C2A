@@ -1,12 +1,30 @@
 # claude2api
 
-当前版本为 `v1.4.16`。本次更新改进网页后台和对话测试，支持自动思考强度，并可分别配置 Auto Mode 审查和会话标题。[更新记录](CHANGELOG.md) · [v1.4.15 UltraCode 调查](docs/ULTRACODE_1415.md) · [534 条调用核对表](docs/ULTRACODE_1415_REQUESTS.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 **V1.5.1**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
-将 Claude.ai 免费账号池与 Clove 网页结构化工具协议融合为单个 Go 服务，提供 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses 接口。面向 **Render 免费 Web Service + Turso libSQL 数据库** 部署。
+网关支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，可使用本地 SQLite 或 Turso libSQL。网页端决定实际生成速度、可用模型和额度。历史验证记录见[验收记录](docs/VALIDATION.md)。
 
-在 `v1.4.4` 的实网复测中，Claude Code 单轮正确解出 406 KB 长文本题。Ultracode 雨夜便利店原题记录了 26 次自动分类器放行，主回合结束时场景仍未完工。251 秒 Bash 成功执行一次，网页接收器已在回执送达前关闭。本轮日志和 `v1.4.5` 的本机复测见[验收记录](docs/VALIDATION.md)。
+## 减少多轮请求的重复输入
 
-[Auto Mode 旧版对照及复测范围](docs/ULTRACODE_1413.md) · [Ultracode 调查](docs/ULTRACODE_1412.md) · [第三轮 905 条调用核对表](docs/ULTRACODE_1412_REQUESTS.md)。简单文本请求直接提交用户内容，工具通过结构化 `tools` 字段声明。恢复已保存的会话时，网关核对已交付的系统指令，匹配后只发送本轮新内容。网页后端决定实际生成速度、输出上限和计费口径。
+- 普通单轮文本直接提交用户内容。工具定义走 `tools` 字段，首轮 system 只发一次。会话中相同的 system 沿用已发送内容，追加段落只发增量，替换或清空时会明确通知上游。
+- Chat Completions 和 Messages 收到 `X-Native-Session-ID` 后，可在同一 API 密钥、同一模型的下一轮带上这个请求头，只发新增用户消息。管理页的对话测试自动使用此方式。工具结果仍需原始调用 ID。
+- Responses 可将上一轮返回的 `id` 传入 `previous_response_id`。例如上一轮返回 `resp_abc` 后，下一轮可用下面的请求体，将模型名替换为实际 ID。
+
+```json
+{"model":"your-model-id","previous_response_id":"resp_abc","input":"把刚才的结论压缩成三点。"}
+```
+
+该 ID 只关联同一密钥、模型和服务进程内仍存活的最近一轮。每次成功续接后改用新 ID。过期、分支或跨密钥查询会返回 `404 previous_response_not_found`。独立结构化 JSON 输出和 `store:false` 不建立该关联。此处的 `store` 只控制网关的响应 ID 关联，网页会话与调用日志仍受各自设置控制。
+
+使用 `previous_response_id` 开启新的用户轮次时，请重新提供仍需使用的 `instructions` 和 `tools`。相同指令会在网关去重。正在等待工具回执的生成沿用原来的约束。接口语义参考 [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)，本项目不提供持久化响应检索或会话分支。
+
+### 限额与换号
+
+新会话生成前遇到明确的账号额度拒绝，会尝试同模型的其他可用账号。即使常规重试次数为零，明确限额仍有独立机会。已有会话需要核验原对话和已交付结果。增量追问在生成中断时，按上轮已确认的父消息补齐历史，正常生成不额外读取历史。连续遇到明确限额时仍受候选次数和时间预算约束。通用 429、提交状态不明、历史不完整或工具尚待确认时，不盲目换号重放。
+
+### 查看实际发送量
+
+调用详情标出最近一次成功打开的网页生成请求中 `prompt` 的 UTF-8 字节数、其中前置指令字节数和工具数量。前置指令包括用户提供的系统文本及必要的传输说明。图片、工具定义和工具回执不在 `prompt` 字节数内。常规工具回执沿用已打开的生成。接口 `usage` 采用本地估算，网页返回的计数在日志中分列。
 
 ## 网页后台
 
@@ -38,10 +56,12 @@
 | Auto Mode 安全审查 | `auto_mode_model` | `auto_mode_effort` |
 | 会话标题 | `session_title_model` | `session_title_effort` |
 
-## 本次融合内容
+## 服务功能
+
+升级时无需选择协议。旧的工具模式和历史截断设置会被忽略。Claude Code 的 Auto Mode 是客户端的权限审查任务，其模型与思考强度配置仍然保留。
 
 - 保留原项目账号导入、模型目录、后台、密钥、日志与用量管理。
-- 默认 `TOOL_MODE=native`，工具 schema 通过上游 `tools` 字段发送，接收上游 `tool_use` 和 JSON 参数增量。
+- 工具 schema 通过上游 `tools` 字段发送，接收上游 `tool_use` 和 JSON 参数增量。
 - 客户端执行工具后，结果通过同一 Claude.ai 会话的 `/tool_result` 回传，继续读取原 completion 连接。
 - 账号与会话绑定，按 API 密钥隔离，校验调用 ID、重复结果、模型与工具集合；过期、取消和协议失败明确返回错误。
 - 明确的生成前失败可按重试配置处理。提交结果未知的上游生成按原请求停止。已结束回合直接核验原会话记录，移除了跨账号分叉。工具结果按调用 ID 去重，无法确认的挂起回执不迁移。
@@ -71,8 +91,8 @@
 
 ## 能力边界
 
-- 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片。同轮交付以单个调用为单位，`tool_choice` 接受 `auto`。独立 JSON 对象输出使用结构化工具和本地 schema 校验。服务端工具会继续读取同一条上游连接。
-- 工具结果回传时允许新增工具、调整顺序与描述/缓存提示；新增定义在下一次上游 completion 生效。当前 completion 的 schema 和执行器保持原定义，删除或改变它们仍明确报错。新 completion 可替换或清空工具集合；省略 `tools` 继承保存的配置，显式 `[]` 清空。
+- 客户端工具完整验证后逐个交付，大参数按 UTF-8 分片。同轮交付以单个调用为单位，`tool_choice` 接受 `auto` 和 `none`。选择 `none` 时跳过远程工具发现，不发送工具定义。独立 JSON 对象输出使用结构化工具和本地 schema 校验。服务端工具会继续读取同一条上游连接。
+- 工具结果回传时允许新增工具、调整顺序与描述/缓存提示；新增定义在下一次上游 completion 生效。当前 completion 的 schema 和执行器保持原定义，删除或改变它们仍明确报错。新 completion 可替换或清空工具集合；使用会话头续接时省略 `tools` 继承保存的配置，显式 `[]` 清空。
 - 直接搜索和基础抓取共用 Claude.ai 的原生浏览工具。程序化抓取及其他服务端工具由上游按版本和账号决定。混合请求在指定的上游 400 后可以保留浏览能力重试，并在日志列出省略的可选工具。
 - `bash_*`、`text_editor_*`、`computer_*` 由客户端执行。MCP 由网关连接指定远程服务器执行；自由文本工具通过单字符串 JSON 参数桥接，没有语法约束保证。
 - 原始调用 ID 自动定位待回传结果。普通追问可使用历史中最近的工具 ID，或带上响应头提供的 `X-Native-Session-ID`。关闭自动删会话后，从空闲回收或重启中恢复也会继续使用原网页会话。
@@ -87,9 +107,8 @@
 - 恢复时保留原图，每页最多 1 张，合计最多 32 张、解码后 8 MiB。Claude Code 有超过 4 张符合条件的单图 Read 回执时，最近 2 张随记录交付，较早的独立图片在本次生成内可按索引各取一次。用户直接提供的图片、其他类型回执和多处引用的图片继续随页交付。去重后恢复文本最多 4 MiB。跨请求留存原请求最多 8 MiB，单轮最多 512 条回执，另有内容与参数字节上限。超限会明确暂停。后台分别统计随页计划、可按需读取的图片和已确认接收的内容。
 - 仅凭通用 429 无法确定限流范围。恢复中只有发起生成时收到了明确 HTTP 拒绝、上游要求短暂等待且原连接预算充足，才在同一会话按指定时间等待后重试一次。没有确认额度窗口或用量上限的通用限流会停止连续换号。已经接收或交付不明的工具回执不会因此重放。
 - 最后一页确认后，Chat 可直接显示候选公开摘要。涉及原文重叠或未闭合输出时等待校验，正文和可执行工具仍在验证后交付。没有原图指纹的旧记录仍可能因预览不符而暂停。
-- 以下 FORK 变量保留旧名称以兼容现有部署。默认尝试最多 2 个候选。读取恢复记录时若明确遇到额度限制且尚未产生任务输出或交付操作，可逐个增加到最多 4 个。显式设置 `NATIVE_QUOTA_FORK_ATTEMPTS=1` 到 `4` 可指定固定上限。设置 `NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 可禁用全部此类恢复。
+- 两份 Docker Compose 配置均读取下列环境变量。FORK 变量保留旧名称以兼容现有部署。默认尝试最多 2 个候选。读取恢复记录时若明确遇到额度限制且尚未产生任务输出或交付操作，可逐个增加到最多 4 个。显式设置 `NATIVE_QUOTA_FORK_ATTEMPTS=1` 到 `4` 可指定固定上限。设置 `NATIVE_QUOTA_CONTEXT_RECOVERY=false` 可禁用证据续接，`NATIVE_QUOTA_FORK=false` 可禁用全部此类恢复。
 - Token 数是本地估算；图片按尺寸或有界默认值计数，不把 Base64 当文本。未实现官方 API 的缓存、采样、输出长度等全部参数语义。真实上游模型、额度与网页协议由账号当前权限决定。
-- `TOOL_MODE=legacy` 仅用于显式回归旧版功能，使用旧文本协议，不能当作原生调用验收。正常部署保持 `native`。
 
 ## 开发验证
 

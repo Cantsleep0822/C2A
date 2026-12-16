@@ -17,18 +17,16 @@ import (
 
 // Settings 是运行时配置。
 type Settings struct {
-	Proxy                      string `json:"proxy" yaml:"proxy"`
+	Proxy                      string `json:"proxy" yaml:"proxy,omitempty"`
 	WebHost                    string `json:"web_host" yaml:"web_host"`
 	WebPort                    int    `json:"web_port" yaml:"-"`
 	WebUCHost                  string `json:"-" yaml:"web_uc_host"`
-	AdminPassword              string `json:"-" yaml:"admin_password"`
+	AdminPassword              string `json:"-" yaml:"admin_password,omitempty"`
 	StatusCheckIntervalSeconds int    `json:"status_check_interval_seconds" yaml:"status_check_seconds"`
 	RetryCount                 int    `json:"retry_count" yaml:"retry_count"`
 	ChatDelete                 bool   `json:"chat_delete" yaml:"delete_chat"`
-	MaxChatHistoryLength       int    `json:"max_chat_history_length" yaml:"max_history_length"`
 	RemoveInvalidAccount       bool   `json:"remove_invalid_account" yaml:"remove_invalid_account"`
 	DetailedAPILog             bool   `json:"detailed_api_log" yaml:"detailed_api_log"`
-	ToolMode                   string `json:"tool_mode" yaml:"tool_mode"`
 	AutoModeModel              string `json:"auto_mode_model" yaml:"auto_mode_model"`
 	AutoModeEffort             string `json:"auto_mode_effort" yaml:"auto_mode_effort"`
 	SessionTitleModel          string `json:"session_title_model" yaml:"session_title_model"`
@@ -46,6 +44,7 @@ func ValidEffort(level string) bool {
 }
 
 var (
+	ErrInvalidSetting     = fmt.Errorf("配置值无效")
 	ErrInvalidTaskSetting = fmt.Errorf("辅助请求配置无效")
 	modelID               = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
@@ -86,7 +85,7 @@ var (
 )
 
 // Load 加载配置。
-func Load() {
+func Load() error {
 	writeMu.Lock()
 	defer writeMu.Unlock()
 	exe, err := os.Executable()
@@ -105,9 +104,14 @@ func Load() {
 	}
 	configPath = filepath.Join(baseDir, "config.yaml")
 	ensureConfig(configPath)
-	next := Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", StatusCheckIntervalSeconds: minStatusCheckSeconds, ChatDelete: true, MaxChatHistoryLength: 12000, ToolMode: "native"}
-	data, _ := os.ReadFile(configPath)
-	_ = yaml.Unmarshal(data, &next)
+	next := Settings{WebHost: "127.0.0.1", WebPort: 8787, WebUCHost: "localhost", StatusCheckIntervalSeconds: minStatusCheckSeconds, ChatDelete: true}
+	data, err := os.ReadFile(configPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("读取 config.yaml 失败: %w", err)
+	}
+	if err := yaml.Unmarshal(data, &next); err != nil {
+		return fmt.Errorf("config.yaml 格式错误: %w", err)
+	}
 	applyEnvironment(&next)
 	next.Proxy = strings.TrimSpace(next.Proxy)
 	next.AdminPassword = strings.TrimSpace(next.AdminPassword)
@@ -120,10 +124,8 @@ func Load() {
 		next.WebUCHost = "localhost"
 	}
 	next.StatusCheckIntervalSeconds = boundedStatusCheckSeconds(next.StatusCheckIntervalSeconds)
-	if next.MaxChatHistoryLength <= 0 {
-		next.MaxChatHistoryLength = 12000
-	}
 	publish(next)
+	return nil
 }
 
 func Get() Settings {
@@ -170,6 +172,15 @@ func DBPath() string {
 }
 
 func writeConfig(s Settings) error {
+	// Environment secrets must never be copied to the runtime settings row.
+	if persistSettings != nil {
+		if _, ok := os.LookupEnv("ADMIN_PASSWORD"); ok {
+			s.AdminPassword = ""
+		}
+		if _, ok := os.LookupEnv("CLAUDE_PROXY"); ok {
+			s.Proxy = ""
+		}
+	}
 	data, err := yaml.Marshal(&s)
 	if err != nil {
 		return err
@@ -199,10 +210,17 @@ func Update(patch map[string]any) (Settings, error) {
 			continue
 		}
 		switch k {
-		case "proxy":
-			next.Proxy = strings.TrimSpace(fmt.Sprint(v))
-		case "admin_password":
-			next.AdminPassword = strings.TrimSpace(fmt.Sprint(v))
+		case "proxy", "admin_password":
+			value, ok := v.(string)
+			value = strings.TrimSpace(value)
+			if !ok || k == "admin_password" && value == "" {
+				return previous, fmt.Errorf("%w，%s", ErrInvalidSetting, k)
+			}
+			if k == "proxy" {
+				next.Proxy = value
+			} else {
+				next.AdminPassword = value
+			}
 		case "status_check_interval_seconds":
 			text := strings.TrimSpace(fmt.Sprint(v))
 			if number, ok := v.(float64); ok {
@@ -214,15 +232,24 @@ func Update(patch map[string]any) (Settings, error) {
 			}
 			next.StatusCheckIntervalSeconds = seconds
 		case "retry_count":
-			next.RetryCount = mustAtoi(v)
-		case "chat_delete":
-			next.ChatDelete = mustBool(v)
-		case "max_chat_history_length":
-			next.MaxChatHistoryLength = mustAtoi(v)
-		case "remove_invalid_account":
-			next.RemoveInvalidAccount = mustBool(v)
-		case "detailed_api_log":
-			next.DetailedAPILog = mustBool(v)
+			count, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(v)))
+			if err != nil || count < 0 {
+				return previous, fmt.Errorf("%w，%s", ErrInvalidSetting, k)
+			}
+			next.RetryCount = count
+		case "chat_delete", "remove_invalid_account", "detailed_api_log":
+			flag, err := strconv.ParseBool(strings.TrimSpace(fmt.Sprint(v)))
+			if err != nil {
+				return previous, fmt.Errorf("%w，%s", ErrInvalidSetting, k)
+			}
+			switch k {
+			case "chat_delete":
+				next.ChatDelete = flag
+			case "remove_invalid_account":
+				next.RemoveInvalidAccount = flag
+			case "detailed_api_log":
+				next.DetailedAPILog = flag
+			}
 		}
 	}
 	if err := next.validateTasks(); err != nil {
@@ -239,7 +266,7 @@ func Update(patch map[string]any) (Settings, error) {
 // Environment-owned secrets and deployment settings take precedence over the
 // persisted UI configuration, both at startup and after edits.
 func applyEnvironment(s *Settings) {
-	for key, target := range map[string]*string{"ADMIN_PASSWORD": &s.AdminPassword, "WEB_HOST": &s.WebHost, "WEB_UC_HOST": &s.WebUCHost, "CLAUDE_PROXY": &s.Proxy, "TOOL_MODE": &s.ToolMode} {
+	for key, target := range map[string]*string{"ADMIN_PASSWORD": &s.AdminPassword, "WEB_HOST": &s.WebHost, "WEB_UC_HOST": &s.WebUCHost, "CLAUDE_PROXY": &s.Proxy} {
 		if value, ok := os.LookupEnv(key); ok {
 			*target = strings.TrimSpace(value)
 		}
@@ -282,21 +309,8 @@ func Validate() error {
 	if s.AdminPassword == "" {
 		return fmt.Errorf("ADMIN_PASSWORD must be configured")
 	}
-	if s.ToolMode != "native" && s.ToolMode != "legacy" {
-		return fmt.Errorf("TOOL_MODE must be native or legacy")
-	}
 	if os.Getenv("RENDER") == "true" && os.Getenv("TURSO_DATABASE_URL") == "" {
 		return fmt.Errorf("TURSO_DATABASE_URL is required on Render")
 	}
 	return nil
-}
-
-func mustAtoi(v any) int {
-	n, _ := strconv.Atoi(strings.TrimSpace(fmt.Sprint(v)))
-	return n
-}
-
-func mustBool(v any) bool {
-	b, _ := strconv.ParseBool(strings.TrimSpace(fmt.Sprint(v)))
-	return b
 }

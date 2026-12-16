@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -11,7 +12,7 @@ import (
 	"claude2api/internal/service"
 )
 
-func requestedNativeOutputLimit(body map[string]json.RawMessage, endpoint string) *repository.NativeOutputLimit {
+func requestedNativeOutputLimit(body map[string]json.RawMessage, endpoint string) (*repository.NativeOutputLimit, error) {
 	fields := []string{"max_tokens"}
 	switch endpoint {
 	case "chat/completions":
@@ -19,13 +20,21 @@ func requestedNativeOutputLimit(body map[string]json.RawMessage, endpoint string
 	case "responses":
 		fields = []string{"max_output_tokens"}
 	}
+	var limit *repository.NativeOutputLimit
 	for _, field := range fields {
+		raw := body[field]
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
 		var value int
-		if json.Unmarshal(body[field], &value) == nil && value > 0 {
-			return &repository.NativeOutputLimit{Field: field, Value: value}
+		if json.Unmarshal(raw, &value) != nil || value < 0 {
+			return nil, fmt.Errorf("%s must be a nonnegative integer", field)
+		}
+		if limit == nil && value > 0 {
+			limit = &repository.NativeOutputLimit{Field: field, Value: value}
 		}
 	}
-	return nil
+	return limit, nil
 }
 
 // Caller-supplied signatures label logs and select optional model preferences
@@ -107,12 +116,12 @@ func admissionAudit(body map[string]json.RawMessage, endpoint, model string, str
 	case *anthropicRequest:
 		appendInstruction(req.System)
 	case *responsesRequest:
-		instructions = append(instructions, service.NativeSystemInstructions(req.Instructions, true))
+		instructions = append(instructions, service.NativeSystemInstructions(receiptString(req.Instructions), true))
 	}
 	d := &repository.NativeLogDiagnostics{
 		RequestKind: nativeRequestKind(strings.Join(instructions, "\n\n")),
-		OutputLimit: requestedNativeOutputLimit(body, endpoint),
 	}
+	d.OutputLimit, _ = requestedNativeOutputLimit(body, endpoint)
 	// A malformed or conflicting option must not overwrite the actual
 	// admission failure or look like an accepted effort.
 	if thinking, err := service.ParseThinkingOptions(body, model); err == nil {

@@ -3,7 +3,6 @@ package adapter
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -62,7 +61,7 @@ type nativeRequestAdmission struct {
 	entry    *nativeRequestEntry
 }
 
-func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoint string, input any) (nativeRequestKey, [32]byte, error) {
+func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string, input any) (nativeRequestKey, [32]byte, error) {
 	var digest [32]byte
 	var key nativeRequestKey
 	claudeClient := isClaudeCodeClient(c)
@@ -79,8 +78,11 @@ func nativeAdmissionKey(c *gin.Context, body map[string]json.RawMessage, endpoin
 			return key, digest, nil
 		}
 	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return key, digest, err
+	}
 	if key.explicitID == "" {
-		body = maps.Clone(body)
 		// Claude Code can change delivery and maximum length during fallback.
 		// These fields do not change the native generation.
 		delete(body, "stream")

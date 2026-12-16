@@ -36,12 +36,12 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		c.Header("X-Native-Response-Replayed", "true")
 		c.Header("X-Tool-Protocol", "native-web")
 		c.Header("X-Usage-Source", "estimated")
-		usage = nativeUsage(service.NativeRequest{}, out)
+		usage = nativeUsage(service.NativeRequest{}, out, nil)
 		if prior.fallbackDelivery {
 			usage = prior.replayUsage
 		}
 		if stream {
-			wire := newNativeOutput(c, endpoint, model, out.Metadata)
+			wire := newNativeOutput(c, endpoint, model, out.ResponseID, out.PreviousResponseID, out.Metadata)
 			wire.timing = &timing
 			for i, block := range out.Blocks {
 				wire.event(service.NativeEvent{Type: "start", Index: i, Block: block})
@@ -57,7 +57,7 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 			if controller.SetWriteDeadline(time.Now().Add(nativeStreamWriteTimeout)) == nil {
 				defer controller.SetWriteDeadline(time.Time{})
 			}
-			c.JSON(200, nativeObject(endpoint, model, out, usage, "", time.Now().Unix()))
+			c.JSON(200, nativeObject(endpoint, model, out, usage, time.Now().Unix()))
 			if len(c.Errors) > 0 {
 				deliveryErr = cancelledNativeStream()
 			}

@@ -33,7 +33,7 @@ func (m *NativeManager) PauseRejectedResults(r NativeRequest, cause *NativeError
 		return NativeTurn{}, nil
 	}
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || r.PreviousResponseID != "" && r.PreviousResponseID != s.responseID {
 		return NativeTurn{}, nil
 	}
 	for _, result := range r.Results {

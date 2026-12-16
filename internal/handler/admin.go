@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -101,7 +102,7 @@ func AdminImportAccounts(c *gin.Context) {
 	}
 	imported, failed := 0, 0
 	send("progress", gin.H{"total": len(items), "completed": 0, "imported": 0, "failed": 0})
-	for result := range importAccounts(items) {
+	for result := range importAccounts(c.Request.Context(), items) {
 		if result.err != "" {
 			failed++
 		} else {
@@ -127,7 +128,7 @@ func parseImportSessionKeys(text string) []string {
 
 type importResult struct{ email, err string }
 
-func importAccounts(items []string) <-chan importResult {
+func importAccounts(ctx context.Context, items []string) <-chan importResult {
 	results := make(chan importResult, len(items))
 	go func() {
 		defer close(results)
@@ -136,11 +137,15 @@ func importAccounts(items []string) <-chan importResult {
 		sem := make(chan struct{}, 10)
 		slog.Info("[导入] 批量导入开始", "total", len(items))
 		for _, key := range items {
+			select {
+			case <-ctx.Done():
+				wg.Wait()
+				return
+			case sem <- struct{}{}:
+			}
 			wg.Go(func() {
-				sem <- struct{}{}
 				defer func() { <-sem }()
-				client := service.NewClaudeAI(key, config.Get().Proxy, key)
-				info, err := client.GetUserInfo()
+				info, err := service.LookupImportAccount(ctx, key)
 				if err != nil || info == nil || info.Email == "" || info.OrgUUID == "" {
 					slog.Warn("[导入] 查询账号信息失败", "err", err)
 					message := "查询账号信息失败"
@@ -175,7 +180,7 @@ func AdminRefreshAccount(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择要刷新的账号"})
 		return
 	}
-	account, removed, err := service.RefreshAccount(strings.TrimSpace(body.Email))
+	account, removed, err := service.RefreshAccount(c.Request.Context(), strings.TrimSpace(body.Email))
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "未能确认校验结果已保存，请刷新列表核对"})
 		return
@@ -206,7 +211,7 @@ func AdminUpdateConfig(c *gin.Context) {
 		return
 	}
 	cfg, err := config.Update(patch)
-	if errors.Is(err, config.ErrInvalidStatusCheckInterval) || errors.Is(err, config.ErrInvalidTaskSetting) {
+	if errors.Is(err, config.ErrInvalidSetting) || errors.Is(err, config.ErrInvalidStatusCheckInterval) || errors.Is(err, config.ErrInvalidTaskSetting) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -222,7 +227,10 @@ func AdminDeleteAccount(c *gin.Context) {
 	var body struct {
 		Email string `json:"email"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil || strings.TrimSpace(body.Email) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供账号邮箱"})
+		return
+	}
 	removed := repository.DeleteAccount(body.Email)
 	slog.Info("[删除] 账号已删除", "email", body.Email, "removed", removed)
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
@@ -271,7 +279,10 @@ func AdminCreateKey(c *gin.Context) {
 		Name string `json:"name"`
 		Key  string `json:"key"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		return
+	}
 	k, err := repository.CreateAPIKey(strings.TrimSpace(body.Name), strings.TrimSpace(body.Key))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -285,7 +296,10 @@ func AdminDeleteKey(c *gin.Context) {
 	var body struct {
 		ID int64 `json:"id"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil || body.ID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请提供有效的密钥 ID"})
+		return
+	}
 	removed := repository.DeleteAPIKey(body.ID)
 	slog.Info("[密钥] 删除 API 密钥", "id", body.ID, "removed", removed)
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
@@ -368,7 +382,10 @@ func AdminDeleteLogs(c *gin.Context) {
 		IDs  []int64 `json:"ids"`
 		Keep *int    `json:"keep"`
 	}
-	_ = c.ShouldBindJSON(&body)
+	if err := c.ShouldBindJSON(&body); err != nil || body.Keep != nil && len(body.IDs) > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请指定保留条数或要删除的日志 ID"})
+		return
+	}
 	if body.Keep != nil {
 		if *body.Keep < 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "保留条数不能小于 0"})

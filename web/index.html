@@ -356,14 +356,14 @@
                 <p><code>auto</code> 由上游决定，网关省略固定强度。也可指定 <code>low</code>、<code>medium</code>、<code>high</code>、<code>xhigh</code> 或 <code>max</code>。实际可用档位取决于模型。</p>
                 <p>按下方接口选择对应字段。普通请求未指定时沿用网页默认值。仅指定 <code>thinking.type = adaptive</code> 时默认使用 <code>high</code>。同一请求中的多个强度字段须一致。</p>
                 <p>请在新一轮用户消息中修改档位。正在等待工具回执的生成会保留原档位。独立的 Auto Mode 审查与会话标题可在系统管理中单独配置。</p>
-                <p class="api-note">原生模式的能力清单可通过 <code>GET /v1/native/capabilities</code> 查询。</p>
+                <p class="api-note">工具选择 <code>tool_choice</code> 支持 <code>auto</code> 和 <code>none</code>。完整能力清单可通过 <code>GET /v1/native/capabilities</code> 查询。</p>
               </article>
               <article class="api-card" id="api-chat">
                 <div class="api-route">
                   <span class="method post">POST</span
                   ><code>/v1/chat/completions</code>
                 </div>
-                <p>OpenAI Chat Completions 兼容接口，支持流式输出。</p>
+                <p>支持流式输出。使用相同密钥和模型追问时，可带上响应头中的 <code>X-Native-Session-ID</code>，只发本轮新消息。</p>
                 <h4>请求参数</h4>
                 <div class="api-params">
                   <b>model</b><span>string · 必填</span><em>模型名称</em
@@ -385,13 +385,15 @@
                   <span class="method post">POST</span
                   ><code>/v1/responses</code>
                 </div>
-                <p>OpenAI Responses API 兼容接口，适用于新一代 OpenAI SDK。</p>
+                <p>使用同一密钥和模型，可通过上一轮响应 ID 续接当前进程的最新会话。新用户轮次请按需重发指令和工具定义。</p>
                 <h4>请求参数</h4>
                 <div class="api-params">
                   <b>model</b><span>string · 必填</span><em>模型名称</em
                   ><b>input</b><span>string / array · 必填</span
                   ><em>用户输入内容</em><b>stream</b><span>boolean · 可选</span
                   ><em>是否流式返回</em><b>reasoning.effort</b><span>string · 可选</span><em>思考强度</em>
+                  <b>previous_response_id</b><span>string · 可选</span><em>上一轮返回的 resp_…</em>
+                  <b>store</b><span>boolean · 可选</span><em>false 关闭响应 ID 续接，不改变网页和日志设置</em>
                 </div>
                 <h4>请求示例</h4>
                 <pre id="api-responses-example"></pre>
@@ -599,16 +601,6 @@
                     min="0"
                     required
                     placeholder="0 = 自动"
-                    class="inp"
-                  />
-                </label>
-                <label class="field"
-                  >超长上下文阈值（字符）
-                  <input
-                    id="cfg-max_chat_history_length"
-                    type="number"
-                    min="1"
-                    required
                     class="inp"
                   />
                 </label>

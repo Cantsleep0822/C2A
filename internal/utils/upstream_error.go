@@ -41,7 +41,16 @@ func UpstreamErrorLabel(data []byte) string {
 	if strings.Contains(message, "account") && (strings.Contains(message, "mismatch") || strings.Contains(message, "expected account")) {
 		return "account_mismatch"
 	}
-	for _, value := range []string{body.Error.Code, body.Error.Type, body.Code, body.Type} {
+	// These explicit quota labels can coexist with a generic rate_limit_error.
+	// Keep the same classification for HTTP errors and SSE prelude events.
+	labels := [...]string{body.Error.Code, body.Error.Type, body.Code, body.Type}
+	for _, value := range labels {
+		switch value {
+		case "usage_limit", "usage_limit_error", "message_limit_error":
+			return value
+		}
+	}
+	for _, value := range labels {
 		switch value {
 		case "not_found", "not_found_error", "invalid_request_error", "authentication_error", "permission_error", "permission_denied", "unauthenticated", "conflict_error", "already_exists", "failed_precondition", "aborted", "unavailable", "overloaded_error", "rate_limit_error", "resource_exhausted", "api_error", "account_mismatch", "generation_already_in_progress":
 			return value

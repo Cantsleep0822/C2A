@@ -64,7 +64,10 @@ func prepareNativeJSONOutput(body map[string]json.RawMessage, endpoint string, r
 	default:
 		return nil, fmt.Errorf("unsupported output format; see /v1/native/capabilities")
 	}
-	if len(r.Tools) != 0 || r.ResumeID != "" || r.HasToolHistory || len(r.Results) != 0 {
+	if none, _ := nativeToolChoice(body["tool_choice"]); none {
+		return nil, fmt.Errorf("validated JSON output requires the gateway output tool and cannot use tool_choice=none")
+	}
+	if len(r.Tools) != 0 || r.ResumeID != "" || r.PreviousResponseID != "" || r.HasToolHistory || len(r.Results) != 0 {
 		return nil, fmt.Errorf("native structured output requires a standalone request without tools or tool history")
 	}
 	if len(spec.Schema) > 64<<10 {
@@ -87,12 +90,11 @@ func prepareNativeJSONOutput(body map[string]json.RawMessage, endpoint string, r
 	}
 	r.Tools = []map[string]any{{
 		"name":         nativeJSONOutputTool,
-		"description":  "Submit the complete final answer as the JSON object required by the API caller.",
+		"description":  "Return the final JSON answer once using this tool.",
 		"input_schema": object,
 	}}
 	r.ToolsProvided = true
 	r.CloseAfterTurn = true
-	r.System = strings.TrimSpace(r.System + "\n\nUse the supplied claude2api_json_output tool once to return your final answer.")
 	return schema, nil
 }
 

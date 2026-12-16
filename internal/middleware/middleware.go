@@ -134,11 +134,6 @@ func AdminCredentialValid(credential string) bool {
 	return pw != "" && credential == pw
 }
 
-func PoolCredentialValid(credential string) bool {
-	valid, _ := PoolCredentialValidContext(context.Background(), credential)
-	return valid
-}
-
 func PoolCredentialValidContext(ctx context.Context, credential string) (bool, error) {
 	if AdminCredentialValid(credential) {
 		return true, nil
