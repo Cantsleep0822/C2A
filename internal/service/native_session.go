@@ -95,8 +95,12 @@ type nativeSession struct {
 	events                                    <-chan nativePacket
 	pending                                   map[string]bool
 	terminalToolPending                       bool
+	clientWorkspace                           bool
+	noTools                                   bool
+	permissionCheck                           bool // Immutable while the session is in the pool.
 	callIDs                                   []string
 	lastClientCall, lastServerCall            string
+	lastReceiptID, lastReceiptRequest         string
 	completed                                 *repository.NativeContinuation
 	restored, parentKnown                     bool
 	last                                      time.Time
@@ -137,7 +141,7 @@ type nativePacket struct {
 	size  int
 }
 
-type nativeBackendFactory func(ctx context.Context, account *repository.Account, owner, model string, requestExtended bool) (NativeBackend, error)
+type nativeBackendFactory func(ctx context.Context, account *repository.Account, request NativeRequest) (NativeBackend, error)
 
 func newNativeManager() *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: repository.LoadAccountsContext, accountLookup: AccountByEmailContext, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
@@ -173,6 +177,15 @@ var defaultNativeManager *NativeManager
 var errNativeTurnDeadline = errors.New("native turn deadline exceeded")
 
 const NativeTerminalToolWait = 45 * time.Second
+
+// Auto Mode can spend a full minute reviewing an agent's report before its
+// real receipt arrives. This only affects cleanup of idle terminal calls.
+func TerminalReceiptWait(name string) time.Duration {
+	if name == "SubagentHandback" {
+		return 75 * time.Second
+	}
+	return NativeTerminalToolWait
+}
 
 func DefaultNativeManager() *NativeManager {
 	nativeManagerMu.Lock()
@@ -246,7 +259,7 @@ func (m *NativeManager) expire(now time.Time) {
 			}
 			idle := now.Sub(s.last)
 			m.stopStalePending(s, now)
-			terminal := s.terminalToolPending && idle >= NativeTerminalToolWait
+			terminal := s.terminalToolPending && idle >= TerminalReceiptWait(s.pendingCalls[s.lastClientCall].Name)
 			ttl := m.ttl
 			if len(s.pending) > 0 || s.paused {
 				ttl = m.toolTTL
@@ -571,11 +584,12 @@ func (m *NativeManager) tryLocate(r NativeRequest, accounts []repository.Account
 	if len(m.sessions) >= m.maxSessions {
 		return nil, &NativeError{Status: 429, Code: "native_capacity", Message: "Native session capacity reached; retry after existing sessions finish", RetryAfter: 2}
 	}
-	chosen, err := m.chooseAccount(accounts, r.Model, time.Now(), nativeAccountUse{create: true, extended: r.Thinking.Explicit})
+	chosen, err := m.chooseAccount(accounts, r.Model, time.Now(), nativeAccountUse{create: true, extended: r.Thinking.Explicit, review: r.PermissionCheck})
 	if err != nil {
 		return nil, err
 	}
 	s := &nativeSession{id: "ns_" + strings.ReplaceAll(uuid.NewString(), "-", ""), owner: r.Owner, account: chosen.Email, selected: chosen, model: r.Model, system: r.System, tools: r.Tools, managed: r.Managed, freeform: r.Freeform, serverCalls: map[string]string{}, pending: map[string]bool{}, last: time.Now()}
+	s.permissionCheck = r.PermissionCheck
 	s.mu.Lock()
 	m.sessions[s.id] = s
 	m.busy[chosen.Email]++
@@ -803,7 +817,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		seen := map[string]bool{}
 		for _, result := range r.Results {
 			if !s.pending[result.ID] {
-				return out, nativeError(409, "native_result_replayed", "This tool result is no longer pending and will not be submitted again")
+				return out, s.staleResult(r, result.ID)
 			}
 			if seen[result.ID] {
 				return out, nativeError(409, "native_result_mismatch", "Unexpected or duplicate tool result")
@@ -814,7 +828,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			return out, nativeError(409, "native_result_required", "Return every pending tool result before continuing")
 		}
 	} else if len(r.Results) > 0 {
-		return out, nativeError(409, "native_result_replayed", "Tool result has already been consumed")
+		return out, s.staleResult(r, r.Results[0].ID)
 	}
 	if r.ResultSystem != "" && s.hasAppliedResultSystem(r.System, r.ResultSystem) {
 		r.ResultSystem = ""
@@ -942,10 +956,13 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				} else if submissionAttempted {
 					failure.ContinuationPhase = nativeQuotaToolResultUnconfirmed
 				}
-				if ne.Code == nativeRecoveryWebToolBlocked && (!out.toolResultAccepted || s.retriedRecoveryWebTool || r.CloseAfterTurn) {
-					// Stop before diagnostic persistence. No corrective action can
-					// be verified without a confirmed receipt in this generation.
-					reason := "web_tool_execution_unverified"
+				if ne.Code == nativeRecoveryWebToolBlocked && (!m.recoveryPolicy.enabled || !m.recoveryPolicy.contextRecovery || s.retriedRecoveryWebTool || r.CloseAfterTurn) {
+					// Stop before diagnostic persistence, independent of whether
+					// the operator has enabled automatic continuation.
+					reason := "recovery_disabled"
+					if r.CloseAfterTurn {
+						reason = "close_after_turn"
+					}
 					if s.retriedRecoveryWebTool {
 						reason = "web_tool_retry_exhausted"
 					}
@@ -953,8 +970,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 						reason = "source_stop_unconfirmed"
 					}
 					blockQuotaContext(&failure, r.Observe, reason)
-				} else if ne.Code == nativeRecoveryWebToolBlocked && !r.CloseAfterTurn && m.recoveryPolicy.enabled && m.recoveryPolicy.contextRecovery &&
-					!s.retriedRecoveryWebTool && out.toolResultAccepted {
+				} else if ne.Code == nativeRecoveryWebToolBlocked {
 					if reason := s.prepareRecoveryAfterBlockedWebTool(ctx, out, r.Observe); reason == "" {
 						failure.ContinuationPhase = nativeContinuationWebTool
 						original := out
@@ -1029,7 +1045,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		} else {
 			selected := s.selected
 			s.selected = nil
-			s.backend, err = m.backend(ctx, selected, s.owner, s.model, r.Thinking.Explicit)
+			s.backend, err = m.backend(ctx, selected, r)
 		}
 		if err != nil {
 			keepExistingParent = true
@@ -1120,6 +1136,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			return out, err
 		}
+		s.lastReceiptID, s.lastReceiptRequest = result.ID, r.RequestID
 		delete(s.pending, result.ID)
 		delete(s.pendingCalls, result.ID)
 	}
@@ -1171,6 +1188,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		if !systemProvided || r.Continue {
 			r.System = s.system
+		}
+		if (r.Continue || !systemProvided) && s.clientWorkspace && len(r.Tools) != 0 {
+			r.ClaudeCode = true
+		}
+		if r.Continue && s.noTools {
+			r.NoTools = true
 		}
 		streamCtx, cancel := context.WithCancel(context.Background())
 		s.cancel = cancel
@@ -1231,6 +1254,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			return checkCompleted(quotaBeforeOpen)
 		}
 		s.stream, err = s.backend.Open(streamCtx, s.parent, r)
+		if failure, ok := err.(*NativeError); ok && s.stream == nil && newBackend && !submissionAttempted &&
+			m.waitForReviewRetry(ctx, s, r, failure) {
+			out.UpstreamQuotaObserved = true
+			s.generationStarted = time.Now()
+			s.stream, err = s.backend.Open(streamCtx, s.parent, r)
+		}
 		completedTurn := m.canCheckCompleted(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue
 		if err == nil && s.stream != nil && !r.Continue && !submissionAttempted {
 			s.stream, err = checkNativeSourceOpeningQuota(s.stream)
@@ -1321,6 +1350,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.nextTools = nil
 		}
 		s.system, s.thinking, s.paused = r.System, r.Thinking, false
+		s.clientWorkspace = r.clientWorkspace()
+		s.noTools = r.NoTools
 		s.restored, s.parentKnown = false, false
 		done := make(chan struct{})
 		s.readerDone = done
@@ -1664,6 +1695,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
+					if s.noTools {
+						return out.rejectTool(b, &NativeError{Status: 422, Code: "native_tool_choice_violated", NoRetry: true,
+							Message: "The website selected a tool despite tool_choice=none. No tool was dispatched to the client"})
+					}
 					imageRead := b.Type == "tool_use" && b.Name == nativeQuotaContextTool && s.quotaContextActive &&
 						b.Field("tool_origin") != "first_party" && len(s.recoveryImages) > 0 &&
 						(s.quotaContextReader == nil || s.quotaContextReader.receiptAccepted)
@@ -1673,15 +1708,6 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					correction := s.unavailableTool(b)
 					if correction {
 						b.WebInternal = true
-					}
-					if !correction && !imageRead && ((s.quotaContextActive && !s.acceptsQuotaContextTool(b)) ||
-						(!s.quotaContextActive && m.recoveryPolicy.enabled && m.recoveryPolicy.contextRecovery && s.wrongWorkspace(b))) {
-						if webInternalTool(b.Name) || b.Field("tool_origin") == "first_party" || b.Type == "server_tool_use" {
-							observe.record(NativeObservation{Stage: "recovery_web_tool_blocked", Reason: protocolLabel(b.Name)})
-							return out.rejectTool(b, &NativeError{Status: 502, Code: nativeRecoveryWebToolBlocked, NoRetry: true,
-								Message: "The website selected a sandbox tool outside the registered client workspace"})
-						}
-						return out.rejectTool(b, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools"))
 					}
 					if b.ID == "" {
 						return out.rejectTool(b, nativeProtocolError("missing call ID for tool "+protocolLabel(b.Name)))
@@ -1705,25 +1731,41 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					}
 					origin := b.Field("tool_origin")
 					firstParty := origin == "first_party"
+					if !correction && !imageRead {
+						wrong := s.wrongWorkspace(b, client)
+						if wrong || s.quotaContextActive && !s.acceptsQuotaContextTool(b) {
+							if wrong || webInternalTool(b.Name) || firstParty || b.Type == "server_tool_use" {
+								observe.record(NativeObservation{Stage: "recovery_web_tool_blocked", Reason: protocolLabel(b.Name)})
+								return out.rejectTool(b, &NativeError{Status: 502, Code: nativeRecoveryWebToolBlocked, NoRetry: true,
+									Message: "The website selected " + protocolLabel(b.Name) + " outside the registered client workspace"})
+							}
+							return out.rejectTool(b, nativeProtocolError("quota continuation requested a tool before reading the record, or a tool outside the caller's active client tools"))
+						}
+					}
 					b.gatewaySearch = backend != nil && backend.toolSearch[b.Name] && b.Type == "tool_use" && !firstParty && known && !client
 					if backend != nil && backend.sandbox && (firstParty || origin == nil && !client || b.Type == "server_tool_use") && webSandboxName(b.Name) != "" {
 						b.Type, b.InternalName, b.Name = "server_tool_use", b.Name, webSandboxName(b.Name)
 					} else if (!client || firstParty || b.Type == "server_tool_use") &&
 						!(backend != nil && len(backend.toolSearch) > 0 && b.Name == "tool_search") && ServerToolName(s.tools, b.Name) {
 						b.Type = "server_tool_use"
-					} else if firstParty || origin == nil && (!known && b.Type == "tool_use" || b.Type == "server_tool_use" && webInternalTool(b.Name)) {
+					} else if firstParty || b.Type == "server_tool_use" || origin == nil && !known {
 						// Never execute unregistered calls. A matching result on this
 						// stream proves ownership of a new, unmarked hosted tool.
-						b.unverifiedWeb = b.Type == "tool_use" && !firstParty && !webInternalTool(b.Name)
+						b.unverifiedWeb = !firstParty && !webInternalTool(b.Name)
 						b.Type, b.WebInternal = "server_tool_use", true
 						if s.webCalls == nil {
 							s.webCalls = map[string]bool{}
 						}
 						s.webCalls[b.ID] = true
-						observe.record(NativeObservation{Stage: "web_tool_observed"})
+						// Keep the timeline useful without storing arbitrary names,
+						// tool arguments, approval keys or connector metadata.
+						label := "unknown"
+						if webInternalTool(b.Name) {
+							label = b.Name
+						}
+						observe.record(NativeObservation{Stage: "web_tool_observed", Reason: label})
 					}
-					// Explicit server events are authoritative; the web backend can
-					// enable nested tools (e.g. code execution during web filtering).
+					// Public and hidden server calls both require a matching result.
 					if b.Type == "server_tool_use" {
 						if search != nil && b.Name == "web_search" {
 							if search.maxUses > 0 && search.used >= search.maxUses {

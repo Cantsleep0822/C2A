@@ -1,5 +1,34 @@
 package service
 
+// A stale receipt is invalid input. No generation, retry or cancellation
+// should disturb the tool the session is actually waiting for.
+func (s *nativeSession) staleResult(r NativeRequest, id string) error {
+	failure := &NativeError{Status: 409, Code: "native_result_replayed", NoRetry: true,
+		Message: "This tool_result does not match a pending tool_use. Nothing was submitted upstream. Do not resend or relabel an earlier result."}
+	if r.ClaudeCode || IsClaudeCodeInstructions(s.system) {
+		// 409 triggers SDK retries and 422 triggers an extra CLI thinking
+		// compatibility probe. The input cannot become valid through retry.
+		failure.Status = 400
+	}
+	if id == s.lastReceiptID {
+		failure.OriginalRequestID = s.lastReceiptRequest
+	}
+	if r.Observe != nil {
+		previous := "unknown"
+		for i := len(s.receipts) - 1; i >= 0; i-- {
+			if receipt := &s.receipts[i]; receipt.ID == id && receipt.Source.Delivery == nativeReceiptAccepted && receipt.ToolCall != nil {
+				previous = protocolLabel(receipt.ToolCall.Name)
+				break
+			}
+		}
+		r.Observe.record(NativeObservation{Stage: "stale_tool_result", Reason: previous})
+		if s.pending[s.lastClientCall] {
+			r.Observe.record(NativeObservation{Stage: "current_tool_pending", Reason: protocolLabel(s.pendingCalls[s.lastClientCall].Name)})
+		}
+	}
+	return failure
+}
+
 // PauseRejectedResults handles a receipt rejected at the adapter boundary.
 // Match every call within the authenticated owner before touching a stream.
 // An active consumer, an old receipt or an unknown call must remain untouched.

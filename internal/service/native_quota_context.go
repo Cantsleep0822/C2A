@@ -555,11 +555,12 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		candidate.quotaContextActive, candidate.quotaContextReader = true, reader
 		candidate.recoveryImages = maps.Clone(media.deferred)
 		candidate.system, candidate.tools, candidate.freeform = s.system, tools, s.freeform
+		candidate.clientWorkspace = s.clientWorkspace
 		candidate.managed = map[string]ManagedNativeTool{nativeQuotaContextTool: reader}
 		candidate.toolHistory = history
 		candidate.toolHistory.actions = maps.Clone(history.actions)
 		candidate.contextToolIDs = maps.Clone(s.contextToolIDs)
-		request := NativeRequest{Owner: s.owner, Model: s.model,
+		request := NativeRequest{Owner: s.owner, Model: s.model, ClaudeCode: s.clientWorkspace,
 			System: recoveryInstructions(s.system, evidence),
 			Text:   nativeQuotaContextPrompt, Tools: tools,
 			Managed: candidate.managed, Freeform: s.freeform, Thinking: s.thinking, Observe: observe}
@@ -664,7 +665,7 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	if err != nil || !AccountUsable(account) {
 		return NativeTurn{}, recoveryError("account_unavailable", "Recovery account unavailable")
 	}
-	backend, err := m.backend(probe, account, s.owner, s.model, r.Thinking.Explicit)
+	backend, err := m.backend(probe, account, r)
 	s.backend = backend
 	if err != nil {
 		return NativeTurn{}, err

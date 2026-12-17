@@ -48,6 +48,8 @@ func nativeRequestKind(system string) string {
 		return "permission_check"
 	case strings.HasPrefix(instructions, "You are naming a coding session so the user can pick it out of a long list of sessions."):
 		return "session_title"
+	case strings.HasPrefix(instructions, "You are a Claude agent, built on Anthropic's Claude Agent SDK."):
+		return "claude_agent"
 	case !hasIdentity:
 		return ""
 	case strings.HasPrefix(instructions, "You are a subagent spawned by a workflow orchestration script."):
@@ -163,7 +165,9 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 		return
 	case "web_tool_observed":
 		trace.details.WebToolCalls++
-		return
+		if trace.details.WebToolCalls > 16 {
+			return
+		}
 	case "recovery_image_accepted":
 		trace.details.AcceptedImages += event.AcceptedImages
 		trace.details.AcceptedTextBytes += event.AcceptedTextBytes

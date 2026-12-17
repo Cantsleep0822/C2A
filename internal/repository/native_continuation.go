@@ -32,6 +32,7 @@ type NativePromptState struct {
 	SystemBytes  int    `json:"system_bytes"`
 	SystemSHA256 string `json:"system_sha256"`
 	ClientTools  bool   `json:"client_tools"`
+	Workspace    string `json:"workspace,omitempty"`
 	// Scoped to the saved conversation. No image bytes, filenames or prompts.
 	ReceiptImages map[string]string `json:"receipt_images,omitempty"`
 }

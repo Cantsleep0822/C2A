@@ -273,7 +273,66 @@ func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEv
 }
 
 type nativeAccountUse struct {
-	create, extended, recovery bool
+	create, extended, recovery, review bool
+}
+
+// When the last slot is contested, let an in-flight permission check
+// finish first. Two outstanding client tools can be waiting on those checks.
+// Never queue a receipt or block the only review behind the tools it reviews.
+func (m *NativeManager) reviewInLastSlot(account string) bool {
+	if m.busy[account]+1 < m.maxPerAccount {
+		return false
+	}
+	for _, s := range m.sessions {
+		if s.account == account && s.permissionCheck && s.reserved {
+			return true
+		}
+	}
+	return false
+}
+
+// Retry only an independent review explicitly rejected before generation.
+// The website can authorize a retry without specifying a delay. One short
+// wait on the same account avoids consuming the entire CLI review deadline
+// with the general one-minute fallback. A second rejection uses normal limits.
+func (m *NativeManager) waitForReviewRetry(ctx context.Context, s *nativeSession, r NativeRequest, e *NativeError) bool {
+	if !r.PermissionCheck || s.parent != "" || r.Continue || r.HasToolHistory || len(r.Results) != 0 ||
+		len(r.Tools) != 0 || len(r.Managed) != 0 || len(r.Images) != 0 || e.NoRetry ||
+		e.Status != 429 || e.Code != "upstream_rate_limited" || e.limitStage != "completion" ||
+		!e.unscopedThrottle(s.model) || e.limitEvidence == nil || e.limitEvidence.ShouldRetry == nil ||
+		!*e.limitEvidence.ShouldRetry || ctx.Err() != nil {
+		return false
+	}
+	source := e.limitSource(s.model)
+	delay := e.RetryAfter
+	switch {
+	case source == "fallback" && !e.limitEvidence.RetryAfterPresent && delay == 0 && len(e.quotaHints) == 0:
+		delay = 1
+	case source == "retry_after" && delay >= 1 && delay <= 2:
+	default:
+		return false
+	}
+	wait := time.Duration(delay) * time.Second
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < wait+time.Second {
+		return false
+	}
+	if source == "retry_after" {
+		// Honor the provider's delay for other new work on this account too.
+		m.cooldownAfter(s, e)
+	} else {
+		e.limitEvidence.PriorUsage = m.quotas.recentLimitUsage(s.account, s.model, time.Now())
+	}
+	r.Observe.record(NativeObservation{Stage: "review_retry_wait", LimitStage: e.limitStage,
+		LimitSource: source, RetrySeconds: delay, Status: e.Status, UpstreamError: e.upstreamLabel,
+		LimitEvidence: e.limitEvidence, ThrottleKind: e.throttleKind, Concurrent: m.accountLoad(s)})
+	select {
+	case <-ctx.Done():
+		return false
+	case <-m.stop:
+		return false
+	case <-time.After(wait):
+		return ctx.Err() == nil && m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()).IsZero()
+	}
 }
 
 type nativeSetupWindow struct {
@@ -338,6 +397,9 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 		index := (m.nextAccount + offset) % len(accounts)
 		account := accounts[index]
 		reason, until := m.accountReason(account, model, now)
+		if use.review && reason == "ready" && m.reviewInLastSlot(account.Email) {
+			reason, until = "busy", now.Add(time.Second)
+		}
 		if reason == "ready" || reason == "busy" {
 			if deniedUntil := m.setupDenied[account.Email].forRevision(account.UpdatedAt).until(use); deniedUntil.After(now) {
 				reason, until = "setup_denied", time.Time{}

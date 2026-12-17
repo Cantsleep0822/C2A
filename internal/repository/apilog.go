@@ -204,6 +204,7 @@ type NativeOutputLimit struct {
 }
 
 type NativeWebGeneration struct {
+	Workspace   string `json:"workspace,omitempty"`
 	PromptBytes int    `json:"prompt_bytes,omitempty"`
 	PrefixBytes int    `json:"prefix_bytes,omitempty"`
 	ToolCount   int    `json:"tool_count,omitempty"`

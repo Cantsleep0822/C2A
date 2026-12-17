@@ -1406,6 +1406,7 @@ const handoffStageTitles = {
 };
 
 const logRequestKinds = {
+  claude_agent: "Claude Agent SDK 子代理",
   claude_code_turn: "Claude Code 主调用",
   claude_code_web_search: "Claude Code 网页搜索",
   permission_check: "Auto Mode 权限审查",
@@ -1421,6 +1422,11 @@ const logContinuationModes = {
 };
 
 const logTimelineStages = {
+  review_retry_wait: "权限审查在生成前被拒，上游允许重试，等待后仅在原会话重试一次",
+  stale_tool_result: "回执不属于当前待处理调用，未提交。原工具",
+  current_tool_pending: "原生成仍在等待回执。当前工具",
+  web_tool_history_verified: "已按调用 ID、参数和结果核对先前的网页工具",
+  web_tool_observed: "网页内部调用，未交给客户端",
   account_setup_denied: "账号准备阶段被上游拒绝",
   tool_receiver_denied: "原会话回执接口拒绝访问",
   quota_observed: "上游返回限制信号",
@@ -1495,7 +1501,7 @@ function logSetupDenial(log) {
 function logUsageState(log) {
   if (log.success) return "";
   const d = log.native_diagnostics;
-  if (logSetupDenial(log) || logIngressFailure(log)) return "未生成";
+  if (logSetupDenial(log) || logIngressFailure(log) || log.error?.startsWith("native_result_replayed:")) return "未生成";
   if (log.original_request_id && d?.previous_failure) return "沿用原失败";
   if (log.status_code === 429 && log.quota_phase === "before_generation" &&
       !d?.web_generation && d?.timeline?.some(e => e.stage === "quota_observed" && e.limit_stage === "completion")) return "未生成";
@@ -1513,10 +1519,13 @@ const logRecoveryReasons = {
   web_tool_stop_pending: "复查结束时仍未确认原生成停止",
   web_tool_resume_unconfirmed: "未能确认原会话生成了可安全交付的新内容",
   web_tool_retry_exhausted: "原会话已纠正过一次，再次选中网页工具",
-  native_recovery_web_tool_blocked: "原会话续接时再次选中未注册的网页工具",
+  native_recovery_web_tool_blocked: "上游选中了客户端执行范围外的网页工具",
   native_fork_tool_replay_blocked: "续接时拦截了已交付过的工具动作",
   native_fork_tool_history_unavailable: "无法核实续接后的工具是否重复",
   web_tool_execution_unverified: "无法确认网页工具未执行或原回执尾部未改变",
+  web_tool_history_mismatch: "已保存的网页调用、参数或结果与生成流不一致",
+  web_tool_in_snapshot: "原会话保留了被拦截的工具 ID，无法排除已经执行",
+  web_tool_text_mismatch: "停止后保存的正文与已交付内容不一致",
   web_tool_receipt_mismatch: "已保存的工具结果与已提交回执不一致或无法完整核实",
   receipt_delivery_unconfirmed: "当前回执阶段不满足证据续接条件",
   receipts_unavailable: "缺少已确认的工具回执",
@@ -1732,6 +1741,14 @@ function logEffort(d) {
     <strong>思考 · ${effortNames[index]}</strong> <code>${level}</code>${note}</span>`;
 }
 
+const workspaceLabels = {
+  confirmed: "网页已回显关闭设置",
+  code_only: "仅确认网页代码执行设置已关闭",
+  requested: "已请求关闭，未收到完整回显",
+  mismatch: "上游仍显示部分功能开启",
+  unsupported: "上游拒绝会话设置",
+};
+
 function logNativeDetails(log) {
   const d = log.native_diagnostics;
   if (!d) return "";
@@ -1749,6 +1766,7 @@ function logNativeDetails(log) {
       ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
     ${web ? logMeta(web.existing ? "沿用的网页模型" : "已发送的网页模型", web.model) : ""}
+    ${web?.workspace ? logMeta("客户端工作区保护", workspaceLabels[web.workspace] || "未确认", "仅限本会话。网页设置回显不能保证上游不会选择沙箱工具，网关仍核验工具归属。") : ""}
     ${web?.existing ? logMeta("网页请求", "沿用已有生成", "本次没有重新发送生成提示词或工具定义") : web?.prompt_bytes != null ? logMeta("网页提示词", `${logNumbers.format(web.prompt_bytes)} 字节 · ${web.tool_count || 0} 个工具`, `最近一次已打开的生成 · 前置指令 ${logNumbers.format(web.prefix_bytes || 0)} 字节（含调用方系统指令） · 工具定义、图片和回执另计`) : ""}
     ${d.effort || web?.effort ? logMeta("思考强度", d.effort === "auto" ? "自动 (auto)" : d.effort || web.effort, effortSource(d)) : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}

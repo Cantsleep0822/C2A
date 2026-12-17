@@ -48,7 +48,7 @@ func nativeAPIError(c *gin.Context, err error) {
 	var details map[string]int
 	var ne *service.NativeError
 	if errors.As(err, &ne) {
-		if ne.PreviousFailure && ne.OriginalRequestID != "" {
+		if ne.OriginalRequestID != "" {
 			c.Set("native_original_request_id", ne.OriginalRequestID)
 			c.Header("X-Native-Original-Request-ID", ne.OriginalRequestID)
 		}
@@ -702,7 +702,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	diagnostics.WebSearchLimits = out.WebSearchLimits
 	if err == nil && out.StopReason == "tool_use" && out.TerminalTool != "" {
 		diagnostics.TerminalTool = out.TerminalTool
-		diagnostics.TerminalWaitMs = service.NativeTerminalToolWait.Milliseconds()
+		diagnostics.TerminalWaitMs = service.TerminalReceiptWait(out.TerminalTool).Milliseconds()
 	}
 	entry.NativeDiagnostics = &diagnostics
 	if timing.progress != nil {
@@ -738,7 +738,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 				diagnostics.SetupDeniedStage = ""
 			}
 			diagnostics.PreviousFailure = ne.PreviousFailure
-			if ne.PreviousFailure && ne.OriginalRequestID != "" {
+			if ne.OriginalRequestID != "" {
 				entry.OriginalRequestID = ne.OriginalRequestID
 			}
 			if ne.RecoveryBlockedReason != "" {

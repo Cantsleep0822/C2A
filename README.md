@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 **V1.5.1**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 **V1.5.2**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 网关支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，可使用本地 SQLite 或 Turso libSQL。网页端决定实际生成速度、可用模型和额度。历史验证记录见[验收记录](docs/VALIDATION.md)。
 
@@ -101,9 +101,9 @@
 - 网页指令通过会话文本传递。首轮发送一次 system，热会话沿用历史。冷恢复时调用方仍应提供原 system，网关按已保存的摘要检查已交付前缀，只转发需要补交的文本。缺少摘要的旧检查点沿用完整发送行为。旧工具历史无法恢复到原会话时返回 `native_session_lost`，Claude Code 收到 424，其他客户端收到 422。
 - 工具结果的 ID、内容和显式 `is_error` 保持结构化。Claude Code 经 Chat Completions 在回执后追加独立用户消息时，网关先确认回执并停止原生成，再提交用户轮次。工具内部的文字、关联图片和独立系统提醒保留原有归属。仅在接入层省略错误标记时识别特定的客户端错误格式。
 - 管理后台可用日志编号或完整 `req_` 请求 ID 查看详情。权限审查接口失败时不产生放行决定。凭据状态、操作权限和模型额度分开显示。公网入口可能早于内部生成时限中断长请求，参见 [Railway 公网时限](https://docs.railway.com/networking/public-networking/specs-and-limits)。
-- 网页内置工具留在上游处理，调用与结果保留在诊断记录。来源明确标为 `first_party` 的调用由网页处理，客户端工具按注册的精确名称交付。
+- Claude Code 的文件和命令工具由客户端执行。网关在新会话请求关闭网页代码执行及文件生成功能，保留客户端权限检查。网页沙箱和本地目录相互隔离，网页命令不会改写为本地 Bash。调用详情中的「客户端工作区保护」展示上游回显和限制情况。详见[工作区与网页工具](docs/NATIVE_TOOLS.md#客户端工作区保护)。
 - 证据续接后若上游选中未注册的网页工具，网关会拦截交付。在确认原生成停止、最近一次调用和回执匹配、已发送正文一致且未记录该网页动作后，可在同一网页会话续接一次。成功时标记为 `same_conversation`。无法核实时保留暂停状态。再次请求若沿用旧失败，可按 `original_request_id` 找到首次中断。[22 条调用核对与验证](docs/ULTRACODE_2026-12-12_424.md)
-- 每次 API 生成最多 20 分钟，待回执或暂停会话的空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，上游也有独立等待期限。识别出的 Claude Code 结束工具在 45 秒无回执后由清理器停止生成。已完成回合释放生成名额。开启保留网页会话时，SQLite/Turso 保存续接位置和指令匹配信息。冷恢复时由客户端重新提供工具定义。主动 DELETE 会话会撤销续接绑定。
+- 每次 API 生成最多 20 分钟，待回执或暂停会话的空闲回收期限为 60 分钟，普通已完成会话为 5 分钟，上游也有独立等待期限。终止型工具等待回执的宽限期为 `SubagentHandback` 75 秒、`StructuredOutput` 45 秒。已完成回合释放生成名额。开启保留网页会话时，SQLite/Turso 保存续接位置和指令匹配信息。冷恢复时由客户端重新提供工具定义。主动 DELETE 会话会撤销续接绑定。
 - 生成前的额度或容量限制返回 429 和 `Retry-After`。不可恢复的工具/额度/空输出续接返回 424，已开始的 SSE 发送错误事件，均保留原始原因和 `retryable:false`。Claude Code 自动降级请求沿用原终止状态；显式幂等键重提保持 422。
 - 空 `max_tokens` 会尝试有证据的续接；已有部分答案的 `max_tokens` 保留截断语义。网页自身输出上限不会因客户端降低 `max_tokens` 而延长。
 - 恢复时保留原图，每页最多 1 张，合计最多 32 张、解码后 8 MiB。Claude Code 有超过 4 张符合条件的单图 Read 回执时，最近 2 张随记录交付，较早的独立图片在本次生成内可按索引各取一次。用户直接提供的图片、其他类型回执和多处引用的图片继续随页交付。去重后恢复文本最多 4 MiB。跨请求留存原请求最多 8 MiB，单轮最多 512 条回执，另有内容与参数字节上限。超限会明确暂停。后台分别统计随页计划、可按需读取的图片和已确认接收的内容。

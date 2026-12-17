@@ -42,6 +42,7 @@ type claudeNativeBackend struct {
 	instructionsSent bool
 	lastSystem       string
 	toolNoteSent     bool
+	workspaceStatus  string
 	receiptImages    map[string]string
 	promptState      *repository.NativePromptState
 }
@@ -81,7 +82,9 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 		}
 	}
 	if addToolNote {
-		instructions = append(instructions, "Use client tools for local files and commands. The web sandbox is separate.")
+		instructions = append(instructions, "Use only client tools. Skip the web sandbox even in tests.")
+	} else if plan.sandbox && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools) {
+		instructions = append(instructions, "The client now explicitly allows hosted code execution.")
 	}
 	if plan.searchMode != "" {
 		instructions = append(instructions, "Prefer web_search mode="+plan.searchMode+" this turn.")
@@ -146,8 +149,8 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 		}
 	}
 	slices.Sort(enabled)
-	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent || len(b.receiptImages) > 0) {
-		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent}
+	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent || b.workspaceStatus != "" || len(b.receiptImages) > 0) {
+		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent, Workspace: b.workspaceStatus}
 	}
 	state := b.promptState
 	if len(b.receiptImages) > 0 && state != nil {
@@ -173,6 +176,10 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		if err := b.enableExtendedThinking(ctx); err != nil {
 			return nil, err
 		}
+	}
+	local := r.clientWorkspace()
+	if err := b.configureWorkspace(ctx, r, local); err != nil {
+		return nil, err
 	}
 	settings := plan.settings
 	// Tool updates take effect on a new completion, including disabling a
@@ -218,13 +225,8 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		parent = "00000000-0000-4000-8000-000000000000"
 	}
 	// Temporarily hiding tools does not remove their workspace note from this branch.
-	hadToolNote := !first && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools)
-	// Ordinary function schemas need no extra instructions. The CLI has two
-	// distinct workspaces only when local shell and file tools are both available.
-	_, recoveryReader := r.Managed[nativeQuotaContextTool].(*nativeQuotaContextReader)
-	localOnly := len(r.Managed) == 0 || len(r.Managed) == 1 && recoveryReader
-	addToolNote := !hadToolNote && !r.Continue && r.ContainerID == "" && localOnly &&
-		localCLIWorkspace(r.System, r.Tools, NativeBlock{})
+	hadToolNote := !first && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools && b.promptState.Workspace != "")
+	addToolNote := !hadToolNote && !r.Continue && local && len(r.Tools) > 0
 	// Keep system instructions in conversation history. The web style can be
 	// ignored by upstream defaults, so duplicating the same input there adds no
 	// guarantee. Reintroduce system instructions only when their value changes.
@@ -274,13 +276,16 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		b.search = plan.search
 		b.sandbox, b.toolSearch = plan.sandbox, plan.toolSearch
 		if !r.Continue {
-			noteSent := hadToolNote || addToolNote
-			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent {
+			noteSent := (hadToolNote || addToolNote) && !plan.sandbox
+			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent || b.promptState != nil && b.promptState.Workspace != b.workspaceStatus {
 				b.promptState = nil
 			}
 			b.instructionsSent, b.lastSystem, b.toolNoteSent = true, r.System, noteSent
 		}
 		b.webGeneration = repository.NativeWebGeneration{Model: model, Effort: effort, PromptBytes: len(prompt), PrefixBytes: len(prompt) - len(r.Text), ToolCount: toolCount}
+		if local {
+			b.webGeneration.Workspace = b.workspaceStatus
+		}
 		settings := b.webGeneration
 		r.Observe.record(NativeObservation{WebGeneration: &settings})
 	}
@@ -459,10 +464,10 @@ func (m *NativeManager) warmedClient(account *repository.Account, owner, proxy s
 	return nil, time.Time{}
 }
 
-func (m *NativeManager) newNativeBackend(ctx context.Context, account *repository.Account, owner, model string, requestExtended bool) (NativeBackend, error) {
+func (m *NativeManager) newNativeBackend(ctx context.Context, account *repository.Account, r NativeRequest) (NativeBackend, error) {
 	cfg := config.Get()
-	client, warmed := m.warmedClient(account, owner, cfg.Proxy)
-	return connectNativeBackend(ctx, account, model, requestExtended, nil, cfg, client, warmed)
+	client, warmed := m.warmedClient(account, r.Owner, cfg.Proxy)
+	return connectNativeBackend(ctx, account, r, nil, cfg, client, warmed)
 }
 
 func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuation) (NativeBackend, error) {
@@ -473,10 +478,10 @@ func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuati
 	if account == nil {
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
-	return connectNativeBackend(ctx, account, state.Model, false, state, config.Get(), nil, time.Time{})
+	return connectNativeBackend(ctx, account, NativeRequest{Model: state.Model}, state, config.Get(), nil, time.Time{})
 }
 
-func connectNativeBackend(ctx context.Context, account *repository.Account, model string, requestExtended bool, saved *repository.NativeContinuation, cfg config.Settings, client *ClaudeAI, warmed time.Time) (NativeBackend, error) {
+func connectNativeBackend(ctx context.Context, account *repository.Account, r NativeRequest, saved *repository.NativeContinuation, cfg config.Settings, client *ClaudeAI, warmed time.Time) (NativeBackend, error) {
 	if saved != nil && ((cfg.ChatDelete && !saved.ProtectedAfterQuota) || (account.OrgUUID != "" && account.OrgUUID != saved.OrganizationID)) {
 		return nil, nativeError(409, "native_session_lost", "The original account or retained conversation is no longer available")
 	}
@@ -525,13 +530,18 @@ func connectNativeBackend(ctx context.Context, account *repository.Account, mode
 		backend.promptState = saved.PromptState
 		if saved.PromptState != nil {
 			backend.receiptImages = maps.Clone(saved.PromptState.ReceiptImages)
+			backend.workspaceStatus = saved.PromptState.Workspace
 		}
 		backend.toolSettings = make(map[string]any, len(saved.EnabledSettings))
 		for _, name := range saved.EnabledSettings {
 			backend.toolSettings[name] = true
 		}
 	} else {
-		conv, err := client.CreateConversation(CanonicalModel(model), requestExtended)
+		var settings map[string]any
+		if r.clientWorkspace() {
+			settings = workspaceSettings(r)
+		}
+		conv, err := client.createConversation(CanonicalModel(r.Model), r.Thinking.Explicit, settings)
 		if err != nil {
 			var failure *NativeError
 			if errors.As(err, &failure) && failure.setupDenial != "" {
@@ -548,7 +558,10 @@ func connectNativeBackend(ctx context.Context, account *repository.Account, mode
 			}
 			return nil, nativeSetupError(err, "conversation creation")
 		}
-		backend.conversation = conv
+		backend.conversation = conv.UUID
+		if settings != nil && conv.workspaceStatus(settings) == "confirmed" {
+			backend.workspaceStatus = "confirmed"
+		}
 	}
 	initialized = true
 	return backend, nil

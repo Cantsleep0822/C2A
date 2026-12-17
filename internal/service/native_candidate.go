@@ -73,6 +73,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.pending, s.pendingCalls, s.closedBlocks = candidate.pending, candidate.pendingCalls, candidate.closedBlocks
 	s.metadata, s.serverCalls, s.serverPending, s.webCalls = candidate.metadata, candidate.serverCalls, candidate.serverPending, candidate.webCalls
 	s.webWait = candidate.webWait
+	s.clientWorkspace = candidate.clientWorkspace
 	// Evidence candidates can use only client tools. Keep the original web
 	// records alongside the original receipts, without transferring a sandbox.
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending

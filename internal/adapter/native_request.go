@@ -196,6 +196,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		return r, err
 	}
 	if noTools {
+		r.NoTools = true
 		r.ToolsProvided = true
 		r.Tools = []map[string]any{}
 	} else {
@@ -237,6 +238,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		}
 	}
 	system := service.NativeSystemInstructions(r.System, claudeCode)
+	r.ClaudeCode = claudeCode
 	if system == "" && strings.TrimSpace(r.System) != "" {
 		r.SystemProvided = false
 	}
@@ -332,6 +334,7 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	} else {
 		quoteRoles := false
 		if len(r.Tools) == 0 && len(r.Managed) == 0 {
+			r.PermissionCheck = kind == "permission_check"
 			pref := taskPreference(kind)
 			if pref.model != "" && pref.model != r.Model {
 				r.Model = pref.model

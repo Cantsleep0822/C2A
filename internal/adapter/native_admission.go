@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
@@ -73,8 +74,24 @@ func nativeAdmissionKey(c *gin.Context, raw json.RawMessage, endpoint string, in
 		}
 		key.explicitID = id
 	} else if !claudeClient {
-		chat, ok := input.(*openAIChatRequest)
-		if !ok || !containsClaudeCodeSystemMessage(chat.Messages) {
+		// Intermediaries can strip CLI headers from all three transports.
+		// Without a session header, keep independent first requests separate.
+		// A receipt contains its own upstream-issued correlation ID.
+		switch req := input.(type) {
+		case *openAIChatRequest:
+			claudeClient = containsClaudeCodeSystemMessage(req.Messages)
+		case *anthropicRequest:
+			for i := len(req.Messages) - 1; i >= 0 && nativeUserSuffixRole(req.Messages[i].Role); i-- {
+				if req.Messages[i].Role == "user" && bytes.Contains(req.Messages[i].Content, []byte(`"tool_result"`)) {
+					claudeClient = service.IsClaudeCodeInstructions(string(req.System))
+					break
+				}
+			}
+		case *responsesRequest:
+			claudeClient = (bytes.Contains(req.Input, []byte(`"function_call_output"`)) ||
+				bytes.Contains(req.Input, []byte(`"custom_tool_call_output"`))) && service.IsClaudeCodeInstructions(string(req.Instructions))
+		}
+		if !claudeClient {
 			return key, digest, nil
 		}
 	}

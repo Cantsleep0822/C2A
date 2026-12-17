@@ -319,14 +319,21 @@ func (s *nativeSession) bindHostedResult(b *NativeBlock, search *webSearchPolicy
 	if (b.Type == "web_search_tool_result" || b.Type == "web_fetch_tool_result") && (!browser || b.Type != name+"_tool_result") {
 		return false, nativeProtocolError("browser result without a matching server call")
 	}
-	if name != "" && (b.WebInternal || browser || webSandboxName(name) != "") {
-		if !s.serverPending[id] || b.Name != "" && b.Name != name {
-			return false, nativeProtocolError("duplicate or mismatched hosted tool result")
-		}
-		// Keep the entry until block_stop so an interrupted result still
-		// prevents completion. A second start cannot claim the same ID.
-		s.serverPending[id] = false
+	if id == "" || name == "" || !s.serverPending[id] || b.Name != "" && b.Name != name {
+		return false, nativeProtocolError("missing, duplicate or mismatched hosted tool result")
 	}
+	if !b.WebInternal && b.Type != "tool_result" {
+		expected := name + "_tool_result"
+		if strings.HasPrefix(name, "tool_search_tool_") || name == "tool_search" {
+			expected = "tool_search_tool_result"
+		}
+		if b.Type != expected && (browser || name == "advisor" || strings.HasSuffix(name, "code_execution") || expected == "tool_search_tool_result") {
+			return false, nativeProtocolError("incorrect server tool result type")
+		}
+	}
+	// Keep the entry until block_stop so an interrupted result still
+	// prevents completion. A second start cannot claim the same ID.
+	s.serverPending[id] = false
 	if search != nil && search.domains != nil && (name == "web_search" || name == "web_fetch" && !search.separateFetch) && b.Field("is_error") != true {
 		if err := search.checkSources(b.Extra["content"]); err != nil {
 			return false, err

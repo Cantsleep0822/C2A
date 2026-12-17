@@ -267,54 +267,73 @@ func (claudeAI *ClaudeAI) enableExtendedThinking(ctx context.Context) error {
 	return nil
 }
 
-// CreateConversation preserves account preferences unless extended thinking was requested.
-func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool) (string, error) {
+type webConversation struct {
+	UUID     string          `json:"uuid"`
+	Settings json.RawMessage `json:"settings"`
+	Wiggle   json.RawMessage `json:"is_wiggle_enabled"`
+}
+
+// The optional settings belong to this new conversation only. Never change
+// the account's code execution or file creation preference.
+func (claudeAI *ClaudeAI) createConversation(model string, requestExtended bool, settings map[string]any) (webConversation, error) {
 	if requestExtended {
 		if err := claudeAI.enableExtendedThinking(claudeAI.requestContext); err != nil {
-			return "", err
+			return webConversation{}, err
 		}
 	}
-
-	reqBody, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"uuid":                             uuid.NewString(),
 		"name":                             "",
 		"include_conversation_preferences": true,
 		"model":                            model,
-	})
+	}
+	if len(settings) != 0 {
+		payload["settings"] = settings
+		created, err := claudeAI.postConversation(payload)
+		if !workspaceSettingsRejected(err) {
+			return created, err
+		}
+		// Only an explicit validation rejection can retry without inline
+		// settings. Keep the same UUID and use a scoped PUT before generation.
+		delete(payload, "settings")
+	}
+	return claudeAI.postConversation(payload)
+}
+
+func (claudeAI *ClaudeAI) postConversation(payload map[string]any) (webConversation, error) {
+	reqBody, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("构造请求体失败: %w", err)
+		return webConversation{}, fmt.Errorf("构造请求体失败: %w", err)
 	}
 	req, err := claudeAI.request(fhttp.MethodPost,
 		fmt.Sprintf("%s/api/organizations/%s/chat_conversations", claudeAIBaseURL, claudeAI.orgUUID), bytes.NewReader(reqBody))
 	if err != nil {
-		return "", fmt.Errorf("构造请求失败: %w", err)
+		return webConversation{}, fmt.Errorf("构造请求失败: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 	resp, err := doUpstream(claudeAI.client, req)
 	if err != nil {
-		return "", fmt.Errorf("创建会话失败: %w", err)
+		return webConversation{}, fmt.Errorf("创建会话失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header, data)
+		return webConversation{}, nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header, data)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", fmt.Errorf("读取响应体失败: %w", err)
+		return webConversation{}, fmt.Errorf("读取响应体失败: %w", err)
 	}
 
-	var out struct {
-		UUID string `json:"uuid"`
-	}
+	var out webConversation
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", fmt.Errorf("解析会话响应失败: %w", err)
+		return webConversation{}, fmt.Errorf("解析会话响应失败: %w", err)
 	}
 	if out.UUID == "" {
-		return "", errors.New("会话响应缺少 uuid")
+		return webConversation{}, errors.New("会话响应缺少 uuid")
 	}
-	return out.UUID, nil
+	return out, nil
 }

@@ -153,7 +153,7 @@ func (s *nativeSession) transportReplayRead(block NativeBlock) bool {
 		for _, key := range []string{"-A", "-B", "-C", "context", "head_limit", "offset"} {
 			allowed[key] = "number"
 		}
-		for _, key := range []string{"-n", "-i", "multiline"} {
+		for _, key := range []string{"-n", "-i", "-o", "multiline"} {
 			allowed[key] = "boolean"
 		}
 	}
@@ -181,6 +181,9 @@ func (s *nativeSession) transportReplayRead(block NativeBlock) bool {
 			return false
 		}
 		for key, value := range args {
+			if properties[key] == nil {
+				return false
+			}
 			switch allowed[key] {
 			case "string":
 				if _, ok := value.(string); !ok {
