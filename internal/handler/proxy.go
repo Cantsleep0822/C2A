@@ -312,9 +312,10 @@ func proxyModifyResponse(resp *http.Response) error {
 			if trace != nil {
 				conversationID = trace.ConversationID
 			}
-			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens, func(status int, code string) {
+			resp.Body = service.CaptureAccountUsage(resp.Body, pc.usage, pc.inputTokens, func(status int, code string, diagnostic *repository.NativeLogDiagnostics) {
 				repository.InsertAPILog(repository.APILog{RequestID: pc.requestID, Endpoint: "mirror", Source: "mirror", Method: method, Path: path,
-					Account: pc.email, Model: pc.usage.Model, ConversationID: conversationID, Stream: true, StatusCode: status, DurationMs: pc.usage.DurationMs,
+					NativeDiagnostics: diagnostic,
+					Account:           pc.email, Model: pc.usage.Model, ConversationID: conversationID, Stream: true, StatusCode: status, DurationMs: pc.usage.DurationMs,
 					Error: code + ": Mirror upstream stream failed after HTTP headers; the stream was forwarded unchanged"})
 			})
 		}
@@ -365,7 +366,14 @@ func proxyModifyResponse(resp *http.Response) error {
 		trace.Validation = utils.UpstreamValidationIssues(data)
 	}
 	if captureLimit {
-		service.RecordAccountRateLimit(pc.email, pc.model, resp.Header.Get("Retry-After"), data)
+		stage := "completion"
+		if strings.HasSuffix(resp.Request.URL.Path, "/tool_result") {
+			stage = "tool_result"
+		}
+		diagnostic := service.RecordMirrorLimit(pc.email, pc.model, stage, resp.Header, data)
+		if trace != nil {
+			trace.LimitDiagnostics = diagnostic
+		}
 	}
 	if needRewrite {
 		data = rewriteBody(data, pc.mainOrig, pc.ucOrig)

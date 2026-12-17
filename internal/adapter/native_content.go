@@ -31,6 +31,7 @@ func anthropicNativeBlock(b service.NativeBlock) (gin.H, bool) {
 		translateWebToolResult(obj, b)
 	}
 	for _, key := range []string{"start_timestamp", "stop_timestamp", "flags", "cut_off", "truncated", "summaries", "web_tool_updates",
+		"awaiting_approval", "approval_decline_by_default", "approval_notices", "approval_rich_notices", "web_progress_text",
 		"approval_key", "approval_key_legacy", "approval_options", "context", "display_content", "hidden_in_chat", "icon_name",
 		"integration_icon_url", "integration_name", "is_mcp_app", "mcp_server_url", "message", "tool_identifier", "tool_origin"} {
 		delete(obj, key)

@@ -198,7 +198,7 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	const maxMilestones = 192
 	if len(trace.details.Timeline) >= maxMilestones {
 		switch event.Stage {
-		case "candidate_unverified", "candidate_verified", "recovery_pool_unavailable", "recovery_attempts_exhausted", "recovery_blocked":
+		case "quota_observed", "candidate_unverified", "candidate_verified", "recovery_pool_unavailable", "recovery_attempts_exhausted", "recovery_blocked":
 			// Drop a repetitive intermediate page event before losing the
 			// actual reason or outcome of any candidate.
 			for i, item := range trace.details.Timeline {
@@ -211,7 +211,8 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	}
 	if len(trace.details.Timeline) < maxMilestones {
 		trace.details.Timeline = append(trace.details.Timeline, repository.NativeLogMilestone{
-			LimitStage: event.LimitStage, LimitSource: event.LimitSource, RetrySeconds: event.RetrySeconds,
+			LimitStage: event.LimitStage, LimitSource: event.LimitSource, RetrySeconds: event.RetrySeconds, LimitEvidence: event.LimitEvidence,
+			CooldownSource: event.CooldownSource, ThrottleKind: event.ThrottleKind, Concurrent: event.Concurrent,
 			Stage: event.Stage, AtMs: at, Attempt: event.Attempt,
 			Phase: event.Phase, Reason: event.Reason, Status: event.Status,
 			UpstreamError: event.UpstreamError, Validation: slices.Clone(event.Validation), Page: event.Page, Pages: event.Pages,

@@ -37,6 +37,8 @@ type webToolPlan struct {
 	settings             map[string]any
 	searchMode           string
 	search               *webSearchPolicy
+	sandbox              bool
+	toolSearch           map[string]bool
 	fallbackOmissions    []string
 }
 
@@ -60,11 +62,47 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 	plan := webToolPlan{tools: make([]map[string]any, 0, len(tools)), settings: map[string]any{}}
 	hasSearch, hasFetch, sharedFetch, clientSearch, directBrowsing := false, false, false, false, false
 	canDropOptional := true
+	var programmatic, checkedCallers bool
 	for _, tool := range tools {
 		wire := tool
 		typ, _ := tool["type"].(string)
 		family, server := BuiltinToolKind(typ)
 		override, overridden := overrides[family]
+		if !checkedCallers && (family == "code_execution" || family == "tool_search_tool_regex" || family == "tool_search_tool_bm25") {
+			checkedCallers = true
+			for _, t := range tools {
+				typ, _ := t["type"].(string)
+				if (t["allowed_callers"] != nil && !directCallers(t)) || (t["allowed_callers"] == nil && dynamicBrowser(typ)) {
+					programmatic = true
+					break
+				}
+			}
+		}
+		if family != "" && !server {
+			wire = webClientBuiltin(family, typ, tool)
+		}
+		if !overridden && !programmatic && family == "code_execution" && directSandbox(tool) {
+			// The hosted sandbox is already available. A versioned API
+			// descriptor here is rejected before any generation can start.
+			plan.sandbox = true
+			continue
+		}
+		discovery := !overridden && !programmatic && (family == "tool_search_tool_regex" || family == "tool_search_tool_bm25") &&
+			(typ == family || typ == family+"_20251119")
+		if discovery {
+			for key := range tool {
+				switch key {
+				case "type", "name", "cache_control", "defer_loading", "allowed_callers":
+				default:
+					return webToolPlan{}, nativeError(400, "invalid_tool_search_options", "Unsupported option for the hosted tool catalog")
+				}
+			}
+			if plan.toolSearch == nil {
+				plan.toolSearch = map[string]bool{}
+			}
+			plan.toolSearch[family] = true
+			wire = discoveryDescriptor(family)
+		}
 		if server && (family == "web_search" || overridden) {
 			wire = maps.Clone(tool)
 		}
@@ -102,7 +140,7 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 			}
 		}
 		directBrowsing = directBrowsing || wire["type"] == "web_search_v0"
-		if server && !overridden && optionalWebServerTool(family) {
+		if server && !overridden && !discovery && optionalWebServerTool(family) {
 			if plan.fallbackTools == nil {
 				plan.fallbackTools = make([]map[string]any, len(plan.tools), len(tools))
 				copy(plan.fallbackTools, plan.tools)
@@ -143,6 +181,14 @@ func optionalWebServerTool(family string) bool {
 	}
 }
 
+func dynamicBrowser(typ string) bool {
+	switch typ {
+	case "web_search_20260209", "web_search_20260318", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318":
+		return true
+	}
+	return false
+}
+
 func directWebSearch(typ string, tool map[string]any) bool {
 	if tool["response_inclusion"] != nil {
 		return false
@@ -178,7 +224,7 @@ func directWebFetch(typ string, tool map[string]any) bool {
 	// The shared browser tool cannot carry per-fetch restrictions. Preserve
 	// explicit options and programmatic versions on the original wire path.
 	for key := range tool {
-		if key != "type" && key != "name" && key != "allowed_callers" {
+		if key != "type" && key != "name" && key != "allowed_callers" && key != "cache_control" {
 			return false
 		}
 	}

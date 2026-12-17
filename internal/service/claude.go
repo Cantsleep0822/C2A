@@ -100,7 +100,7 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 		if resp.StatusCode == fhttp.StatusTooManyRequests {
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 			resp.Body.Close()
-			return upstreamResponseRejection(resp.StatusCode, "session initialization", resp.Header.Get("Retry-After"), data)
+			return upstreamHTTPRejection(resp.StatusCode, "session initialization", data, resp.Header)
 		}
 		// Status and cookies arrive with the headers. A small HTTP/1 body is
 		// worth draining for connection reuse; HTTP/2 already multiplexes,
@@ -160,7 +160,7 @@ func (claudeAI *ClaudeAI) lookupAccount(ctx context.Context) (*ClaudeAccount, er
 
 	if resp.StatusCode != fhttp.StatusOK {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return nil, upstreamResponseRejection(resp.StatusCode, "account lookup", resp.Header.Get("Retry-After"), data)
+		return nil, upstreamHTTPRejection(resp.StatusCode, "account lookup", data, resp.Header)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
@@ -206,7 +206,7 @@ func (claudeAI *ClaudeAI) UploadFile(images [][]byte) ([]string, error) {
 		if resp.StatusCode == fhttp.StatusTooManyRequests {
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 			resp.Body.Close()
-			return out, upstreamResponseRejection(resp.StatusCode, "image upload", resp.Header.Get("Retry-After"), data)
+			return out, upstreamHTTPRejection(resp.StatusCode, "image upload", data, resp.Header)
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
@@ -256,7 +256,7 @@ func (claudeAI *ClaudeAI) enableExtendedThinking(ctx context.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted && resp.StatusCode != fhttp.StatusNoContent {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		failure := nativeSetupRejection(resp.StatusCode, nativeThinkingSetup, resp.Header.Get("Retry-After"), data)
+		failure := nativeSetupRejection(resp.StatusCode, nativeThinkingSetup, resp.Header, data)
 		if ne, ok := failure.(*NativeError); ok {
 			ne.NoRetry = true
 		}
@@ -300,7 +300,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, requestExtended bool)
 
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header.Get("Retry-After"), data)
+		return "", nativeSetupRejection(resp.StatusCode, nativeConversationSetup, resp.Header, data)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {

@@ -212,20 +212,55 @@ type NativeWebGeneration struct {
 	Existing    bool   `json:"existing,omitempty"`
 }
 
+// Snapshot at a rejection. Only aggregate counts are retained.
+type NativeAccountLoad struct {
+	Other    int `json:"other"`
+	Pending  int `json:"pending"`
+	Stopping int `json:"stopping"`
+}
+
+// UpstreamLimitEvidence is restricted to fixed labels, bounded counters and
+// normalized UTC deadlines. Never serialize the upstream headers or body.
+type UpstreamLimitEvidence struct {
+	PriorUsage         []LimitBucket `json:"prior_usage,omitempty"`
+	BodyFormat         string        `json:"body_format,omitempty"`
+	Signals            []string      `json:"signals,omitempty"`
+	MessageHint        string        `json:"message_hint,omitempty"`
+	RetryAfterSec      int           `json:"retry_after_sec,omitempty"`
+	RetryAfterPresent  bool          `json:"retry_after_present,omitempty"`
+	ShouldRetry        *bool         `json:"should_retry,omitempty"`
+	Buckets            []LimitBucket `json:"buckets,omitempty"`
+	RequestFingerprint string        `json:"request_fingerprint,omitempty"`
+}
+
+type LimitBucket struct {
+	ObservedAt string   `json:"observed_at,omitempty"`
+	Name       string   `json:"name"`
+	Limit      *int64   `json:"limit,omitempty"`
+	Remaining  *int64   `json:"remaining,omitempty"`
+	Reset      string   `json:"reset,omitempty"`
+	Status     string   `json:"status,omitempty"`
+	Percent    *float64 `json:"percent,omitempty"`
+}
+
 type NativeLogMilestone struct {
-	LimitStage    string   `json:"limit_stage,omitempty"`
-	LimitSource   string   `json:"limit_source,omitempty"`
-	RetrySeconds  int      `json:"retry_seconds,omitempty"`
-	Stage         string   `json:"stage"`
-	AtMs          int64    `json:"at_ms"`
-	Attempt       int      `json:"attempt,omitempty"`
-	Phase         string   `json:"phase,omitempty"`
-	Reason        string   `json:"reason,omitempty"`
-	Status        int      `json:"status,omitempty"`
-	UpstreamError string   `json:"upstream_error,omitempty"`
-	Validation    []string `json:"validation,omitempty"`
-	Page          int      `json:"page,omitempty"`
-	Pages         int      `json:"pages,omitempty"`
+	LimitEvidence  *UpstreamLimitEvidence `json:"limit_evidence,omitempty"`
+	CooldownSource string                 `json:"cooldown_source,omitempty"`
+	ThrottleKind   string                 `json:"throttle_kind,omitempty"`
+	Concurrent     *NativeAccountLoad     `json:"concurrent,omitempty"`
+	LimitStage     string                 `json:"limit_stage,omitempty"`
+	LimitSource    string                 `json:"limit_source,omitempty"`
+	RetrySeconds   int                    `json:"retry_seconds,omitempty"`
+	Stage          string                 `json:"stage"`
+	AtMs           int64                  `json:"at_ms"`
+	Attempt        int                    `json:"attempt,omitempty"`
+	Phase          string                 `json:"phase,omitempty"`
+	Reason         string                 `json:"reason,omitempty"`
+	Status         int                    `json:"status,omitempty"`
+	UpstreamError  string                 `json:"upstream_error,omitempty"`
+	Validation     []string               `json:"validation,omitempty"`
+	Page           int                    `json:"page,omitempty"`
+	Pages          int                    `json:"pages,omitempty"`
 }
 
 func GetAPILog(parent context.Context, id int64) (APILog, bool, error) {

@@ -30,6 +30,7 @@ type NativeManager struct {
 	sessions       map[string]*nativeSession
 	calls          map[string]string
 	busy           map[string]int
+	stopping       map[string]int
 	maxPerAccount  int
 	nextAccount    int
 	cooldown       map[string]time.Time
@@ -72,6 +73,7 @@ type nativeSession struct {
 	responseID                                string // Latest live Responses turn, protected by NativeManager.mu.
 	thinking                                  ThinkingOptions
 	serverPending                             map[string]bool
+	webWait                                   webToolWait
 	metadata                                  map[string]json.RawMessage
 	paused                                    bool
 	mu                                        sync.Mutex
@@ -140,6 +142,7 @@ type nativeBackendFactory func(ctx context.Context, account *repository.Account,
 func newNativeManager() *NativeManager {
 	m := &NativeManager{sessions: map[string]*nativeSession{}, calls: map[string]string{}, busy: map[string]int{}, maxPerAccount: 4, cooldown: map[string]time.Time{}, accounts: repository.LoadAccountsContext, accountLookup: AccountByEmailContext, maxSessions: 32, ttl: 5 * time.Minute, stop: make(chan struct{}), changed: make(chan struct{}), waitTimeout: 3 * time.Second}
 	m.backend = m.newNativeBackend
+	m.stopping = map[string]int{}
 	m.resumeBackend = resumeNativeBackend
 	m.turnTimeout = 20 * time.Minute
 	m.toolTTL = 60 * time.Minute
@@ -303,11 +306,13 @@ func closedStreamQuota(events <-chan nativePacket) (string, *NativeError) {
 			reason := event.stopReason()
 			if limit := nativeStopError(reason); limit != nil {
 				limit.quotaHints, limit.quotaUsage = event.quotaHints, event.quotaUsage
+				limit.limitEvidence = event.limitEvidence
 				return reason, limit
 			}
 		case "error":
 			if ne, ok := nativeStreamError(event.Error.Type).(*NativeError); ok && ne.Code == "upstream_rate_limited" {
-				ne.quotaHints, ne.quotaUsage = event.quotaHints, event.quotaUsage
+				ne.quotaHints, ne.quotaUsage, ne.throttleKind = event.quotaHints, event.quotaUsage, event.throttleKind
+				ne.limitEvidence = event.limitEvidence
 				ne.limitStage, ne.upstreamLabel = "stream_error", protocolLabel(event.Error.Type)
 				return "", ne
 			}
@@ -325,44 +330,78 @@ func (m *NativeManager) drop(s *nativeSession) {
 	s.closeStream()
 	m.mu.Lock()
 	delete(m.sessions, s.id)
-	if s.reserved {
-		m.busy[s.account]--
-		if m.busy[s.account] == 0 {
-			delete(m.busy, s.account)
-		}
-		s.reserved = false
-	}
+	m.retireBackendLocked(s, active)
 	for _, id := range s.callIDs {
 		delete(m.calls, s.owner+"\x00"+id)
 	}
-	if s.backend != nil {
-		m.cleanup.Add(1)
-	}
 	m.notifyCapacity()
 	m.mu.Unlock()
-	if s.backend != nil {
-		backend := s.backend
-		go func() {
-			defer m.cleanup.Done()
-			closeNativeBackend(backend, s.id, active)
-		}()
-	}
 }
 
 type nativeCompletionAborter interface {
 	Abort(context.Context) error
 }
 
-func closeNativeBackend(backend NativeBackend, sessionID string, active bool) {
-	// Closing SSE alone may leave the web generation running.
-	if aborter, ok := backend.(nativeCompletionAborter); ok && active {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := aborter.Abort(ctx); err != nil {
-			slog.Warn("[native] upstream stop could not be confirmed", "session", sessionID)
-		}
-		cancel()
+// Called with m.mu and s.mu held. Detach the reservation from the session,
+// which may immediately adopt a new backend. A scoped stop still occupies a
+// slot until its bounded request finishes. Chat deletion never holds a slot.
+func (m *NativeManager) retireBackendLocked(s *nativeSession, active bool) {
+	backend, account, sessionID := s.backend, s.account, s.id
+	aborter, canAbort := backend.(nativeCompletionAborter)
+	if web, ok := backend.(*claudeNativeBackend); ok && web.completionID == "" {
+		active = false // Rejected before generation or already stopped.
 	}
-	backend.Close()
+	stopping := active && canAbort
+	hold := stopping && s.reserved
+	if hold {
+		if m.stopping == nil {
+			m.stopping = make(map[string]int)
+		}
+		m.stopping[account]++
+	} else if s.reserved {
+		m.freeSlotLocked(account)
+	}
+	s.reserved = false
+	if backend == nil {
+		return
+	}
+	m.cleanup.Add(1)
+	go func() {
+		defer m.cleanup.Done()
+		if stopping {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := aborter.Abort(ctx)
+			cancel()
+			if hold {
+				m.mu.Lock()
+				m.stopping[account]--
+				if m.stopping[account] == 0 {
+					delete(m.stopping, account)
+				}
+				m.freeSlotLocked(account)
+				m.notifyCapacity()
+				m.mu.Unlock()
+			}
+			if err != nil {
+				slog.Warn("[native] upstream stop could not be confirmed", "session", sessionID)
+			}
+		}
+		backend.Close()
+	}()
+}
+
+func (m *NativeManager) freeSlotLocked(account string) {
+	m.busy[account]--
+	if m.busy[account] == 0 {
+		delete(m.busy, account)
+	}
+}
+
+// Under pressure, let a pending stop complete before spending the last
+// slot on a new generation. Existing receivers never wait on this gate.
+func (m *NativeManager) atCapacity(account string) bool {
+	n := m.busy[account]
+	return n >= m.maxPerAccount || n+1 == m.maxPerAccount && m.stopping[account] > 0
 }
 
 func (s *nativeSession) conversationID() string {
@@ -387,10 +426,7 @@ func (m *NativeManager) releaseCompletion(s *nativeSession) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s.reserved {
-		m.busy[s.account]--
-		if m.busy[s.account] == 0 {
-			delete(m.busy, s.account)
-		}
+		m.freeSlotLocked(s.account)
 		s.reserved = false
 		m.notifyCapacity()
 	}
@@ -808,7 +844,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	submissionAttempted := false
 	readingTurn := false
-	setupFailed := false
+	keepExistingParent := false
 	if m.recoveryPolicy.enabled {
 		s.recoveryRequestOmitted = len(r.OriginalRequest) > nativeRecoveryRequestLimit
 		if !s.recoveryRequestOmitted {
@@ -863,7 +899,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				m.cooldownAfter(s, ne)
 			}
 			if ne != nil && ne.IsUpstreamQuota() && !ne.IsPaused() {
-				r.Observe.record(NativeObservation{Stage: "quota_observed", LimitStage: ne.limitStage, LimitSource: ne.limitSource(s.model), RetrySeconds: ne.RetryAfter})
+				m.reportLimit(s, ne, r.Observe)
 			}
 			if ne != nil && ne.Code == "native_output_exhausted" {
 				ne.ContinuationPhase = nativeContinuationOutputLimit
@@ -945,7 +981,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				preserveNativeSource(s.backend)
 				m.retainQuotaRecovery(s, s.id, failure, out.Blocks...)
 			}
-			if s.completed != nil || (setupFailed && s.parentKnown && s.backend != nil) {
+			if s.completed != nil || (keepExistingParent && s.parentKnown && s.backend != nil) {
 				m.releaseCompletion(s)
 				return
 			}
@@ -966,10 +1002,9 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	// receipts still belong to their actual live completion.
 	var quotaBeforeOpen *NativeError
 	if s.events == nil && len(r.Results) == 0 {
-		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
-			e := quotaError(until)
-			e.Code = "native_account_rate_limited"
-			if m.canCheckCompleted(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
+		if limit := m.quotas.effectiveLimit(repository.Account{Email: s.account}, s.model, time.Now()); !limit.Until.IsZero() {
+			e := quotaError(limit)
+			if !limit.Temporary && m.canCheckCompleted(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
 				quotaBeforeOpen = e
 			} else {
 				return out, e
@@ -978,7 +1013,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	if !s.reserved && quotaBeforeOpen == nil && !s.closedPending {
 		m.mu.Lock()
-		if m.busy[s.account] >= m.maxPerAccount {
+		if m.atCapacity(s.account) {
 			m.mu.Unlock()
 			// Capacity is transient; do not destroy the saved conversation.
 			return out, &NativeError{Status: 429, Code: "native_account_capacity", Message: "Account completion slots are busy; retry shortly", RetryAfter: 2}
@@ -997,17 +1032,16 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.backend, err = m.backend(ctx, selected, s.owner, s.model, r.Thinking.Explicit)
 		}
 		if err != nil {
-			setupFailed = true
+			keepExistingParent = true
 			return out, err
 		}
 	}
 	// Warm-up/conversation creation can take seconds. Another in-flight stream
 	// may exhaust this account meanwhile, so check again before generation.
 	if quotaBeforeOpen == nil && s.events == nil && len(r.Results) == 0 {
-		if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
-			e := quotaError(until)
-			e.Code = "native_account_rate_limited"
-			if m.canCheckCompleted(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
+		if limit := m.quotas.effectiveLimit(repository.Account{Email: s.account}, s.model, time.Now()); !limit.Until.IsZero() {
+			e := quotaError(limit)
+			if !limit.Temporary && m.canCheckCompleted(s) && !nativeHasContainer(s.metadata["container"]) && !r.Continue {
 				quotaBeforeOpen = e
 			} else if newBackend {
 				m.drop(s)
@@ -1024,7 +1058,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if !inFlight && s.parentKnown && quotaBeforeOpen == nil && r.Thinking.Explicit {
 		if backend, ok := s.backend.(interface{ enableExtendedThinking(context.Context) error }); ok {
 			if err = backend.enableExtendedThinking(ctx); err != nil {
-				setupFailed = true
+				keepExistingParent = true
 				return out, err
 			}
 		}
@@ -1156,7 +1190,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			turn := NativeTurn{SessionID: s.id, Account: s.account, ConversationID: s.conversationID(),
 				StopReason: nativeQuotaPausedStop, UpstreamQuotaObserved: cause.IsUpstreamQuota(), NoModelUsage: true}
 			if turn.UpstreamQuotaObserved {
-				r.Observe.record(NativeObservation{Stage: "quota_observed"})
+				m.reportLimit(s, cause, r.Observe)
 			}
 			// Never ask a different account to copy a private conversation. Only
 			// the source can verify a completed turn. Keep its checkpoint on failure.
@@ -1206,8 +1240,10 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			m.cooldownAfter(s, rejection)
 			return checkCompleted(rejection)
 		}
-		if rejection != nil && rejection.Code == "upstream_access_denied" && !submissionAttempted {
-			// A terminal follow-up may already have delivered its tool receipt.
+		if rejection != nil && !submissionAttempted && (rejection.Code == "upstream_access_denied" ||
+			rejection.Status == 429 && rejection.limitStage == "completion") {
+			// A definite HTTP rejection did not open a generation. A terminal
+			// follow-up may already have delivered a tool receipt.
 			out.NoModelUsage = true
 		}
 		if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.completionID != "" &&
@@ -1227,6 +1263,17 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		if err != nil {
 			var upstream *NativeError
+			// A retained, in-memory session may have no durable checkpoint
+			// (for example, when chat deletion is enabled). A definite HTTP
+			// 429 leaves its last parent valid. Do not discard it during
+			// backoff, or keep the unaccepted turn's new tool contract.
+			if completed == nil && s.parentKnown && !submissionAttempted && rejection != nil &&
+				rejection.limitStage == "completion" && rejection.unscopedThrottle(s.model) {
+				s.opening = false
+				s.closeStream()
+				s.nextTools = previousTools
+				keepExistingParent = true
+			}
 			if completed != nil && s.completed == nil && errors.As(err, &upstream) {
 				switch upstream.Code {
 				case "upstream_rate_limited", "native_account_rate_limited", "upstream_overloaded":
@@ -1259,6 +1306,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			s.quotaContextActive = false
 			s.retriedRecoveryWebTool = false
 			s.serverCalls, s.webCalls, s.serverPending = map[string]string{}, nil, nil
+			s.webWait = webToolWait{}
 			s.webHistory = nativeWebToolHistory{}
 			s.recoveryHistory = nil
 			s.recoveryParent = ""
@@ -1450,7 +1498,8 @@ func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, erro
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool, observe NativeObserver) (out NativeTurn, err error) {
 	out = initial
 	var search *webSearchPolicy
-	if backend, ok := s.backend.(*claudeNativeBackend); ok {
+	backend, _ := s.backend.(*claudeNativeBackend)
+	if backend != nil {
 		search = backend.search
 	}
 	indexes := map[int]int{}
@@ -1480,17 +1529,39 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 		turnLimit += nativeQuotaContextLimit + nativeRecoveryEncodedMediaLimit + (1 << 20)
 	}
 	managedCalls := 0
+	discoveryCalls := 0
 	toolCorrections := 0
 	out.Metadata = map[string]json.RawMessage{}
 	for key, value := range s.metadata {
 		out.Metadata[key] = value
 	}
 	out.Usage = map[string]json.RawMessage{}
+	var webTimer *time.Timer
+	defer func() {
+		if webTimer != nil {
+			webTimer.Stop()
+		}
+	}()
 	firstEvent := observe != nil
+	var stopEvidence *repository.UpstreamLimitEvidence
 	for {
+		var webDeadline <-chan time.Time
+		if len(s.webWait) != 0 {
+			delay := time.Until(s.webWait.deadline())
+			if webTimer == nil {
+				webTimer = time.NewTimer(delay)
+			} else {
+				webTimer.Reset(delay)
+			}
+			webDeadline = webTimer.C
+		}
 		select {
 		case <-ctx.Done():
 			return out, nativeError(499, "request_cancelled", "Request cancelled while reading Claude.ai")
+		case <-webDeadline:
+			if err := s.webWait.expire(ctx, s.backend, observe); err != nil {
+				return out, err
+			}
 		case packet, ok := <-s.events:
 			if !ok || packet.err != nil {
 				if limit := nativeStopError(out.StopReason); limit != nil {
@@ -1531,7 +1602,8 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					out.NoModelUsage = true
 				}
 				if ne, ok := failure.(*NativeError); ok {
-					ne.quotaHints, ne.quotaUsage = e.quotaHints, e.quotaUsage
+					ne.quotaHints, ne.quotaUsage, ne.throttleKind = e.quotaHints, e.quotaUsage, e.throttleKind
+					ne.limitEvidence = e.limitEvidence
 					if ne.IsUpstreamQuota() {
 						ne.limitStage, ne.upstreamLabel = "stream_error", protocolLabel(e.Error.Type)
 					}
@@ -1555,6 +1627,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 			case "message_limit":
 				// Already captured by the reader, including while tools run.
+			case "tool_approval":
+				if err := s.webApprovalNotice(e, out.Blocks, indexes); err != nil {
+					return out, err
+				}
 			case "content_block_start":
 				if e.Index < 0 || seen[e.Index] {
 					return out, nativeProtocolError("duplicate or negative content block index")
@@ -1578,6 +1654,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if skip {
 						skipped[e.Index] = true
 						continue
+					}
+					if b.WebInternal && len(s.webWait) > 0 {
+						id, _ := b.Field("tool_use_id").(string)
+						delete(s.webWait, id)
 					}
 				}
 				if b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking" && b.Type != "tool_use" && b.Type != "server_tool_use" && b.Type != "tool_result" && !ServerResultType(b.Type) {
@@ -1625,9 +1705,16 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					}
 					origin := b.Field("tool_origin")
 					firstParty := origin == "first_party"
-					if (!client || firstParty || b.Type == "server_tool_use") && ServerToolName(s.tools, b.Name) {
+					b.gatewaySearch = backend != nil && backend.toolSearch[b.Name] && b.Type == "tool_use" && !firstParty && known && !client
+					if backend != nil && backend.sandbox && (firstParty || origin == nil && !client || b.Type == "server_tool_use") && webSandboxName(b.Name) != "" {
+						b.Type, b.InternalName, b.Name = "server_tool_use", b.Name, webSandboxName(b.Name)
+					} else if (!client || firstParty || b.Type == "server_tool_use") &&
+						!(backend != nil && len(backend.toolSearch) > 0 && b.Name == "tool_search") && ServerToolName(s.tools, b.Name) {
 						b.Type = "server_tool_use"
-					} else if firstParty || origin == nil && (!known || b.Type == "server_tool_use") && hostedWebTool(b) {
+					} else if firstParty || origin == nil && (!known && b.Type == "tool_use" || b.Type == "server_tool_use" && webInternalTool(b.Name)) {
+						// Never execute unregistered calls. A matching result on this
+						// stream proves ownership of a new, unmarked hosted tool.
+						b.unverifiedWeb = b.Type == "tool_use" && !firstParty && !webInternalTool(b.Name)
 						b.Type, b.WebInternal = "server_tool_use", true
 						if s.webCalls == nil {
 							s.webCalls = map[string]bool{}
@@ -1647,6 +1734,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						}
 						known = true
 						s.serverCalls[b.ID] = b.Name
+						if b.InternalName != "" {
+							s.serverCalls[b.ID] = b.InternalName
+						}
 						if s.serverPending == nil {
 							s.serverPending = map[string]bool{}
 						}
@@ -1695,7 +1785,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					// actual call still waits for complete, validated input.
 					observe.record(NativeObservation{Stage: "client_tool_started"})
 				}
-				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
+				if emit != nil && !b.WebInternal && !s.bufferToolDelivery(&b) {
 					emit(NativeEvent{Type: "start", Index: len(out.Blocks) - 1, Block: b})
 				}
 			case "content_block_delta":
@@ -1745,7 +1835,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					}
 					continue
 				}
-				if emit != nil && !s.bufferToolDelivery(b.Type) && !b.WebInternal {
+				if emit != nil && !b.WebInternal && !s.bufferToolDelivery(b) {
 					emit(NativeEvent{Type: "delta", Index: i, Delta: delta})
 				}
 			case "content_block_stop":
@@ -1768,6 +1858,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				if ServerResultType(b.Type) || b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
 					delete(s.serverPending, id)
+					if b.Type == "tool_result" && !b.WebInternal && webSandboxName(b.InternalName) != "" {
+						normalizeSandboxResult(b)
+						if emit != nil {
+							emit(NativeEvent{Type: "start", Index: i, Block: *b})
+						}
+					}
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" || b.Type == "mcp_tool_use" {
 					if len(state.input) > 0 {
@@ -1812,6 +1908,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						b.ToolBlocked = true
 						return out, err
 					}
+					if b.WebInternal && b.Type == "server_tool_use" {
+						s.webWait.track(*b, observe)
+					}
+					if b.Type == "server_tool_use" && webSandboxName(b.InternalName) != "" {
+						normalizeSandboxCall(b)
+					}
 					recoveryRead := b.Type == "mcp_tool_use" && s.quotaContextReader != nil && b.InternalName == nativeQuotaContextTool
 					if !recoveryRead && b.Type != "server_tool_use" && (s.toolHistory.enforced || m.recoveryPolicy.enabled) {
 						if err := s.admitToolAction(&s.toolHistory, *b); err != nil {
@@ -1851,8 +1953,10 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					}
 				}
 				if emit != nil && !b.WebInternal {
-					if s.bufferToolDelivery(b.Type) {
-						observe.record(NativeObservation{Stage: "buffered_tool_output"})
+					if s.bufferToolDelivery(b) && nativeToolBlock(b.Type) {
+						if b.Type != "server_tool_use" {
+							observe.record(NativeObservation{Stage: "buffered_tool_output"})
+						}
 						// Emit only validated complete calls. Some proxy clients act
 						// on an early tool ID even when the remaining stream fails.
 						emitNativeToolInput(emit, i, *b)
@@ -1865,6 +1969,27 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				s.closedBlocks[e.Index] = b.Type
 				completed[e.Index] = i
 				delete(indexes, e.Index)
+				if b.gatewaySearch {
+					if len(indexes) != 0 {
+						return out, nativeProtocolError("tool search overlapped unfinished content")
+					}
+					discoveryCalls++
+					if discoveryCalls > 16 {
+						return out, nativeError(422, "native_tool_search_limit", "Too many gateway tool searches in one turn")
+					}
+					result, err := s.runDiscovery(ctx, *b)
+					if err != nil {
+						return out, err
+					}
+					out.toolResultAccepted = true
+					idx := len(out.Blocks)
+					out.Blocks = append(out.Blocks, result)
+					if emit != nil {
+						emit(NativeEvent{Type: "start", Index: idx, Block: result})
+						emit(NativeEvent{Type: "stop", Index: idx, Block: result})
+					}
+					continue
+				}
 				if b.Type == "mcp_tool_use" {
 					if b.InternalName != nativeQuotaContextTool || s.quotaContextReader == nil {
 						managedCalls++
@@ -1934,6 +2059,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				if reason := e.stopReason(); reason != "" {
 					out.StopReason = reason
+					if e.limitEvidence != nil {
+						stopEvidence = e.limitEvidence
+					}
 				}
 				if sequence, ok := e.Delta["stop_sequence"].(string); ok {
 					out.StopSequence = &sequence
@@ -1943,6 +2071,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				if limit := nativeStopError(out.StopReason); limit != nil {
 					limit.limitStage = "usage_limit"
+					limit.limitEvidence = stopEvidence
 					limit.quotaHints, limit.quotaUsage = e.quotaHints, e.quotaUsage
 					s.closeStream()
 					return out, limit
@@ -2074,6 +2203,7 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 		var data []byte
 		hasData := false
 		eventName := ""
+		var lastLimit json.RawMessage
 		flush := func() bool {
 			name := eventName
 			eventName = ""
@@ -2097,10 +2227,18 @@ func readNativeEventsObserved(ctx context.Context, body io.Reader, done chan str
 			if event.Type == "" {
 				event.Type = name
 			}
+			if event.Type == "message_limit" {
+				lastLimit = nil
+				if len(event.MessageLimit) <= 32<<10 {
+					lastLimit = event.MessageLimit
+				}
+			}
 			if event.Type == "error" || nativeStopError(event.stopReason()) != nil {
 				now := time.Now().UTC()
-				event.quotaHints = responseQuotaHints("", payload, now)
-				event.quotaUsage = responseAccountUsage(payload, now)
+				event.captureWireLimit(payload, now)
+				if event.limitEvidence != nil && len(lastLimit) > 0 {
+					appendLimitNotice(event.limitEvidence, lastLimit, now)
+				}
 			}
 			if event.Type == "" {
 				send(nativePacket{err: nativeProtocolError("upstream SSE event is missing its type")})

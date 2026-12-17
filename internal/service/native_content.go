@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -71,13 +72,24 @@ func (p *nativeBlockDeltas) appendText(initial, delta string) string {
 }
 
 func (p *nativeBlockDeltas) finish(b *NativeBlock) {
+	if b.Type == "tool_result" && len(p.input) > 0 {
+		raw := bytes.TrimSpace(p.input)
+		if len(raw) > 0 && raw[0] == '[' && json.Valid(raw) {
+			if b.Extra == nil {
+				b.Extra = make(map[string]json.RawMessage)
+			}
+			b.Extra["content"] = raw
+		} else {
+			b.Set("content", []map[string]string{{"type": "text", "text": string(p.input)}})
+		}
+	}
 	if p.summaries != nil {
 		b.Set("summaries", p.summaries)
 	}
 	if p.citations != nil {
 		b.Set("citations", p.citations)
 	}
-	if p.text.Len() != 0 && b.WebInternal {
+	if p.text.Len() != 0 && (b.WebInternal || webSandboxName(b.InternalName) != "") {
 		switch {
 		case nativeToolBlock(b.Type):
 			b.Set("web_progress_text", p.text.String())
@@ -104,7 +116,7 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *nativeBlock
 	}
 	switch kind {
 	case "text_delta":
-		if b.WebInternal && (nativeToolBlock(b.Type) || ServerResultType(b.Type) || b.Type == "tool_result") {
+		if (b.WebInternal || webSandboxName(b.InternalName) != "") && (nativeToolBlock(b.Type) || ServerResultType(b.Type) || b.Type == "tool_result") {
 			value, err := readString("text", true)
 			if err != nil {
 				return nil, err
@@ -161,6 +173,14 @@ func applyNativeDelta(b *NativeBlock, delta map[string]any, partial *nativeBlock
 		}
 		return nil, nil
 	case "input_json_delta":
+		if b.Type == "tool_result" && (b.WebInternal || webSandboxName(b.InternalName) != "") {
+			value, err := readString("partial_json", true)
+			if err != nil {
+				return nil, err
+			}
+			partial.input = append(partial.input, value...)
+			return nil, nil
+		}
 		value, err := readString("partial_json", nativeToolBlock(b.Type))
 		if err != nil {
 			return nil, err
@@ -226,7 +246,7 @@ func protocolLabel(value string) string {
 func nativeStreamError(kind string) error {
 	switch kind {
 	case "rate_limit_error", "rate_limit_exceeded", "message_limit_error", "usage_limit", "usage_limit_error":
-		return nativeError(429, "upstream_rate_limited", "Claude.ai account quota or upstream rate limit reached")
+		return nativeError(429, "upstream_rate_limited", "Claude.ai returned a rate limit event")
 	case "overloaded_error":
 		return nativeError(529, "upstream_overloaded", "Claude.ai is temporarily overloaded; retry shortly")
 	case "authentication_error":

@@ -97,7 +97,7 @@ func cloneQuota(e *quotaEntry) *repository.AccountQuota {
 func (q *accountQuotaTracker) limits(a repository.Account, model string, now time.Time) []repository.AccountRateLimit {
 	byScope := map[string]repository.AccountRateLimit{}
 	add := func(limit repository.AccountRateLimit) {
-		if quotaApplies(limit.Scope, model) && limit.Until.After(now) && limit.Until.After(byScope[limit.Scope].Until) {
+		if quotaApplies(limit.Scope, model) && limit.Until.After(now) && laterLimit(limit, byScope[limit.Scope]) {
 			byScope[limit.Scope] = limit
 		}
 	}
@@ -113,15 +113,29 @@ func (q *accountQuotaTracker) limits(a repository.Account, model string, now tim
 }
 
 func (q *accountQuotaTracker) blocked(a repository.Account, model string, now time.Time) time.Time {
-	var until time.Time
+	return q.effectiveLimit(a, model, now).Until
+}
+
+func (q *accountQuotaTracker) effectiveLimit(a repository.Account, model string, now time.Time) repository.AccountRateLimit {
+	var current repository.AccountRateLimit
 	q.mu.RLock()
 	q.visit(a, now, func(limit repository.AccountRateLimit) {
-		if quotaApplies(limit.Scope, model) && limit.Until.After(now) && limit.Until.After(until) {
-			until = limit.Until
+		if quotaApplies(limit.Scope, model) && limit.Until.After(now) && laterLimit(limit, current) {
+			current = limit
 		}
 	})
 	q.mu.RUnlock()
-	return until
+	return current
+}
+
+func laterLimit(a, b repository.AccountRateLimit) bool {
+	if !a.Until.Equal(b.Until) {
+		return a.Until.After(b.Until)
+	}
+	if a.Temporary != b.Temporary {
+		return !a.Temporary
+	}
+	return a.Source == "usage_window" && b.Source != "usage_window"
 }
 
 // Until a window resets, an older high reading is still a useful warning.
@@ -304,24 +318,25 @@ func (q *accountQuotaTracker) observeMessageLimit(email, model string, data []by
 	if usage == nil {
 		return
 	}
+	if usage.Type == "exceeded_limit" && len(usage.Windows) == 0 && !usage.OverageInUse {
+		q.observeLimit(email, model, responseQuotaHints("", data, at), at, true)
+		return
+	}
 	q.observeUsage(email, usage, at)
 	if usage.OverageInUse || usage.Type == "within_limit" {
 		return
 	}
-	exceeded := usage.Type == "exceeded_limit" && len(usage.Windows) == 0
 	for key, window := range usage.Windows {
 		if scope, known := quotaScope(key); known && quotaApplies(scope, model) && window.Status == "exceeded_limit" {
-			exceeded = true
+			q.observeLimit(email, model, nil, at, false)
+			break
 		}
-	}
-	if exceeded {
-		q.observeLimit(email, model, nil, at)
 	}
 }
 
-func (q *accountQuotaTracker) observeLimit(email, model string, hints []repository.AccountRateLimit, now time.Time) time.Time {
+func (q *accountQuotaTracker) observeLimit(email, model string, hints []repository.AccountRateLimit, now time.Time, temporary bool) repository.AccountRateLimit {
 	if email == "" {
-		return time.Time{}
+		return repository.AccountRateLimit{}
 	}
 	q.mu.Lock()
 	e := q.entry(email)
@@ -330,39 +345,38 @@ func (q *accountQuotaTracker) observeLimit(email, model string, hints []reposito
 	if len(hints) == 0 && (e.updated.IsZero() || e.usageAt.After(e.updated)) {
 		hints = usageLimits(e.usage, e.usageAt, now)
 	}
-	var until time.Time
+	var effective repository.AccountRateLimit
 	for _, hint := range hints {
 		if !hint.Until.After(now) {
 			continue
 		}
+		hint.Temporary = temporary && hint.Source != "usage_window"
 		key := quotaLimitKey(hint)
 		old := e.limits[key]
-		if old.Source != "fallback" && old.Until.After(hint.Until) {
+		if old.Source != "fallback" && laterLimit(old, hint) {
 			hint = old
 		}
 		e.limits[key] = hint
 		if fallback := e.limits["all"]; fallback.Source == "fallback" && !hint.ObservedAt.Before(fallback.ObservedAt) && quotaApplies(hint.Scope, model) {
 			delete(e.limits, "all")
 		}
-		if quotaApplies(hint.Scope, model) && hint.Until.After(until) {
-			until = hint.Until
-		}
 	}
 	// All applicable windows must reset before this model can be used again.
 	for _, limit := range e.limits {
-		if quotaApplies(limit.Scope, model) && limit.Until.After(until) && limit.Until.After(now) {
-			until = limit.Until
+		if quotaApplies(limit.Scope, model) && laterLimit(limit, effective) && limit.Until.After(now) {
+			effective = limit
 		}
 	}
-	if until.IsZero() {
+	if effective.Until.IsZero() {
 		// Concurrent failures from already-in-flight work never extend a block.
 		old := e.limits["all"]
 		attempts := 1
-		if old.Source == "fallback" && now.Sub(old.Until) < time.Hour {
+		if old.Source == "fallback" && !temporary && !old.Temporary && now.Sub(old.Until) < time.Hour {
 			attempts = min(6, old.Attempts+1)
 		}
-		until = now.Add(min(30*time.Minute, time.Minute*time.Duration(1<<uint(attempts-1))))
-		e.limits["all"] = repository.AccountRateLimit{Scope: "all", Until: until, ObservedAt: now, Source: "fallback", Attempts: attempts}
+		until := now.Add(min(30*time.Minute, time.Minute*time.Duration(1<<uint(attempts-1))))
+		effective = repository.AccountRateLimit{Scope: "all", Until: until, ObservedAt: now, Source: "fallback", Attempts: attempts, Temporary: temporary}
+		e.limits["all"] = effective
 	}
 	e.updated, e.dirty = quotaUpdatedAfter(e.updated, now), true
 	if e.limits["all"].Source == "fallback" && now.Sub(e.lastRefresh) >= time.Minute {
@@ -370,7 +384,7 @@ func (q *accountQuotaTracker) observeLimit(email, model string, hints []reposito
 	}
 	q.mu.Unlock()
 	q.signal()
-	return until
+	return effective
 }
 
 func (q *accountQuotaTracker) success(email, model string, started time.Time) {
@@ -394,14 +408,38 @@ func quotaUpdatedAfter(previous, observed time.Time) time.Time {
 	return observed
 }
 
-func RecordAccountRateLimit(email, model, retryAfter string, data []byte) {
+// RecordMirrorLimit shares classification with native HTTP and SSE errors.
+// Only a redacted, typed milestone is propagated to the admin audit trail.
+func RecordMirrorLimit(email, model, stage string, headers limitHeaders, data []byte) *repository.NativeLogDiagnostics {
 	now := time.Now().UTC()
-	// The web 429 envelope carries the same snapshot as SSE message_limit.
-	// Retain its windows for the dashboard as well as its exclusion deadline.
-	if usage := responseAccountUsage(data, now); usage != nil {
-		accountQuotas.observeUsage(email, usage, now)
+	e := upstreamHTTPRejection(429, stage, data, headers).(*NativeError)
+	e.limitEvidence.PriorUsage = accountQuotas.recentLimitUsage(email, model, now)
+	if stage == "stream_error" || stage == "usage_limit" {
+		e.limitStage = stage
 	}
-	accountQuotas.observeLimit(email, model, responseQuotaHints(retryAfter, data, now), now)
+	limit := accountQuotas.observeRejection(email, model, e, now)
+	kind := e.throttleKind
+	if !e.unscopedThrottle(model) {
+		kind = ""
+	} else if kind == "" {
+		kind = "unspecified"
+	}
+	return &repository.NativeLogDiagnostics{Timeline: []repository.NativeLogMilestone{{
+		Stage: "quota_observed", Status: 429, LimitStage: e.limitStage, LimitSource: e.limitSource(model), UpstreamError: e.upstreamLabel,
+		ThrottleKind: kind, CooldownSource: limit.Source, RetrySeconds: max(0, int(limit.Until.Sub(now).Seconds()+0.999)), LimitEvidence: e.limitEvidence,
+	}}}
+}
+
+func (q *accountQuotaTracker) observeRejection(email, model string, e *NativeError, now time.Time) repository.AccountRateLimit {
+	// Do not replace a real usage snapshot with an empty throttle envelope.
+	if u := e.quotaUsage; u != nil && len(u.Windows) > 0 {
+		q.observeUsage(email, u, now)
+	}
+	hints := e.quotaHints
+	if len(hints) == 0 && e.RetryAfter > 0 {
+		hints = []repository.AccountRateLimit{{Scope: "all", Until: now.Add(time.Duration(e.RetryAfter) * time.Second), ObservedAt: now, Source: "retry_after"}}
+	}
+	return q.observeLimit(email, model, hints, now, e.unscopedThrottle(model))
 }
 
 // AccountRateLimitUntil shares the dispatcher's current quota view with mirror
@@ -415,13 +453,18 @@ func AccountRateLimitUntil(account *repository.Account, model string) time.Time 
 	return accountQuotas.blocked(*account, model, time.Now())
 }
 
-func quotaError(until time.Time) *NativeError {
-	return &NativeError{
-		Status: 429, Code: "upstream_rate_limited",
+func quotaError(limit repository.AccountRateLimit) *NativeError {
+	until := limit.Until
+	e := &NativeError{
+		Status: 429, Code: "native_account_rate_limited", cooldownSource: limit.Source,
 		Message:      "Account is temporarily excluded from API dispatch until " + until.UTC().Format(time.RFC3339),
 		RetryAfter:   max(1, int(time.Until(until).Seconds()+0.999)),
 		QuotaRetryAt: until,
 	}
+	if limit.Temporary {
+		e.throttleKind = "unspecified"
+	}
+	return e
 }
 
 func StartAccountQuotaMonitor() {

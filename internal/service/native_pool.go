@@ -78,13 +78,16 @@ func (m *NativeManager) accountReason(a repository.Account, model string, now ti
 	if !supported {
 		return "model_unavailable", time.Time{}
 	}
-	if reset := m.quotas.blocked(a, model, now); !reset.IsZero() {
-		return "quota", reset
+	if limit := m.quotas.effectiveLimit(a, model, now); !limit.Until.IsZero() {
+		if limit.Temporary {
+			return "cooldown", limit.Until
+		}
+		return "quota", limit.Until
 	}
 	if until := m.cooldown[a.Email]; now.Before(until) {
 		return "cooldown", until
 	}
-	if m.busy[a.Email] >= m.maxPerAccount {
+	if m.atCapacity(a.Email) {
 		return "busy", now.Add(2 * time.Second)
 	}
 	return "ready", time.Time{}
@@ -96,18 +99,32 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 		return
 	}
 	if e.Code == "upstream_rate_limited" {
+		if !e.QuotaRetryAt.IsZero() {
+			return
+		}
 		now := time.Now().UTC()
-		if e.quotaUsage != nil {
-			m.quotas.observeUsage(s.account, e.quotaUsage, now)
+		if e.limitEvidence != nil && e.limitStage != "stream_error" && e.limitStage != "usage_limit" {
+			e.limitEvidence.PriorUsage = m.quotas.recentLimitUsage(s.account, s.model, now)
 		}
-		hints := e.quotaHints
-		if len(hints) == 0 && e.RetryAfter > 0 {
-			hints = []repository.AccountRateLimit{{Scope: "all", Until: now.Add(time.Duration(e.RetryAfter) * time.Second), ObservedAt: now, Source: "retry_after"}}
-		}
-		until := m.quotas.observeLimit(s.account, s.model, hints, now)
+		limit := m.quotas.observeRejection(s.account, s.model, e, now)
+		until := limit.Until
 		e.RetryAfter = max(1, int(until.Sub(now).Seconds()+0.999))
 		e.QuotaRetryAt = until
-		e.Message += "; this account may be eligible again at " + until.UTC().Format(time.RFC3339)
+		e.cooldownSource = limit.Source
+		if e.unscopedThrottle(s.model) {
+			if e.throttleKind == "" {
+				e.throttleKind = "unspecified"
+			}
+			e.Message += "; throttle=" + e.throttleKind + "; no confirmed usage window exhaustion"
+		} else {
+			e.throttleKind = ""
+		}
+		if limit.Source == "fallback" {
+			e.Message += "; gateway backoff until "
+		} else {
+			e.Message += "; retry no earlier than "
+		}
+		e.Message += until.UTC().Format(time.RFC3339)
 		return
 	}
 	if e.Code == "native_continuation_database_unavailable" ||
@@ -128,6 +145,38 @@ func (m *NativeManager) cooldownAfter(s *nativeSession, e *NativeError) {
 	m.mu.Unlock()
 }
 
+// Collect only counts, only when an upstream limit actually occurs. Never
+// wait on another session while holding the pool lock. Pending is a lower
+// bound when another request is concurrently submitting a receipt.
+func (m *NativeManager) accountLoad(s *nativeSession) *repository.NativeAccountLoad {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	load := &repository.NativeAccountLoad{Other: m.busy[s.account], Stopping: m.stopping[s.account]}
+	if s.reserved && load.Other > 0 {
+		load.Other--
+	}
+	for _, session := range m.sessions {
+		if session == s || session.account != s.account || !session.mu.TryLock() {
+			continue
+		}
+		if session.reserved && len(session.pending) > 0 && session.events != nil {
+			load.Pending++
+		}
+		session.mu.Unlock()
+	}
+	return load
+}
+
+func (m *NativeManager) reportLimit(s *nativeSession, e *NativeError, observe NativeObserver) {
+	if observe == nil {
+		return
+	}
+	observe.record(NativeObservation{Stage: "quota_observed", LimitStage: e.limitStage,
+		UpstreamError: e.upstreamLabel,
+		LimitSource:   e.limitSource(s.model), RetrySeconds: e.RetryAfter, Status: e.Status, LimitEvidence: e.limitEvidence,
+		CooldownSource: e.cooldownSource, ThrottleKind: e.throttleKind, Concurrent: m.accountLoad(s)})
+}
+
 // A delay is not proof of account exhaustion. Only use a scoped provider
 // window or an explicit usage stop as evidence for that distinction.
 func (e *NativeError) limitSource(model string) string {
@@ -136,9 +185,6 @@ func (e *NativeError) limitSource(model string) string {
 		return "usage_limit"
 	}
 	if u := e.quotaUsage; u != nil && !u.OverageInUse && u.Type != "within_limit" {
-		if u.Type == "exceeded_limit" && len(u.Windows) == 0 {
-			return "usage_limit"
-		}
 		for key, w := range u.Windows {
 			if scope, known := quotaScope(key); known && quotaApplies(scope, model) && w.Status == "exceeded_limit" {
 				return "usage_window"
@@ -160,6 +206,9 @@ func (e *NativeError) limitSource(model string) string {
 }
 
 func (e *NativeError) unscopedThrottle(model string) bool {
+	if e.Code == "native_account_rate_limited" {
+		return e.throttleKind != ""
+	}
 	if !e.IsUpstreamQuota() {
 		return false
 	}
@@ -189,7 +238,8 @@ func (m *NativeManager) waitForRejectedOpening(ctx context.Context, s *nativeSes
 	s.opening = false
 	m.cooldownAfter(s, e)
 	reader.observe.record(NativeObservation{Stage: "recovery_throttle_wait", Attempt: reader.attempt,
-		LimitStage: e.limitStage, LimitSource: "retry_after", RetrySeconds: e.RetryAfter, Status: e.Status})
+		LimitStage: e.limitStage, LimitSource: "retry_after", RetrySeconds: e.RetryAfter, Status: e.Status,
+		LimitEvidence: e.limitEvidence, ThrottleKind: e.throttleKind, CooldownSource: e.cooldownSource, Concurrent: m.accountLoad(s)})
 	select {
 	case <-ctx.Done():
 		return false
@@ -202,18 +252,22 @@ func (m *NativeManager) waitForRejectedOpening(ctx context.Context, s *nativeSes
 
 func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEvent) {
 	now := time.Now().UTC()
+	if e.limitEvidence != nil {
+		// The reader owns the packet until it is enqueued. Pin the earlier
+		// reading before observing the very windows carried by this event.
+		e.limitEvidence.PriorUsage = m.quotas.recentLimitUsage(account, model, now)
+	}
 	if e.Type == "message_limit" {
 		m.quotas.observeMessageLimit(account, model, e.MessageLimit, now)
 	}
 	if nativeStopError(e.stopReason()) != nil {
-		m.quotas.observeLimit(account, model, e.quotaHints, now)
+		m.quotas.observeLimit(account, model, e.quotaHints, now, false)
 	}
 	if e.Type == "error" {
 		if failure, ok := nativeStreamError(e.Error.Type).(*NativeError); ok && failure.IsUpstreamQuota() {
-			if e.quotaUsage != nil {
-				m.quotas.observeUsage(account, e.quotaUsage, now)
-			}
-			m.quotas.observeLimit(account, model, e.quotaHints, now)
+			failure.upstreamLabel = e.Error.Type
+			failure.quotaUsage, failure.quotaHints = e.quotaUsage, e.quotaHints
+			m.quotas.observeRejection(account, model, failure, now)
 		}
 	}
 }
@@ -320,7 +374,7 @@ func (m *NativeManager) chooseAccount(accounts []repository.Account, model strin
 	case counts["busy"] > 0:
 		e.Status, e.Code, e.Message = 429, "native_accounts_busy", "Eligible account completion slots are occupied by active generation or pending tool results; finish those calls or retry shortly"
 	case counts["cooldown"] > 0:
-		e.Status, e.Code, e.Message = 429, "native_accounts_cooling_down", "Eligible accounts are temporarily cooling down after an upstream error; this does not mean their session keys expired"
+		e.Status, e.Code, e.Message = 429, "native_accounts_cooling_down", "New generations are temporarily on hold after an upstream limit or service error. Retry after the indicated delay"
 	case counts["quota"] > 0:
 		e.Status, e.Code, e.Message = 429, "native_quota_exceeded", "Eligible accounts are temporarily rate limited; retry after the indicated reset or backoff deadline"
 	case counts["setup_denied"] > 0:
@@ -362,16 +416,17 @@ func nativeAccountSetupDenials(account repository.Account, now time.Time) map[na
 }
 
 type NativePoolStatus struct {
-	Sessions          int `json:"sessions"`
-	MaxSessions       int `json:"max_sessions"`
-	MaxPerAccount     int `json:"max_per_account"`
-	Reclaimable       int `json:"reclaimable"`
-	IdleSeconds       int `json:"idle_seconds"`
-	WaitSeconds       int `json:"wait_seconds"`
-	ActiveCompletions int `json:"active_completions"`
-	WaitingTools      int `json:"waiting_tools"`
-	WaitingReceipts   int `json:"waiting_receipts"`
-	StaleToolWaits    int `json:"stale_tool_waits"`
+	StoppingCompletions int `json:"stopping_completions,omitempty"`
+	Sessions            int `json:"sessions"`
+	MaxSessions         int `json:"max_sessions"`
+	MaxPerAccount       int `json:"max_per_account"`
+	Reclaimable         int `json:"reclaimable"`
+	IdleSeconds         int `json:"idle_seconds"`
+	WaitSeconds         int `json:"wait_seconds"`
+	ActiveCompletions   int `json:"active_completions"`
+	WaitingTools        int `json:"waiting_tools"`
+	WaitingReceipts     int `json:"waiting_receipts"`
+	StaleToolWaits      int `json:"stale_tool_waits"`
 }
 
 // Status is for the authenticated admin only. No cookies, tool arguments or
@@ -386,6 +441,9 @@ func (m *NativeManager) Status() NativePoolStatus {
 	}
 	for _, n := range m.busy {
 		out.ActiveCompletions += n
+	}
+	for _, n := range m.stopping {
+		out.StoppingCompletions += n
 	}
 	sessions := make([]*nativeSession, 0, len(m.sessions))
 	for _, s := range m.sessions {

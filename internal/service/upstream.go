@@ -76,7 +76,7 @@ func upstreamRejection(status int, stage string) error {
 		message += "; the upstream denied access to this operation"
 	case 429:
 		code = "upstream_rate_limited"
-		message += "; account quota or upstream rate limit reached"
+		message += "; upstream rate limit"
 	case 503, 529:
 		code = "upstream_overloaded"
 		message += "; retry shortly"
@@ -84,9 +84,13 @@ func upstreamRejection(status int, stage string) error {
 	return nativeError(status, code, message)
 }
 
-func upstreamResponseRejection(status int, stage, retryAfter string, data []byte) error {
+func upstreamHTTPRejection(status int, stage string, data []byte, headers limitHeaders) error {
 	rejection := upstreamRejection(status, stage)
 	if failure, ok := rejection.(*NativeError); ok {
+		var retryAfter string
+		if headers != nil {
+			retryAfter = headers.Get("Retry-After")
+		}
 		if label := utils.UpstreamErrorLabel(data); label != "" {
 			failure.upstreamLabel = label
 			failure.Message += "; upstream_error=" + label
@@ -97,9 +101,11 @@ func upstreamResponseRejection(status int, stage, retryAfter string, data []byte
 				failure.Message += "; validation=" + strings.Join(issues, ",")
 			}
 		}
-		failure.quotaHints = responseQuotaHints(retryAfter, data, time.Now().UTC())
+		now := time.Now().UTC()
+		failure.quotaHints, failure.throttleKind = responseLimitDetails(retryAfter, data, now)
 		if status == 429 {
-			failure.quotaUsage = responseAccountUsage(data, time.Now().UTC())
+			failure.quotaUsage = responseAccountUsage(data, now)
+			failure.captureLimit(data, headers, now)
 			// These are local operation labels. Never retain request paths,
 			// account identifiers or arbitrary provider error text.
 			switch stage {
@@ -125,8 +131,8 @@ const (
 	nativeConversationSetup nativeSetupStage = "conversation_creation"
 )
 
-func nativeSetupRejection(status int, stage nativeSetupStage, retryAfter string, data []byte) error {
-	err := upstreamResponseRejection(status, strings.ReplaceAll(string(stage), "_", " "), retryAfter, data)
+func nativeSetupRejection(status int, stage nativeSetupStage, headers limitHeaders, data []byte) error {
+	err := upstreamHTTPRejection(status, strings.ReplaceAll(string(stage), "_", " "), data, headers)
 	if failure, ok := err.(*NativeError); ok && failure.Status == 403 &&
 		(failure.upstreamLabel == "permission_error" || failure.upstreamLabel == "permission_denied") {
 		// These two responses definitively reject account setup before a

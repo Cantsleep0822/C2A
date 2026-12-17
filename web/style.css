@@ -914,11 +914,15 @@ button.model-pill:hover {
 }
 .log-timeline li {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 12px;
   padding: 6px 0;
   border-bottom: 1px solid var(--border);
 }
+.log-timeline li > span { flex: 1 1 240px; overflow-wrap: anywhere; }
+.log-timeline li > details.log-tools { flex: 1 0 100%; min-width: 0; margin-top: 0; }
+.log-timeline .log-tools pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-timeline time {
   flex: none;
   color: var(--muted);

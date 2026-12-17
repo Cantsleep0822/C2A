@@ -34,6 +34,8 @@ type claudeNativeBackend struct {
 	deleteChat       bool
 	toolSettings     map[string]any
 	search           *webSearchPolicy
+	sandbox          bool
+	toolSearch       map[string]bool
 	completionID     string
 	omittedTools     []string
 	webGeneration    repository.NativeWebGeneration
@@ -164,6 +166,9 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	if err != nil {
 		return nil, err
 	}
+	if r.ContainerID != "" && plan.sandbox {
+		return nil, nativeError(400, "native_container_unavailable", "The hosted web sandbox cannot attach an API code execution container")
+	}
 	if r.Thinking.Explicit {
 		if err := b.enableExtendedThinking(ctx); err != nil {
 			return nil, err
@@ -247,11 +252,27 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 			b.omittedTools = plan.fallbackOmissions
 		}
 	}
+	if failure, ok := err.(*NativeError); ok && failure.Status == 400 && failure.upstreamLabel == "invalid_request_error" {
+		sent, _ := payload["tools"].([]map[string]any)
+		for _, tool := range sent {
+			typ, _ := tool["type"].(string)
+			family, server := BuiltinToolKind(typ)
+			if !server || typ == "web_search_v0" {
+				continue
+			}
+			failure.Message += "; versioned API tool in the rejected request: " + protocolLabel(typ)
+			if family == "web_search" || family == "web_fetch" {
+				failure.Message += ". For direct browsing use allowed_callers=[\"direct\"]. Programmatic filtering and advanced options require upstream support"
+			}
+			break
+		}
+	}
 	if err == nil && body != nil {
 		if r.Continue && b.search != nil && plan.search != nil {
 			plan.search.used = b.search.used
 		}
 		b.search = plan.search
+		b.sandbox, b.toolSearch = plan.sandbox, plan.toolSearch
 		if !r.Continue {
 			noteSent := hadToolNote || addToolNote
 			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent {
@@ -367,12 +388,7 @@ func (b *claudeNativeBackend) send(ctx context.Context, action string, payload a
 		defer resp.Body.Close()
 		// Do not return cookies, upstream identifiers or arbitrary error bodies.
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-		rejection := upstreamResponseRejection(resp.StatusCode, action, resp.Header.Get("Retry-After"), data)
-		if failure, ok := rejection.(*NativeError); ok && resp.StatusCode == http.StatusTooManyRequests &&
-			strings.EqualFold(resp.Header.Get("x-should-retry"), "false") {
-			failure.NoRetry = true
-		}
-		return nil, rejection
+		return nil, upstreamHTTPRejection(resp.StatusCode, action, data, resp.Header)
 	}
 	if stream {
 		if header := resp.Header.Get("Content-Type"); header != "" {

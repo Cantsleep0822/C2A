@@ -10,14 +10,14 @@
 | --- | --- | --- |
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact`、`list_mcp_resources`、`read_resource_link` | 网页调用和结果按原 ID 关联，留在上游及诊断日志 | 显式 `tool_origin=first_party` 优先。旧流省略来源时优先匹配已注册的精确客户端名称。工具搜索的结果不会注册新的本地执行器 |
-| `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
+| `tool_search_tool_regex` / `tool_search_tool_bm25` | 无日期和 `_20251119` 版直接调用采用网页函数协议，网关按当前会话的工具名、说明和参数查找 | 返回 `tool_search_tool_result` 和 `tool_reference`。上游仍接收工具定义，无法保证与官方 API 相同的延迟加载和上下文节省 |
 | `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | Claude.ai 决定每次调用的模式。程序化参数留在原描述符中 |
 | `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
-| `code_execution_YYYYMMDD` | 描述符透传；同名、同配置的多个版本选较新版本 | Claude 云端，支持代码、Bash、文本编辑、文件引用和容器结果 |
+| `code_execution_YYYYMMDD` | 20250825、20260120、20260521 的普通直接调用复用上游网页 Bash 和文件工具 | 公开结果按原 ID 返回。程序化调用、持久 REPL 和 API 容器依赖上游支持 |
 | `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
-| `bash_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须提供 Bash 环境 |
-| `text_editor_YYYYMMDD` | 原生类型透传及工具结果续接 | 客户端必须实现文件编辑操作 |
-| `computer_YYYYMMDD` | 类型、屏幕尺寸等配置透传及结果续接 | 客户端必须提供桌面和操作实现 |
+| `bash_YYYYMMDD` | 已知版本转为原名客户端函数，保留命令和重启参数 | 客户端提供 Bash 环境 |
+| `text_editor_YYYYMMDD` | 根据版本声明客户端可执行的编辑命令 | 客户端实现文件编辑操作 |
+| `computer_YYYYMMDD` | 用客户端函数声明屏幕尺寸、操作和坐标参数 | 客户端提供桌面和操作实现 |
 | OpenAI `web_search` / `web_search_preview` | 实时文本搜索转为 Claude 搜索，可传位置、允许或屏蔽域名 | 仅支持实时访问，不支持的搜索选项返回参数错误 |
 | OpenAI `code_interpreter` | 自动容器配置转为 `code_execution_20250825` | 不接受 OpenAI 容器 ID、Files ID、内存／网络配置 |
 | 远程 `mcp` / `mcp_servers`＋`mcp_toolset` | 网关发现工具、传入 JSON schema、执行远程调用并回传结果 | 网关桥接；不是 Claude 官方 MCP Connector；仅 Streamable HTTP |
@@ -25,6 +25,37 @@
 | 独立 JSON 对象输出 | `response_format`、`text.format` 和 `output_config.format` 转为结构化原生工具 schema，校验整份 JSON 后返回文本 | 支持自包含对象 JSON Schema。上游没有验证过语法约束解码，格式错误返回 `native_structured_output_invalid`。组合客户端工具或已有原生会话的请求暂不支持 |
 | Grammar/Lark/正则约束 | 识别 Codex 的两种 `apply_patch` Lark 文法，以及 RE2 兼容正则 | 网关校验结果，其他 Lark 文法返回参数错误 |
 | OpenAI `file_search`、`vector_store_ids` | 明确拒绝 | 需要独立检索后端；可接入提供检索功能的 MCP 服务 |
+
+## 网页资源授权与工具归属
+
+在 2026 年 12 月 17 日的测试中，调用 #17100 共用时 907.51 秒。网页端查询来源 `exa` 时直接返回找不到服务器，随后查询 `Claude Docs`，等待网页授权约 901 秒。两次都有 `approval_key`，仅凭该字段无法判断工具一定需要用户操作。调用 #17104 收到未标记来源的 `fetch_sports_data`，旧网关在收齐参数前终止了生成。
+
+- 网关等参数完整后才处理网页授权。原流在 1 秒内自行返回结果时无需应答。仍在等待时，通过原会话的 `tool_approval` 应答一次。默认拒绝未展示给用户的授权，后续由上游返回真实结果并继续。应答请求最多等待 4 秒，随后给原流 12 秒确认。失败或已由镜像处理时不重复提交，不替用户执行工具。
+- `CLAUDE_WEB_READONLY_SOURCES` 默认留空。仅在管理员同意对应账号的 API 使用者访问指定公开来源时设置，可选 `Claude Docs`、`visualize` 或以逗号分隔的两者。仅对同名审批键、单次选项、严格参数匹配的 `list_mcp_resources` 和 `read_resource_link` 生效。读取 URI 仅接受 `skill://`、`resource://`、`docs://` 的受限形式。带连接器、外部地址、授权警告或额外参数时拒绝。不会修改账号的永久授权。
+- 体育数据、插件和技能目录等网页工具按调用 ID 跟踪。没有来源标记、没有客户端注册且名称未知的工具也不会交给客户端，最多等待 12 秒确认。已知体育和目录查询最多等待 45 秒。重复或错配的网页结果会触发协议错误。已注册的同名客户端工具仍按原名执行，显式网页来源优先。
+
+普通请求无需增加模型调用或通用提示词。显式工具搜索只在模型发起搜索时进行匹配。正则使用 RE2，BM25 使用本地分词和评分，匹配顺序可能与官方 API 有差异。公开输出格式参考 [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) 和 [Code execution](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool)。
+
+### 本轮 low 档验证范围
+
+| 范围 | 核验结果 |
+| --- | --- |
+| Claude Code 本轮注册的 33 个工具 | 五组真实模型请求，按名称和代表性参数构造工具，原 ID 回传，五组均正常结束。文件操作使用临时样例，消息、代理、定时、计费等通过模拟回执验证 |
+| 网页搜索及抓取 | 三种搜索、三种抓取直接调用返回成功。默认动态过滤的 `web_search_20260209`、带访问限制的 `web_fetch_20250910` 实测仍由上游拒绝。保留限制，避免放宽访问范围 |
+| 沙盒、客户端和目录搜索 | 真实网页沙盒执行算术并返回 391。转换后的 Bash、编辑、电脑、正则和 BM25 声明均获得真实调用，回传测试结果后正常结束。沙盒结果转换、目录匹配和回执去重另经本地验证 |
+| 网页 MCP、体育和目录 | 已在部署版复现长等待或误拦截。修复后的授权应答、错误结果和后续工具通过本地模拟上游验证，仍需部署后核对真实网页行为 |
+| 其他边界 | 当前代理把 Chat 和 Responses 转为 Messages。三个接口的原生输出、本地 MCP 服务、结构化输出和 `tool_choice=none` 分别在本地验证。上游对最后一条禁用工具的实测请求返回 429。Advisor 测试由中间代理返回不可用回执，未证实云端执行 |
+
+## 429 排查
+
+先看调用详情中的请求阶段和错误码。`native_accounts_busy`、`native_account_capacity`、`native_capacity` 来自本地并发或会话上限。`native_accounts_cooling_down` 表示账号仍在冷却。`upstream_rate_limited` 配合“请求生成 · HTTP 429”表示网页端在生成前拒绝了请求。流式错误和 `usage_limit` 停止事件另行标记。
+
+展开“工具、异常与续接时间线”中的“上游限制详情”可以查看本次响应的证据。
+
+- **原因**。上游给出明确的结构化分类时，显示并发、每分钟请求数、每分钟 Token 数、请求增速或消费限制。单独的 `rate_limit_error`、`exceeded_limit`、重置时间和 `Retry-After` 都不足以确认订阅额度耗尽。错误文案命中的短语只显示为线索，不参与调度。
+- **等待**。分开记录上游响应头 `Retry-After`、`x-should-retry`、错误对象的等待与重置字段、实际冷却来源。如果没有适用的上游期限，普通限流沿用 60 秒本地退避。这个时间只决定网关何时允许再试。新生成受限期间，仍可向已经等待的工具发送原 ID 回执。
+- **并发与用量**。原生请求记录同账号其他占位数，其中包括已确认等待客户端回执和正在停止的生成。计数仅反映当前网关进程，正在处理回执的会话可能已经不在等待数内。缓存百分比只取近 15 分钟内的有效读数，附采样时间。上游返回的限流计数和重置时间单列，不能仅凭剩余计数推断命中规则。
+- **诊断边界**。只保存白名单字段、数值、时间和上游请求 ID 的不可逆摘要，不记录原始错误文案、响应头全集、凭据或 HTML。网页上游可能缺少部分字段。历史日志无法回填。HTTP 限流头字段参考 [Anthropic API 限流说明](https://platform.claude.com/docs/en/api/rate-limits)，实际可用字段以本次网页响应为准。
 
 ## 直接搜索的限制
 

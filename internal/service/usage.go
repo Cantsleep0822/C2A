@@ -21,7 +21,7 @@ type usageReader struct {
 }
 
 // CaptureAccountUsage 逐事件记录用量，原始响应字节保持不变。
-func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inputTokens int, onFailure ...func(int, string)) io.ReadCloser {
+func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inputTokens int, onFailure ...func(int, string, *repository.NativeLogDiagnostics)) io.ReadCloser {
 	reader, writer := io.Pipe()
 	stream := &usageReader{ReadCloser: body, writer: writer, done: make(chan struct{})}
 	go func() {
@@ -37,6 +37,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 		}
 		completed, failed := false, false
 		failureStatus, failureCode := 502, "upstream_incomplete_stream"
+		var diagnostic *repository.NativeLogDiagnostics
 		for decoder.Next() {
 			if len(decoder.Event().Data) == 0 {
 				continue
@@ -96,14 +97,16 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				if mapped := nativeStopError(reason); mapped != nil {
 					failed = true
 					failureStatus, failureCode = mapped.Status, mapped.Code
-					RecordAccountRateLimit(record.Account, record.Model, "", decoder.Event().Data)
+					if diagnostic == nil {
+						diagnostic = RecordMirrorLimit(record.Account, record.Model, "usage_limit", nil, decoder.Event().Data)
+					}
 				}
 			case "error":
 				failed = true
 				if mapped, ok := nativeStreamError(event.Error.Type).(*NativeError); ok {
 					failureStatus, failureCode = mapped.Status, mapped.Code
 					if mapped.Code == "upstream_rate_limited" {
-						RecordAccountRateLimit(record.Account, record.Model, "", decoder.Event().Data)
+						diagnostic = RecordMirrorLimit(record.Account, record.Model, "stream_error", nil, decoder.Event().Data)
 					}
 				}
 			}
@@ -122,7 +125,10 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 		}
 		record.DurationMs = time.Since(record.CreatedAt).Milliseconds()
 		if !record.Success && len(onFailure) > 0 && onFailure[0] != nil {
-			onFailure[0](failureStatus, failureCode)
+			if diagnostic != nil {
+				diagnostic.Timeline[0].AtMs = record.DurationMs
+			}
+			onFailure[0](failureStatus, failureCode, diagnostic)
 		}
 		if record.Endpoint == "mirror" {
 			if err := repository.InsertUsage(*record); err != nil {

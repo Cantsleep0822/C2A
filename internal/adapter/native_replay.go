@@ -72,6 +72,10 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		stage := "pending_read_response_replayed"
 		if prior.fallbackDelivery {
 			stage = "pending_tool_response_delivered"
+			if deliveryErr != nil {
+				cancelUndeliveredJSONTool(nativeOwner(c), out)
+				stage = "pending_tool_delivery_failed"
+			}
 		}
 		timing.trace.observe(service.NativeObservation{Stage: stage})
 		c.Set("api_logged", true)

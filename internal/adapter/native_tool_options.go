@@ -34,12 +34,18 @@ func normalizeBuiltinTool(tool map[string]any) (map[string]any, error) {
 			}
 		}
 		if family == "computer" {
-			for _, key := range []string{"display_width_px", "display_height_px"} {
-				value, ok := tool[key].(json.Number)
-				n, err := value.Float64()
-				if !ok || err != nil || n <= 0 {
-					return nil, fmt.Errorf("computer tool requires positive %s", key)
+			for _, key := range []string{"display_width_px", "display_height_px", "display_number"} {
+				if key == "display_number" && tool[key] == nil {
+					continue
 				}
+				value, ok := tool[key].(json.Number)
+				n, err := value.Int64()
+				if !ok || err != nil || n < 0 || n == 0 && key != "display_number" {
+					return nil, fmt.Errorf("invalid computer tool %s", key)
+				}
+			}
+			if zoom, exists := tool["enable_zoom"]; exists && (typ != "computer_20251124" || zoom != true && zoom != false) {
+				return nil, fmt.Errorf("enable_zoom must be a boolean on computer_20251124")
 			}
 		}
 		if name != expected {

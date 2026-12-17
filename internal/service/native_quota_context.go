@@ -606,6 +606,7 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			diagnostic.Validation = failure.upstreamValidation
 			if failure.IsUpstreamQuota() {
 				diagnostic.LimitStage = failure.limitStage
+				diagnostic.LimitEvidence = failure.limitEvidence
 				diagnostic.LimitSource = failure.limitSource(s.model)
 				if failure.unscopedThrottle(s.model) {
 					// A generic 429 can apply to the whole service. Rotating
@@ -620,6 +621,8 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 				}
 				if failure.IsUpstreamQuota() {
 					diagnostic.RetrySeconds = failure.RetryAfter
+					diagnostic.CooldownSource, diagnostic.ThrottleKind = failure.cooldownSource, failure.throttleKind
+					diagnostic.Concurrent = m.accountLoad(candidate)
 				}
 			}
 			if failure.setupDenial != "" {
@@ -669,9 +672,9 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	if s.backend == nil {
 		return NativeTurn{}, nativeProtocolError("recovery account did not open a backend")
 	}
-	if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
-		failure := quotaError(until)
-		failure.Code = "native_account_rate_limited"
+	if limit := m.quotas.effectiveLimit(repository.Account{Email: s.account}, s.model, time.Now()); !limit.Until.IsZero() {
+		failure := quotaError(limit)
+		failure.NoRetry = limit.Temporary
 		return NativeTurn{}, failure
 	}
 	if err = m.openNativeCandidate(probe, s, "", r); err != nil {

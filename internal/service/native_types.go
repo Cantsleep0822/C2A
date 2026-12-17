@@ -67,19 +67,22 @@ type NativeResult struct {
 }
 
 type NativeBlock struct {
-	Type         string                     `json:"type"`
-	Text         string                     `json:"text,omitempty"`
-	ID           string                     `json:"id,omitempty"`
-	Name         string                     `json:"name,omitempty"`
-	Input        json.RawMessage            `json:"input,omitempty"`
-	Thinking     string                     `json:"thinking,omitempty"`
-	Signature    string                     `json:"signature,omitempty"`
-	Extra        map[string]json.RawMessage `json:"-"`
-	Freeform     bool                       `json:"-"`
-	InternalName string                     `json:"-"`
-	WebInternal  bool                       `json:"-"`
-	previewCount int                        // Local display bookkeeping, never unmarshaled or sent upstream.
-	ToolBlocked  bool                       `json:"-"`
+	Type           string                     `json:"type"`
+	Text           string                     `json:"text,omitempty"`
+	ID             string                     `json:"id,omitempty"`
+	Name           string                     `json:"name,omitempty"`
+	Input          json.RawMessage            `json:"input,omitempty"`
+	Thinking       string                     `json:"thinking,omitempty"`
+	Signature      string                     `json:"signature,omitempty"`
+	Extra          map[string]json.RawMessage `json:"-"`
+	Freeform       bool                       `json:"-"`
+	InternalName   string                     `json:"-"`
+	WebInternal    bool                       `json:"-"`
+	unverifiedWeb  bool
+	gatewaySearch  bool
+	ToolBlocked    bool `json:"-"`
+	approvalNotice string
+	previewCount   int // Local display bookkeeping, never unmarshaled or sent upstream.
 }
 
 // Preserve server results, citations, file references, caller metadata and
@@ -196,6 +199,10 @@ type NativeObservation struct {
 	RecoveryImages       int
 	DeferredImages       int
 	LimitSource          string
+	CooldownSource       string
+	ThrottleKind         string
+	Concurrent           *repository.NativeAccountLoad
+	LimitEvidence        *repository.UpstreamLimitEvidence
 	LimitStage           string
 	RetrySeconds         int
 	ToolInputBytes       int
@@ -272,6 +279,9 @@ type NativeError struct {
 	Details               map[string]int
 	upstreamLabel         string
 	limitStage            string
+	throttleKind          string
+	cooldownSource        string
+	limitEvidence         *repository.UpstreamLimitEvidence
 	upstreamValidation    []string
 	setupDenial           nativeSetupStage
 	setupAccountCheck     string
@@ -282,6 +292,12 @@ type NativeError struct {
 }
 
 func (e *NativeError) Error() string { return e.Message }
+
+// LimitDetails exposes only fixed classifications. A provider delay and the
+// gateway's own backoff can have the same duration but different meanings.
+func (e *NativeError) LimitDetails() (kind, cooldownSource string) {
+	return e.throttleKind, e.cooldownSource
+}
 
 // SetupDenial describes only a confirmed upstream refusal of a setup
 // operation. A 403 during generation or tool delivery has different meaning.
@@ -350,11 +366,15 @@ type nativeWireEvent struct {
 		Container json.RawMessage            `json:"container"`
 		Usage     map[string]json.RawMessage `json:"usage"`
 	} `json:"message"`
-	Usage        map[string]json.RawMessage     `json:"usage"`
-	Error        struct{ Type, Message string } `json:"error"`
-	MessageLimit json.RawMessage                `json:"message_limit"`
-	quotaHints   []repository.AccountRateLimit
-	quotaUsage   *repository.AccountUsage
+	Usage         map[string]json.RawMessage `json:"usage"`
+	Error         struct{ Type string }      `json:"error"`
+	MessageLimit  json.RawMessage            `json:"message_limit"`
+	ToolUseID     string                     `json:"tool_use_id"`
+	ApprovalKey   string                     `json:"approval_key"`
+	quotaHints    []repository.AccountRateLimit
+	quotaUsage    *repository.AccountUsage
+	throttleKind  string
+	limitEvidence *repository.UpstreamLimitEvidence
 }
 
 func nativeProtocolError(message string) error {

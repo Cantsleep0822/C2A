@@ -87,10 +87,12 @@ func peekNativePrelude(body io.ReadCloser) (replayed io.ReadCloser, first native
 		}
 		if event.Type == "error" || nativeStopError(event.stopReason()) != nil {
 			now := time.Now().UTC()
-			event.quotaHints = responseQuotaHints("", []byte(payload), now)
-			event.quotaUsage = responseAccountUsage([]byte(payload), now)
+			event.captureWireLimit([]byte(payload), now)
 			if event.quotaUsage == nil {
 				event.quotaUsage = parseMessageLimit(limitNotice, now)
+			}
+			if event.limitEvidence != nil && len(limitNotice) > 0 {
+				appendLimitNotice(event.limitEvidence, limitNotice, now)
 			}
 		}
 		if event.Type == "message_delta" && nativeStopError(event.stopReason()) != nil && nativeOpeningStopOnly(event) {
@@ -98,6 +100,9 @@ func peekNativePrelude(body io.ReadCloser) (replayed io.ReadCloser, first native
 			continue
 		}
 		if quotaDelta != nil {
+			if event.Type != "error" && quotaDelta.limitEvidence != nil {
+				event.limitEvidence = quotaDelta.limitEvidence
+			}
 			if len(event.quotaHints) == 0 {
 				event.quotaHints = quotaDelta.quotaHints
 			}
@@ -142,7 +147,8 @@ func nativeOpeningQuota(event nativeWireEvent) *NativeError {
 	if failure == nil || !failure.IsUpstreamQuota() {
 		return nil
 	}
-	failure.quotaHints, failure.quotaUsage = event.quotaHints, event.quotaUsage
+	failure.quotaHints, failure.quotaUsage, failure.throttleKind = event.quotaHints, event.quotaUsage, event.throttleKind
+	failure.limitEvidence = event.limitEvidence
 	if event.Type == "error" {
 		failure.limitStage, failure.upstreamLabel = "stream_prelude", protocolLabel(event.Error.Type)
 	} else {

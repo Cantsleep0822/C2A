@@ -86,6 +86,13 @@ func nativeAPIError(c *gin.Context, err error) {
 }
 
 func addNativeErrorContext(payload gin.H, ne *service.NativeError) {
+	kind, source := ne.LimitDetails()
+	if kind != "" {
+		payload["throttle_kind"] = kind
+	}
+	if source != "" {
+		payload["cooldown_source"] = source
+	}
 	if stage, label := ne.SetupDenial(); stage != "" {
 		payload["upstream_stage"] = stage
 		payload["upstream_error"] = label
@@ -525,7 +532,23 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 	beforeWrite := len(c.Errors)
 	c.JSON(200, nativeObject(endpoint, model, out, usage, time.Now().Unix()))
 	if len(c.Errors) > beforeWrite || c.Request.Context().Err() != nil {
+		cancelUndeliveredJSONTool(r.Owner, out)
 		err = &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Native JSON response delivery could not be confirmed"}
+	}
+}
+
+// JSON writes can fail after the manager yielded a client call, just like
+// SSE writes. Never stop a different pending call or a completed response.
+func cancelUndeliveredJSONTool(owner string, out service.NativeTurn) {
+	if out.StopReason != "tool_use" || out.SessionID == "" {
+		return
+	}
+	for i := len(out.Blocks) - 1; i >= 0; i-- {
+		b := &out.Blocks[i]
+		if b.Type == "tool_use" && !b.WebInternal && !b.ToolBlocked && b.ID != "" {
+			service.DefaultNativeManager().CancelUndeliveredTool(owner, out.SessionID, b.ID)
+			return
+		}
 	}
 }
 

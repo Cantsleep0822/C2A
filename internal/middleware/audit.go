@@ -90,6 +90,10 @@ func APIAudit() gin.HandlerFunc {
 					return
 				}
 				entry.Account, entry.ConversationID, entry.Model = trace.Account, trace.ConversationID, trace.Model
+				if trace.LimitDiagnostics != nil {
+					entry.NativeDiagnostics = trace.LimitDiagnostics
+					entry.NativeDiagnostics.Timeline[0].AtMs = entry.DurationMs
+				}
 				if config.Get().DetailedAPILog {
 					data, _ := json.Marshal(trace)
 					entry.Response = string(data)
@@ -135,7 +139,7 @@ func APIAudit() gin.HandlerFunc {
 				case "mirror_database_unavailable":
 					entry.Error = "mirror_database_unavailable: Account database read failed; selected account was preserved"
 				case "mirror_account_rate_limited":
-					entry.Error = "mirror_account_rate_limited: Known account quota blocked this mirror generation locally; no upstream request was sent"
+					entry.Error = "mirror_account_rate_limited: Gateway cooldown blocked this mirror generation locally; no upstream request was sent"
 				case "upstream_session_expired":
 					entry.Error = "upstream_session_expired: Claude.ai redirected to login; refresh the account session"
 				case "upstream_connection_error":

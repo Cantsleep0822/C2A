@@ -60,7 +60,10 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 				slog.Warn("[native] stale tool wait stop unconfirmed", "session", s.id)
 				return
 			}
-		case "": // Already terminal, with a verified timeout and no final answer.
+		case "", nativeTimeoutTerminalOutput:
+			// The saved branch proves that the original receiver expired and
+			// the generation ended. Preserve any final text for late receipt
+			// verification, without reserving a live slot or aborting it again.
 		default:
 			return
 		}
@@ -68,7 +71,7 @@ func (m *NativeManager) stopStalePending(s *nativeSession, now time.Time) {
 		s.closedPending = true
 		s.closeStream()
 		m.releaseCompletion(s)
-		slog.Info("[native] stopped stale receiver; awaiting real tool receipt", "session", s.id)
+		slog.Info("[native] released expired receiver; awaiting real tool receipt", "session", s.id)
 	}()
 }
 
@@ -87,7 +90,7 @@ func (m *NativeManager) ReplayPendingTurn(owner string, turn NativeTurn, firstDe
 	// claimed once by its matching JSON waiter. Minimal tool-result requests
 	// can identify the CLI by header alone. Re-delivery still requires the
 	// registered Claude Code contract and a confirmed read-only tool.
-	if s.closed || turn.StopReason != "tool_use" || len(s.pending) == 0 || (!firstDelivery && !IsClaudeCodeInstructions(s.system)) {
+	if s.closed || s.closedPending || s.quotaFailure != nil || turn.StopReason != "tool_use" || len(s.pending) == 0 || (!firstDelivery && !IsClaudeCodeInstructions(s.system)) {
 		return false
 	}
 	count := 0

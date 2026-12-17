@@ -54,10 +54,12 @@ func (m *NativeManager) openNativeCandidate(probe context.Context, s *nativeSess
 // Commit only after the candidate has yielded a usable turn. Transfer the
 // reservation and the tool ID registrations before publishing a client call.
 func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
-	old, active := s.backend, s.opening || s.events != nil
+	active := s.opening || s.events != nil
 	s.closeStream()
-	m.releaseCompletion(s)
+	preserveNativeSource(s.backend)
 	m.mu.Lock()
+	m.retireBackendLocked(s, active)
+	m.notifyCapacity()
 	s.account, s.reserved = candidate.account, candidate.reserved
 	for _, id := range candidate.callIDs {
 		m.calls[s.owner+"\x00"+id] = s.id
@@ -70,6 +72,7 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.stream, s.events, s.generationStarted = candidate.stream, candidate.events, candidate.generationStarted
 	s.pending, s.pendingCalls, s.closedBlocks = candidate.pending, candidate.pendingCalls, candidate.closedBlocks
 	s.metadata, s.serverCalls, s.serverPending, s.webCalls = candidate.metadata, candidate.serverCalls, candidate.serverPending, candidate.webCalls
+	s.webWait = candidate.webWait
 	// Evidence candidates can use only client tools. Keep the original web
 	// records alongside the original receipts, without transferring a sandbox.
 	s.paused, s.terminalToolPending = candidate.paused, candidate.terminalToolPending
@@ -86,12 +89,4 @@ func (m *NativeManager) adoptNativeCandidate(s, candidate *nativeSession) {
 	s.protectCheckpoint, s.opening, s.restored, s.quotaFailure = false, false, false, nil
 	s.closedPending = false
 	s.last = time.Now()
-	if old != nil {
-		preserveNativeSource(old)
-		m.cleanup.Add(1)
-		go func() {
-			defer m.cleanup.Done()
-			closeNativeBackend(old, s.id, active)
-		}()
-	}
 }

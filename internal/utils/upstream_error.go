@@ -22,19 +22,24 @@ func UpstreamErrorLabel(data []byte) string {
 		}
 	}
 	var body struct {
-		Code    string `json:"code"`
-		Type    string `json:"type"`
-		Message string `json:"message"`
+		Code    string          `json:"code"`
+		Type    string          `json:"type"`
+		Message json.RawMessage `json:"message"`
 		Error   struct {
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Type    string          `json:"type"`
+			Code    string          `json:"code"`
+			Message json.RawMessage `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(data, &body) != nil {
 		return ""
 	}
-	message := strings.ToLower(body.Error.Message + " " + body.Message)
+	// Some 429 envelopes carry an object at message. A non-string detail
+	// must not erase a valid sibling code or type.
+	var nested, outer string
+	_ = json.Unmarshal(body.Error.Message, &nested)
+	_ = json.Unmarshal(body.Message, &outer)
+	message := strings.ToLower(nested + " " + outer)
 	if (strings.Contains(message, "already") || strings.Contains(message, "active") || strings.Contains(message, "another")) && (strings.Contains(message, "in progress") || strings.Contains(message, "streaming") || strings.Contains(message, "running")) {
 		return "generation_already_in_progress"
 	}

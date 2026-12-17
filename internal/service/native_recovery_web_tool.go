@@ -146,7 +146,10 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 		return fail("manager_stopped")
 	default:
 	}
-	if until := m.quotas.blocked(repository.Account{Email: s.account}, s.model, time.Now()); !until.IsZero() {
+	if limit := m.quotas.effectiveLimit(repository.Account{Email: s.account}, s.model, time.Now()); !limit.Until.IsZero() {
+		if limit.Temporary {
+			return fail("recovery_rate_limited")
+		}
 		return m.recoverQuotaContext(ctx, s, original, cause, emit, r)
 	}
 	history := quotaContextToolHistory(s)
@@ -189,8 +192,7 @@ func (m *NativeManager) resumeAfterBlockedWebTool(ctx context.Context, s *native
 				original.UpstreamQuotaObserved = true
 				m.cooldownAfter(s, ne)
 				if ne.unscopedThrottle(s.model) {
-					r.Observe.record(NativeObservation{Stage: "quota_observed", LimitStage: ne.limitStage,
-						LimitSource: ne.limitSource(s.model), RetrySeconds: ne.RetryAfter})
+					m.reportLimit(s, ne, r.Observe)
 					return fail("recovery_rate_limited")
 				}
 			}

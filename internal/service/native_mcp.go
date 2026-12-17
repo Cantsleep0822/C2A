@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -264,25 +265,38 @@ func (m *nativeMCP) rpc(ctx context.Context, method string, params any, result a
 		return true, decoder.Decode(result)
 	}
 	const maxResponseBytes = 4 << 20
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		body := &io.LimitedReader{R: resp.Body, N: maxResponseBytes}
+	if kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); kind == "text/event-stream" {
+		body := &io.LimitedReader{R: resp.Body, N: maxResponseBytes + 1}
 		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 4096), maxResponseBytes+1)
-		var lines []string
+		var data []byte
+		flush := func() (bool, error) {
+			payload := bytes.TrimSpace(data)
+			data = data[:0]
+			if len(payload) == 0 {
+				return false, nil
+			}
+			return decode(payload)
+		}
 		for scanner.Scan() {
-			line := scanner.Text()
-			if line == "" && len(lines) > 0 {
-				done, e := decode([]byte(strings.Join(lines, "\n")))
-				lines = nil
+			line := scanner.Bytes()
+			if len(line) == 0 && len(data) > 0 {
+				done, e := flush()
 				if e != nil || done {
 					return e
 				}
-			} else if d, ok := strings.CutPrefix(line, "data:"); ok {
-				lines = append(lines, strings.TrimPrefix(d, " "))
+			} else if d, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+				data = append(data, bytes.TrimPrefix(d, []byte(" "))...)
+				data = append(data, '\n')
 			}
 		}
 		if body.N == 0 || scanner.Err() != nil {
 			return fmt.Errorf("MCP response too large or interrupted")
+		}
+		// Some finite HTTP responses end immediately after the last data
+		// line. Accept only a complete envelope with the expected RPC ID.
+		if matched, err := flush(); matched || err != nil {
+			return err
 		}
 		return fmt.Errorf("MCP stream ended without a matching result")
 	}

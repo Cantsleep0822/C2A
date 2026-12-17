@@ -24,8 +24,9 @@ type nativePendingToolHistory struct {
 	clientConfirmed bool
 }
 
-func (s *nativeSession) bufferToolDelivery(blockType string) bool {
-	return blockType == "tool_use" || (s.toolHistory.enforced && blockType == "mcp_tool_use")
+func (s *nativeSession) bufferToolDelivery(b *NativeBlock) bool {
+	return b.Type == "tool_use" || s.toolHistory.enforced && b.Type == "mcp_tool_use" ||
+		(b.Type == "server_tool_use" || b.Type == "tool_result") && webSandboxName(b.InternalName) != ""
 }
 
 func (s *nativeSession) admitToolAction(history *nativePendingToolHistory, block NativeBlock) error {

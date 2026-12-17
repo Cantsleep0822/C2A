@@ -40,6 +40,7 @@ type AccountRateLimit struct {
 	Until      time.Time `json:"until"`
 	ObservedAt time.Time `json:"observed_at"`
 	Source     string    `json:"source"`
+	Temporary  bool      `json:"temporary,omitempty"` // No confirmed account usage stop.
 	Attempts   int       `json:"attempts,omitempty"`
 	Window     string    `json:"window,omitempty"`
 }

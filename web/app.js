@@ -197,8 +197,9 @@ function rateLimitText(account) {
   return activeRateLimits(account).map((limit) => {
     const scope = limit.scope === "all" ? "全部模型" : limit.scope;
     const source = { usage_window: "官方额度窗口", official_reset: "官方恢复时间", retry_after: "上游 Retry-After", fallback: "未提供官方时间，退避重试" }[limit.source] || "上游限额";
-    const remaining = Math.max(1, Math.ceil((Date.parse(limit.until) - Date.now()) / 60000));
-    return `${scope} · ${source}\n${fmtTime(limit.until)} 自动恢复调度（约 ${remaining} 分钟）`;
+    const seconds = Math.max(1, Math.ceil((Date.parse(limit.until) - Date.now()) / 1000));
+    const remaining = seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
+    return `${scope} · ${limit.temporary ? "临时限流 · " : ""}${source}\n${fmtTime(limit.until)} 恢复调度（约 ${remaining}）`;
   }).join("\n");
 }
 
@@ -331,6 +332,7 @@ function accountStatusBadge(account) {
     return `<span class="account-limit">${badge}<small>${prior}${esc(reason)}</small></span>`;
   }
   if (limits.length && status === "limited") {
+    if (limits.every(limit => limit.temporary)) badge = '<span class="badge limited">临时限流</span>';
     const until = Math.max(...limits.map((limit) => Date.parse(limit.until)));
     badge = `<span class="account-limit" title="${esc(rateLimitText(account))}">${badge}<small>${esc(fmtTime(until).slice(5, 16))} 到期</small></span>`;
   }
@@ -373,7 +375,7 @@ function renderCapacity(capacity) {
     return;
   }
   const values = [
-    ["占用并发", capacity.active_completions, "正在生成回答或处理工具流，可能包含等待工具的会话"],
+    ["占用并发", capacity.active_completions, "包括正在生成、等待工具回执和正在停止的生成"],
     ["等待工具", capacity.waiting_tools, "等待工具返回结果的会话"],
     ["待补回执", capacity.waiting_receipts, "连接已结束，仍在等待回执的会话"],
     ["本地会话", `${capacity.sessions ?? 0} / ${capacity.max_sessions ?? "—"}`, "此服务进程保留的会话总数，包含可回收的空闲会话"],
@@ -386,6 +388,9 @@ function renderCapacity(capacity) {
     `<span title="${hint}">${label}<b>${esc(value ?? 0)}</b></span>`).join("");
   if (capacity.stale_tool_waits > 0) {
     panel.innerHTML += `<small>${Number(capacity.stale_tool_waits)} 个工具等待超过 5 分钟</small>`;
+  }
+  if (capacity.stopping_completions > 0) {
+    panel.innerHTML += `<small>${Number(capacity.stopping_completions)} 个生成正在停止</small>`;
   }
   if (capacity.sessions >= capacity.max_sessions && capacity.reclaimable === 0) {
     panel.innerHTML += "<small>本地会话已满，暂无可回收会话</small>";
@@ -1418,7 +1423,8 @@ const logContinuationModes = {
 const logTimelineStages = {
   account_setup_denied: "账号准备阶段被上游拒绝",
   tool_receiver_denied: "原会话回执接口拒绝访问",
-  quota_observed: "已观察到上游限额",
+  quota_observed: "上游返回限制信号",
+  pending_tool_delivery_failed: "回退响应交付失败，已请求停止未交付的工具调用",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
   tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
   tool_timeout_verified: "已核实上游工具回执等待超时",
@@ -1434,6 +1440,11 @@ const logTimelineStages = {
   recovery_pool_unavailable: "当前没有可接手的候选账号",
   recovery_attempts_exhausted: "本次换号已达到候选尝试上限",
   recovery_web_tool_blocked: "拦截到未注册的网页工具，正在核实是否已执行",
+  web_approval_wait: "等待网页工具返回或确认是否需要授权",
+  web_approval_declined: "网页授权未展示，已拒绝本次请求并等待上游继续",
+  web_approval_once: "按部署配置批准一次只读资源查询",
+  web_approval_already_resolved: "网页授权已失效或由其他页面处理，正在核对工具结果",
+  web_approval_unconfirmed: "未能确认授权应答，等待原流返回，不重复提交",
   web_tool_snapshot_pending: "停止请求已确认，等待原助手消息保存",
   web_tool_stop_pending: "原助手消息已保存，等待停止状态更新",
   web_tool_stop_verified: "已核实原生成停止、工具回执和已发送正文",
@@ -1486,6 +1497,8 @@ function logUsageState(log) {
   const d = log.native_diagnostics;
   if (logSetupDenial(log) || logIngressFailure(log)) return "未生成";
   if (log.original_request_id && d?.previous_failure) return "沿用原失败";
+  if (log.status_code === 429 && log.quota_phase === "before_generation" &&
+      !d?.web_generation && d?.timeline?.some(e => e.stage === "quota_observed" && e.limit_stage === "completion")) return "未生成";
   if (log.stream && (d?.delivery?.chat_text_bytes || d?.delivery?.reasoning_bytes || d?.first_client_ms ||
       log.first_reasoning_ms || log.first_text_ms || log.first_tool_ms)) return "流未完成";
   return log.input_tokens || log.output_tokens || log.thinking_tokens ? "" : "用量未知";
@@ -1756,6 +1769,55 @@ function logNativeDetails(log) {
     ${counters.length ? logMeta("上游报告的计数", counters.slice(0, 2).join(" · "), counters.slice(2).join(" · ") || "当前响应提供的字段") : ""}`;
 }
 
+function throttleLabel(kind) {
+  switch (kind) {
+    case "concurrency": return "上游标明并发受限";
+    case "requests_per_minute": return "上游标明每分钟请求数受限";
+    case "tokens_per_minute": return "上游标明每分钟 Token 数受限";
+    case "acceleration_limit": return "上游标明请求增速受限";
+    case "spend_limit": return "上游标明消费上限";
+    case "unspecified": return "上游未说明限流类型";
+    default: return "";
+  }
+}
+
+function temporaryLimit(log) {
+  return log.native_diagnostics?.timeline?.some(e => e.stage === "quota_observed" && e.throttle_kind);
+}
+
+function limitEvidenceView(entry) {
+  const ev = entry.limit_evidence;
+  if (!ev) return "";
+  const rows = [];
+  const stream = ["stream_prelude", "stream_error", "usage_limit"].includes(entry.limit_stage);
+  if (!stream) {
+    const delay = ev.retry_after_sec > 0 ? `${Number(ev.retry_after_sec)} 秒` :
+      ev.retry_after_present ? "已返回，未解析到有效等待时间" : "未返回";
+    rows.push(`Retry-After · ${delay}`);
+  }
+  if (typeof ev.should_retry === "boolean") rows.push(`x-should-retry · ${ev.should_retry}`);
+  const shapes = { json: "JSON", nested_json: "内嵌 JSON", non_json: "非 JSON 或无法解析", empty: "空响应", large_or_incomplete: "响应较大或不完整" };
+  if (ev.body_format) rows.push(`响应格式 · ${shapes[ev.body_format] || "未识别"}`);
+  if (ev.message_hint) {
+    const hints = { concurrency: "并发", requests_per_minute: "每分钟请求数", tokens_per_minute: "每分钟 Token 数",
+      session_limit: "会话窗口", weekly_limit: "周窗口", acceleration_limit: "请求增速", spend_limit: "消费上限", capacity: "服务负载" };
+    rows.push(`错误文案线索 · ${hints[ev.message_hint] || "未知"}（仅供核对）`);
+  }
+  for (const b of [...(ev.buckets || []), ...(ev.prior_usage || [])]) {
+    const fields = [b.observed_at ? `缓存用量 ${b.name}` : b.name];
+    if (b.status) fields.push(b.status);
+    if (b.percent != null) fields.push(`已用 ${Number(Number(b.percent).toFixed(2))}%`);
+    if (b.remaining != null) fields.push(`剩余 ${Number(b.remaining)}`);
+    if (b.limit != null) fields.push(`上限 ${Number(b.limit)}`);
+    if (b.reset) fields.push(`重置 ${fmtTime(b.reset)}`);
+    if (b.observed_at) fields.push(`记录于 ${fmtTime(b.observed_at)}`);
+    rows.push(fields.join(" · "));
+  }
+  if (Array.isArray(ev.signals)) rows.push(...ev.signals);
+  if (ev.request_fingerprint) rows.push(`上游请求指纹 · ${ev.request_fingerprint}`);
+  return rows.length ? `<details class="log-tools"><summary>上游限制详情</summary><pre>${esc(rows.join("\n"))}</pre></details>` : "";
+}
+
 function limitDetail(entry) {
   if (!entry.limit_stage && !entry.limit_source) return "";
   const stages = {
@@ -1765,11 +1827,19 @@ function limitDetail(entry) {
     tool_result: "提交回执", upstream_http: "上游请求",
   };
   const sources = {
-    usage_limit: "用量上限信号", usage_window: "额度窗口已用尽", retry_after: "上游指定等待",
+    usage_limit: "用量限制标记", usage_window: "额度窗口已用尽", retry_after: "上游指定等待",
     official_reset: "上游重置时间", fallback: "未提供明确时限，本地退避",
   };
-  const parts = [stages[entry.limit_stage], sources[entry.limit_source]];
+  const parts = [stages[entry.limit_stage], throttleLabel(entry.throttle_kind)];
+  if (!entry.cooldown_source || ["usage_limit", "usage_window"].includes(entry.limit_source)) {
+    parts.push(sources[entry.limit_source]);
+  }
+  if (entry.cooldown_source && !parts.includes(sources[entry.cooldown_source])) parts.push(sources[entry.cooldown_source]);
   if (entry.retry_seconds > 0) parts.push(`冷却 ${Number(entry.retry_seconds)} 秒`);
+  const load = entry.concurrent;
+  if (load) {
+    parts.push(`同账号其他占位 ${Number(load.other)}，其中已确认等待工具 ${Number(load.pending)}，正在停止 ${Number(load.stopping)}`);
+  }
   return parts.filter(Boolean).map(x => " · " + esc(x)).join("");
 }
 
@@ -1777,10 +1847,11 @@ function logNativeTimeline(log) {
   const timeline = log.native_diagnostics?.timeline;
   if (!timeline?.length) return "";
   return `<section class="log-detail-section" aria-labelledby="log-timeline-title">
-    <div class="log-section-head"><div><h3 id="log-timeline-title">异常与续接时间线</h3></div><span>从请求解析完毕开始计时</span></div>
+    <div class="log-section-head"><div><h3 id="log-timeline-title">工具、异常与续接时间线</h3></div><span>从请求解析完毕开始计时</span></div>
     <ol class="log-timeline">${timeline.map((entry) => `<li>
       <span>${esc(logTimelineStages[entry.stage] || entry.stage)}${entry.attempt ? ` · ${entry.stage === "account_setup_denied" ? "尝试" : "候选"} ${Number(entry.attempt)}` : ""}${entry.page && entry.pages ? ` · 第 ${Number(entry.page)} / ${Number(entry.pages)} 页` : ""}${entry.phase ? ` · ${esc(setupStages[entry.phase] || handoffStageTitles[entry.phase] || entry.phase)}` : ""}${entry.status ? ` · ${["stream_error", "stream_prelude", "usage_limit"].includes(entry.limit_stage) ? "流事件映射" : "HTTP"} ${Number(entry.status)}` : ""}${limitDetail(entry)}${entry.reason ? ` · ${esc(logSetupAccountChecks[entry.reason] || logRecoveryReasons[entry.reason] || entry.reason)}` : ""}${entry.upstream_error ? ` · ${esc(entry.upstream_error)}` : ""}${entry.validation?.length ? ` · ${esc(entry.validation.join(", "))}` : ""}</span>
       <time>${fmtLogDuration(entry.at_ms)}</time>
+      ${limitEvidenceView(entry)}
     </li>`).join("")}</ol>
   </section>`;
 }
@@ -2023,7 +2094,7 @@ async function showLogDetail(id) {
 		${l.native_session_id ? logMeta("工具会话 ID", l.native_session_id) : ""}
 		${l.stop_reason ? logMeta("本轮结束原因", l.stop_reason) : ""}
 		${l.continuation_mode ? logMeta("续接方式", logContinuationModes[l.continuation_mode] || l.continuation_mode, l.continuation_mode) : ""}
-		${l.quota_phase ? logMeta(l.upstream_quota_observed === true ? "额度终止阶段" : "限额处理阶段", l.quota_phase) : ""}
+		${l.quota_phase ? logMeta(temporaryLimit(l) ? "上游限流阶段" : "限额处理阶段", l.quota_phase) : ""}
 		${l.continuation_phase ? logMeta("续接触发阶段", l.continuation_phase) : ""}
 		${l.quota_source_account ? logMeta("续接来源账号", l.quota_source_account) : ""}
 		${l.quota_source_conversation_id ? logMeta("续接来源网页会话", l.quota_source_conversation_id) : ""}
@@ -2034,7 +2105,7 @@ async function showLogDetail(id) {
           ? "权限审查请求未进入生成阶段。审查服务没有返回决定，不能据此判断动作是否安全。"
           : "该准备步骤未通过，未启动对应的模型生成。请核实上游授权，网关不会降低思考档位。") : ""}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
-        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限额信号", l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
+        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限制信号", temporaryLimit(l) ? "上游限流，未确认额度耗尽" : l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
         ${logIngressDetails(l)}
         ${streamDeliveryDetails(l)}
@@ -2089,10 +2160,16 @@ function logOutcome(log) {
     if (log.continuation_phase === "after_output_limit") return "输出上限续接暂停";
     if (log.continuation_phase === "after_tool_timeout") return "工具超时续接暂停";
     if (log.continuation_phase) return "接手后暂停";
-    if (log.quota_phase) return log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
+    if (log.quota_phase) return temporaryLimit(log) ? "限流后暂停" : log.upstream_quota_observed === true ? "额度暂停" : "续接暂停";
     return "工具回执暂停";
   }
   if (log.stop_reason === "tool_use_limit" || log.error?.startsWith("native_tool_use_limit:") || logErrorFields(log)?.code === "native_tool_use_limit") return "达到上游工具次数上限";
+  if (!log.success && log.status_code === 429) {
+    if (temporaryLimit(log)) return "上游限流";
+    if (log.error?.startsWith("native_accounts_busy:") || log.error?.startsWith("native_account_capacity:") || log.error?.startsWith("native_capacity:")) return "网关并发已满";
+    if (log.error?.startsWith("native_accounts_cooling_down:")) return "网关冷却中";
+    return log.upstream_quota_observed ? "上游限制" : "请求受限";
+  }
   if (!log.success) return log.status_code === 499 ? "连接已取消" : "失败";
   if (log.stop_reason === "model_context_window_exceeded") return "达到模型上下文上限";
   if (log.stop_reason === "max_tokens") return log.output_tokens > 0 ? "输出达到上限" : "输出上限耗尽 · 无内容";

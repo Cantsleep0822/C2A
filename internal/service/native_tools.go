@@ -308,6 +308,9 @@ func ServerResultType(typ string) bool {
 func (s *nativeSession) bindHostedResult(b *NativeBlock, search *webSearchPolicy) (skip bool, err error) {
 	id, _ := b.Field("tool_use_id").(string)
 	name := s.serverCalls[id]
+	if backend, ok := s.backend.(*claudeNativeBackend); ok && backend.toolSearch[name] && !s.serverPending[id] && b.Type == "tool_result" {
+		return true, nil // Echo of a catalog response already sent to the API.
+	}
 	b.WebInternal = s.webCalls[id] || name == "" && b.Field("tool_origin") == "first_party"
 	if b.Type == "tool_result" && !b.WebInternal && (name == "" || s.managed[name] != nil) {
 		return true, nil
@@ -316,7 +319,7 @@ func (s *nativeSession) bindHostedResult(b *NativeBlock, search *webSearchPolicy
 	if (b.Type == "web_search_tool_result" || b.Type == "web_fetch_tool_result") && (!browser || b.Type != name+"_tool_result") {
 		return false, nativeProtocolError("browser result without a matching server call")
 	}
-	if name != "" && (b.WebInternal || browser) {
+	if name != "" && (b.WebInternal || browser || webSandboxName(name) != "") {
 		if !s.serverPending[id] || b.Name != "" && b.Name != name {
 			return false, nativeProtocolError("duplicate or mismatched hosted tool result")
 		}
@@ -343,27 +346,10 @@ func webInternalTool(name string) bool {
 	switch name {
 	case "bash_tool", "view", "create_file", "str_replace", "present_files",
 		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "tool_search",
-		"list_mcp_resources", "read_resource_link":
+		"list_mcp_resources", "read_resource_link", "fetch_sports_data", "us_election_info",
+		"search_mcp_registry", "search_plugins", "search_skills", "suggest_connectors",
+		"suggest_plugin_install", "suggest_skills", "project_knowledge_search", "send_to_user":
 		return true
-	}
-	return false
-}
-
-// Some hosted connectors omit tool_origin on the SSE stream. Only consult
-// web approval metadata for unregistered calls. A display label or names
-// returned by tool_search never authorize a client or managed executor.
-func hostedWebTool(b NativeBlock) bool {
-	if webInternalTool(b.Name) {
-		return true
-	}
-	if b.Field("approval_key") != b.Name {
-		return false
-	}
-	options, _ := b.Field("approval_options").([]any)
-	for _, option := range options {
-		if option == "once" {
-			return true
-		}
 	}
 	return false
 }

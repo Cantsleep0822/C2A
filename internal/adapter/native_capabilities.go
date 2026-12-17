@@ -30,7 +30,8 @@ func NativeCapabilities(c *gin.Context) {
 			"configuration":    "Enabled by default with NATIVE_QUOTA_FORK. NATIVE_QUOTA_CONTEXT_RECOVERY=false disables evidence recovery. The FORK setting names are retained for compatibility.",
 		},
 		"system_transport":   "A single inline copy when supplied on a new conversation or when changed. Unchanged instructions are carried by the existing conversation. Claude.ai provides conversation text rather than an API system role.",
-		"web_internal_tools": "Claude.ai activities such as tool_search, list_mcp_resources and read_resource_link stay upstream. Hosted results are paired by ID. Exact client registrations take precedence on unmarked streams. An explicit first_party marker takes precedence over a client name collision.",
+		"web_internal_tools": "Website-only tools stay upstream, including hosted MCP resources, sports data, plugin and skill lookup. New unmarked tool calls without a client registration wait privately for a matching upstream result. Exact client registrations retain precedence on unmarked streams.",
+		"web_approvals":      "An unanswered hosted approval is declined after a one-second grace period. The operator can opt in to single-use read-only resource access for selected public sources via CLAUDE_WEB_READONLY_SOURCES. The gateway waits for the actual result and never auto-grants permanent access.",
 		"tool_updates": gin.H{
 			"web_display_events":     "tool_use_block_update_delta is diagnostic metadata only; new fields never change executable identity/input. Late tool display and thinking summary events do not reopen completed API blocks.",
 			"client_call_delivery":   "Client tool calls are emitted only after complete JSON object validation, in UTF-8 chunks up to 16 KiB; schemas and original call IDs remain native. Text continues streaming normally.",
@@ -67,6 +68,9 @@ func NativeCapabilities(c *gin.Context) {
 		"client_tools":   []string{"function", "bash_*", "text_editor_*", "computer_*"},
 		"openai_aliases": gin.H{"web_search": "web_search_20250305", "code_interpreter": "code_execution_20250825"},
 		"bridges": gin.H{
+			"versioned_client_tools": "Known Bash, editor and computer descriptors use client JSON schemas on the web transport. Execution stays on the client.",
+			"tool_search":            "Direct regex and BM25 tool searches match the registered catalog in the gateway. The web integration catalog is separate. The website receives the supplied schemas and controls context loading.",
+			"code_execution":         "Direct Bash and file operations use the website sandbox. Programmatic callers and API container state require explicit upstream support.",
 			"mcp":                    "gateway executes remote Streamable HTTP MCP tools",
 			"free_text":              "Single string JSON argument. Codex apply_patch Lark and RE2-compatible regex formats are validated locally before the custom tool call is delivered.",
 			"responses_tool_results": "Text and inline base64 image output items use structured Claude web tool_result content.",
