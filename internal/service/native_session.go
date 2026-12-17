@@ -896,6 +896,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			}
 			err = nativeContextError(ctx, err)
 			errors.As(err, &ne)
+			if ne != nil && ne.Code == nativeStopUnconfirmed {
+				// message_stop closed every receiver. Keep the parent available
+				// for an independent follow-up under the usual retention policy.
+				m.finishNativeTurn(ctx, s, r.CloseAfterTurn)
+				return
+			}
 			if ne != nil && (ne.Code == "native_account_capacity" || ne.Code == "native_account_rate_limited") {
 				if s.protectCheckpoint {
 					s.closeStream()
@@ -1574,7 +1580,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 		}
 	}()
 	firstEvent := observe != nil
-	var stopEvidence *repository.UpstreamLimitEvidence
+	var stopLimit *NativeError
 	for {
 		var webDeadline <-chan time.Time
 		if len(s.webWait) != 0 {
@@ -1595,13 +1601,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 			}
 		case packet, ok := <-s.events:
 			if !ok || packet.err != nil {
-				if limit := nativeStopError(out.StopReason); limit != nil {
+				if stopLimit != nil {
 					s.closeStream()
-					return out, limit
+					return out, stopLimit
 				}
 				if (!ok || errors.Is(packet.err, io.ErrUnexpectedEOF)) &&
-					(out.generationStarted || out.toolResultAccepted) && !s.nativeTurnHasAnswer(out.Blocks) {
-					if _, limit := m.checkNativeSavedStop(ctx, s, &out); limit != nil {
+					(out.generationStarted || out.toolResultAccepted) {
+					if _, limit := m.checkNativeSavedStop(ctx, s, &out, observe); limit != nil {
 						return out, limit
 					}
 				}
@@ -2099,24 +2105,25 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				for k, v := range e.Usage {
 					out.Usage[k] = v
 				}
-				if reason := e.stopReason(); reason != "" {
+				// A later generic message_stop must not erase a usage_limit
+				// already observed on message_delta, or its window evidence.
+				if reason := e.stopReason(); reason != "" && stopLimit == nil {
 					out.StopReason = reason
-					if e.limitEvidence != nil {
-						stopEvidence = e.limitEvidence
+					if stopLimit = nativeStopError(reason); stopLimit != nil {
+						stopLimit.limitEvidence = e.limitEvidence
+						stopLimit.quotaHints, stopLimit.quotaUsage = e.quotaHints, e.quotaUsage
+						out.StopSequence = nil
 					}
 				}
-				if sequence, ok := e.Delta["stop_sequence"].(string); ok {
+				if sequence, ok := e.Delta["stop_sequence"].(string); ok && stopLimit == nil {
 					out.StopSequence = &sequence
 				}
 				if e.Type != "message_stop" {
 					continue
 				}
-				if limit := nativeStopError(out.StopReason); limit != nil {
-					limit.limitStage = "usage_limit"
-					limit.limitEvidence = stopEvidence
-					limit.quotaHints, limit.quotaUsage = e.quotaHints, e.quotaUsage
+				if stopLimit != nil {
 					s.closeStream()
-					return out, limit
+					return out, stopLimit
 				}
 				if out.StopReason == "" {
 					out.StopReason = "end_turn"
@@ -2124,16 +2131,23 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				emptyAnswer := !s.nativeTurnHasAnswer(out.Blocks)
 				missingSequence := out.StopSequence == nil || *out.StopSequence == ""
 				unfinished := len(indexes) > 0 || len(s.serverPending) > 0
+				webTail := endsWithWebTool(out.Blocks)
 				var saved string
-				if (out.StopReason == "end_turn" && (emptyAnswer || unfinished)) ||
+				if (out.StopReason == "end_turn" && (emptyAnswer || unfinished || webTail)) ||
 					(out.StopReason == "stop_sequence" && (emptyAnswer || unfinished || missingSequence)) ||
 					(out.StopReason == "max_tokens" && emptyAnswer) {
 					// These stops can obscure a recorded usage limit, including
 					// when the upstream never closed its last thinking block.
 					var limit *NativeError
-					saved, limit = m.checkNativeSavedStop(ctx, s, &out)
+					saved, limit = m.checkNativeSavedStop(ctx, s, &out, observe)
 					if limit != nil {
 						return out, limit
+					}
+					if ctx.Err() != nil {
+						return out, nativeError(499, "request_cancelled", "Request cancelled while verifying the upstream stop")
+					}
+					if out.StopReason == "stop_sequence" && missingSequence && saved == "end_turn" {
+						out.StopReason, out.StopSequence = saved, nil
 					}
 				}
 				if len(indexes) > 0 {
@@ -2146,6 +2160,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("upstream closed instead of waiting for a tool result")
 				}
 				s.closeStream()
+				if out.StopReason == "stop_sequence" && missingSequence && webTail && saved == "" {
+					// Do not invent a quota stop or report an earlier progress
+					// message as a final answer when verification is unavailable.
+					out.StopReason, out.StopSequence = nativeContinuationPausedStop, nil
+					return out, &NativeError{Status: 424, Code: nativeStopUnconfirmed, NoRetry: true, ContinuationPaused: true,
+						Message: "The web stream stopped after an internal tool without a stop sequence. The final state could not be verified. Check the original conversation and do not resubmit tool results."}
+				}
 				if out.StopReason == "max_tokens" && emptyAnswer {
 					return out, &NativeError{Status: 424, Code: "native_output_exhausted", NoRetry: true,
 						Message: "Claude.ai exhausted this completion's output budget without returning new answer text or a client tool. Reducing the API max_tokens value cannot extend the website completion"}
@@ -2165,25 +2186,75 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 	}
 }
 
-func (m *NativeManager) checkNativeSavedStop(ctx context.Context, s *nativeSession, out *NativeTurn) (string, *NativeError) {
+const nativeStopUnconfirmed = "native_stop_unconfirmed"
+
+// Earlier progress text is not a final answer after a hidden website call.
+func endsWithWebTool(blocks []NativeBlock) bool {
+	for i := len(blocks) - 1; i >= 0; i-- {
+		b := blocks[i]
+		if b.WebInternal {
+			return true
+		}
+		if b.Type == "thinking" || b.Type == "redacted_thinking" || b.Type == "text" && strings.TrimSpace(b.Text) == "" {
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+func (m *NativeManager) checkNativeSavedStop(ctx context.Context, s *nativeSession, out *NativeTurn, observe NativeObserver) (string, *NativeError) {
 	reader, ok := s.backend.(interface {
-		savedStopReason(context.Context, string) (string, json.RawMessage)
+		savedStopReason(context.Context, string) nativeSavedStop
 	})
 	if !ok || !s.parentKnown || s.parent == "" || ctx.Err() != nil {
 		return "", nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	saved, messageLimit := reader.savedStopReason(ctx, s.parent)
-	if len(messageLimit) > 0 {
-		m.quotas.observeMessageLimit(s.account, s.model, messageLimit, time.Now().UTC())
+	// The SSE terminal packet can beat persistence of the exact assistant
+	// message. Retry only the read, never a completion or its tool receipts.
+	// A usage notice alone can also accompany a successful last answer.
+	delays := [...]time.Duration{0, 150 * time.Millisecond, 450 * time.Millisecond, 900 * time.Millisecond}
+	for attempt, delay := range delays {
+		if delay > 0 {
+			if attempt == 1 {
+				observe.record(NativeObservation{Stage: "saved_stop_pending"})
+			}
+			select {
+			case <-ctx.Done():
+				observe.record(NativeObservation{Stage: "saved_stop_unconfirmed"})
+				return "", nil
+			case <-time.After(delay):
+			}
+		}
+		saved := reader.savedStopReason(ctx, s.parent)
+		if saved.pending && attempt+1 < len(delays) && ctx.Err() == nil {
+			continue
+		}
+		now := time.Now().UTC()
+		limit := nativeStopError(saved.reason)
+		if limit != nil {
+			limit.limitEvidence = &repository.UpstreamLimitEvidence{
+				Signals:    []string{"saved.stop_reason=usage_limit"},
+				PriorUsage: m.quotas.recentLimitUsage(s.account, s.model, now),
+			}
+		}
+		if len(saved.messageLimit) > 0 {
+			m.quotas.observeMessageLimit(s.account, s.model, saved.messageLimit, now)
+		}
+		if saved.reason == "" {
+			break
+		}
+		if limit != nil {
+			observe.record(NativeObservation{Stage: "saved_stop_usage_limit"})
+			out.StopReason, out.StopSequence = saved.reason, nil
+			s.closeStream()
+		}
+		return saved.reason, limit
 	}
-	limit := nativeStopError(saved)
-	if limit != nil {
-		out.StopReason, out.StopSequence = saved, nil
-		s.closeStream()
-	}
-	return saved, limit
+	observe.record(NativeObservation{Stage: "saved_stop_unconfirmed"})
+	return "", nil
 }
 
 func (s *nativeSession) nativeTurnHasAnswer(blocks []NativeBlock) bool {

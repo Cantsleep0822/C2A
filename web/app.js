@@ -1430,6 +1430,10 @@ const logTimelineStages = {
   account_setup_denied: "账号准备阶段被上游拒绝",
   tool_receiver_denied: "原会话回执接口拒绝访问",
   quota_observed: "上游返回限制信号",
+  saved_stop_pending: "暂未读到本轮助手的结束原因，正在复查原会话",
+  saved_stop_usage_limit: "原会话已确认本轮因用量耗尽而中断",
+  saved_stop_unconfirmed: "复查未能确认本轮助手的结束原因",
+  source_usage_limit_verified: "已核实上轮限额中断和工具回执，可为新消息准备续接",
   pending_tool_delivery_failed: "回退响应交付失败，已请求停止未交付的工具调用",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
   tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
@@ -1568,6 +1572,7 @@ const logRecoveryReasons = {
   source_media_not_portable: "原会话包含无法验证的附件或内容",
   source_media_unavailable: "原会话图片读取失败或超时",
   source_turn_not_complete: "原会话尚未形成完整结束点",
+  source_usage_limit_incomplete: "上轮因用量耗尽而中断，缺少可核实的历史或独立的新消息",
   native_fork_permission: "目标账号无权复制原会话",
   recovery_tool_name_conflict: "恢复工具名称与客户端工具冲突",
   required_tools_unavailable: "候选无法提供所需工具",
@@ -2174,6 +2179,7 @@ function logOutcome(log) {
     return logErrorFields(log)?.code === "native_idempotency_conflict" ? "幂等键冲突" : "重复提交已拦截";
   }
   if (log.continuation_status === "paused") {
+    if (log.error?.startsWith("native_stop_unconfirmed:") || logErrorFields(log)?.code === "native_stop_unconfirmed") return "网页结束状态未确认";
     if (log.cause_code === "native_recovery_web_tool_blocked") return "网页工具续接暂停";
     if (log.continuation_phase === "after_output_limit") return "输出上限续接暂停";
     if (log.continuation_phase === "after_tool_timeout") return "工具超时续接暂停";

@@ -352,10 +352,20 @@ func (s *nativeSession) bindHostedResult(b *NativeBlock, search *webSearchPolicy
 func webInternalTool(name string) bool {
 	switch name {
 	case "bash_tool", "view", "create_file", "str_replace", "present_files",
-		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "tool_search",
+		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "project_knowledge_search", "send_to_user":
+		return true
+	}
+	return webQueryTool(name)
+}
+
+// These lookups and suggestion cards can have a self-contained text
+// result. This list grants no authority to run them or approve a connector.
+func webQueryTool(name string) bool {
+	switch name {
+	case "tool_search",
 		"list_mcp_resources", "read_resource_link", "fetch_sports_data", "us_election_info",
 		"search_mcp_registry", "search_plugins", "search_skills", "suggest_connectors",
-		"suggest_plugin_install", "suggest_skills", "project_knowledge_search", "send_to_user":
+		"suggest_plugin_install", "suggest_skills":
 		return true
 	}
 	return false

@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 **V1.5.2**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 **V1.5.3**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 网关支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，可使用本地 SQLite 或 Turso libSQL。网页端决定实际生成速度、可用模型和额度。历史验证记录见[验收记录](docs/VALIDATION.md)。
 
@@ -23,6 +23,8 @@
 遇到 429 时，在后台“调用日志 → 调用详情 → 工具、异常与续接时间线 → 上游限制详情”核对原因。确认上游直接拒绝生成时，本次日志标记为未生成。五小时和七天百分比表示已用量，详情单列快照的记录时间。网关并发已满、上游临时限流和明确的用量耗尽分别处理。详见[429 排查说明](docs/NATIVE_TOOLS.md#429-排查)。
 
 新会话生成前遇到明确的账号额度拒绝，会尝试同模型的其他可用账号。即使常规重试次数为零，明确限额仍有独立机会。已有会话需要核验原对话和已交付结果。增量追问在生成中断时，按上轮已确认的父消息补齐历史，正常生成不额外读取历史。连续遇到明确限额时仍受候选次数和时间预算约束。通用 429、提交状态不明、历史不完整或工具尚待确认时，不盲目换号重放。
+
+如果 Claude Code 在工具回执后只显示进度就结束，先核对调用详情中的“本轮结束原因”和原网页会话。网关会复查可疑结束，确认 `usage_limit` 后尝试用已收回执续接。旧版已保留的限额中断会话也可在新追问时核验。详见[工具回执后的限额续接](docs/NATIVE_TOOLS.md#工具回执后的限额续接)。
 
 ### 查看实际发送量
 

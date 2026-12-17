@@ -115,9 +115,22 @@ func nativeRecoveryOpener(block NativeBlock) bool {
 	} else {
 		instructions, ok = strings.CutSuffix(instructions, end+previousNativeQuotaPrompt)
 	}
-	return ok && (instructions == nativeQuotaContextInstruction ||
-		strings.HasSuffix(instructions, "\n\n"+nativeQuotaContextInstruction) ||
-		strings.Contains("\n\n"+instructions, "\n\n"+nativeQuotaContextInstruction+"\n\n"))
+	if !ok {
+		return false
+	}
+	for paragraph := range strings.SplitSeq(instructions, "\n\n") {
+		tail, match := strings.CutPrefix(paragraph, nativeQuotaContextInstruction)
+		if !match {
+			continue
+		}
+		if refs, present := strings.CutPrefix(tail, nativeRecoveryReferenceNote); present {
+			tail = strings.TrimPrefix(refs, nativeRecoveryOverrideNote)
+		}
+		if tail == "" || tail == nativeRecoveryNotificationNote {
+			return true
+		}
+	}
+	return false
 }
 
 type nativeRecoveryPageHistory struct {
@@ -204,6 +217,14 @@ func (s *nativeSession) reserveRecoveredActions(raw json.RawMessage, ids map[str
 			Content []NativeBlock   `json:"content"`
 			Record  json.RawMessage `json:"previous_recovery_record"`
 		} `json:"verified_source_messages"`
+		WebTools []struct {
+			Call struct {
+				ID string `json:"id"`
+			} `json:"call"`
+			Result struct {
+				ID string `json:"tool_use_id"`
+			} `json:"result"`
+		} `json:"source_web_tools"`
 		ExpiredCalls []NativeBlock `json:"expired_receiver_tail_never_delivered_to_client"`
 	}
 	if depth >= 64 || json.Unmarshal(raw, &record) != nil || record.Task == "" || record.Replayable == nil || *record.Replayable {
@@ -220,6 +241,14 @@ func (s *nativeSession) reserveRecoveredActions(raw json.RawMessage, ids map[str
 			return errors.New("source_recovery_record_invalid")
 		}
 		reserve(*receipt.Call)
+	}
+	// Archived web observations are not client actions. Their IDs still
+	// belong to the source and cannot become a new executable call.
+	for _, web := range record.WebTools {
+		if _, duplicate := ids[web.Call.ID]; web.Call.ID == "" || web.Call.ID != web.Result.ID || duplicate {
+			return errors.New("source_recovery_record_invalid")
+		}
+		ids[web.Call.ID] = struct{}{}
 	}
 	for _, message := range record.History {
 		if len(message.Record) != 0 {

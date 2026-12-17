@@ -114,6 +114,33 @@ func nativeWebIncomplete(block NativeBlock) bool {
 var nativePublicSkillTextPath = regexp.MustCompile(`^/mnt/skills/public/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:md|txt)$`)
 
 func nativeWebRecordReason(call, result NativeBlock) string {
+	if webQueryTool(call.Name) {
+		// Both streaming and stored website records can omit tool_origin.
+		// Require a closed, matched text observation. Never transfer an
+		// outstanding approval, a connector session or an executable tool.
+		if !call.WebInternal || !result.WebInternal || call.Type != "server_tool_use" ||
+			call.ID == "" || result.Field("tool_use_id") != call.ID || result.Name != "" && result.Name != call.Name ||
+			nativeWebIncomplete(call) || nativeWebIncomplete(result) || validateNativeToolArguments(&call, nil) != nil {
+			return "web_history_incomplete"
+		}
+		for _, b := range [...]NativeBlock{call, result} {
+			if origin := b.Field("tool_origin"); origin != nil && origin != "first_party" {
+				return "web_tool_state_not_portable"
+			}
+		}
+		if !nativeWebTextResult(result) {
+			return "web_tool_result_not_text"
+		}
+		if call.Name == "list_mcp_resources" || call.Name == "read_resource_link" {
+			// A failed lookup/denial has no resource to move. A successful
+			// one must belong to an explicitly permitted public source.
+			key, _ := call.Field("approval_key").(string)
+			if result.Field("is_error") != true && !allowResourceOnce(call, key) {
+				return "web_tool_state_not_portable"
+			}
+		}
+		return ""
+	}
 	if nativeWebNoopRecord(call, result) || nativeWebPathRejected(call, result) || nativeWebBashWorkdirRejected(call, result) {
 		return ""
 	}

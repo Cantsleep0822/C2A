@@ -339,7 +339,7 @@ func (s *nativeSession) waitForStoppedSnapshot(ctx context.Context, verify func(
 	}
 }
 
-// Only the source snapshot can establish the completed history. The caller's
+// Only the source snapshot can establish the saved history. The caller's
 // transcript supplies media only when it matches a recorded fingerprint.
 func (m *NativeManager) prepareCompletedRecovery(ctx context.Context, s *nativeSession, saved *repository.NativeContinuation, r NativeRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -420,8 +420,15 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 	// Accept a distinct follow-up only for a complete, closed transcript
 	// with actual text after the last matched result. Never extend the turn.
 	toolLimit := stop == "tool_use_limit"
-	if !toolLimit && stop != "end_turn" && stop != "stop_sequence" {
+	// A usage stop closes the upstream generation, even when the last
+	// visible text was only a progress report. A separate user request
+	// can use that history after verification, never replay its receipts.
+	usageLimit := stop == "usage_limit"
+	if !toolLimit && !usageLimit && stop != "end_turn" && stop != "stop_sequence" {
 		return errors.New("source_turn_not_complete")
+	}
+	if usageLimit && (r.Continue || len(r.Results) != 0 || strings.TrimSpace(r.Text) == "" || len(branch) < 2) {
+		return errors.New("source_usage_limit_incomplete")
 	}
 	var history []json.RawMessage
 	seen, pending := map[string]struct{}{}, map[string]NativeBlock{}
@@ -453,14 +460,18 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 		if json.Unmarshal(message.Fields["content"], &blocks) != nil {
 			return errors.New("source_history_incomplete")
 		}
-		if index == len(branch)-1 {
+		last := index == len(branch)-1
+		if last || usageLimit {
 			var truncated bool
 			raw := message.Fields["truncated"]
-			if role != "assistant" || (len(raw) > 0 && (json.Unmarshal(raw, &truncated) != nil || truncated)) {
+			if (last && role != "assistant") || (len(raw) > 0 && (json.Unmarshal(raw, &truncated) != nil || truncated)) {
 				return errors.New("source_history_incomplete")
 			}
 			if toolLimit && (r.Continue || len(r.Results) != 0 || strings.TrimSpace(r.Text) == "" || !closedToolLimit(blocks)) {
 				return errors.New("source_tool_use_limit")
+			}
+			if usageLimit && len(blocks) == 0 {
+				return errors.New("source_history_incomplete")
 			}
 		}
 		if index == 0 && role == "human" && len(blocks) == 1 && nativeRecoveryOpener(blocks[0]) {
@@ -468,6 +479,7 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 			continue
 		}
 		kept := blocks[:0]
+		hasEvidence := false
 		for i := range blocks {
 			block := &blocks[i]
 			switch block.Type {
@@ -476,10 +488,16 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 					// The recovery candidate did not deliver any of these blocks.
 					continue
 				}
+				if block.Type == "text" {
+					if usageLimit && nativeWebIncomplete(*block) {
+						return errors.New("source_history_incomplete")
+					}
+					hasEvidence = hasEvidence || strings.TrimSpace(block.Text) != ""
+				}
 			case "tool_use":
-				web := block.Field("tool_origin") == "first_party"
+				web := checker.snapshotWebTool(*block)
 				pageRead := recoveryBranch && index == 1 && !web && block.Name == nativeQuotaContextTool
-				if role != "assistant" || nativeWebIncomplete(*block) || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || !json.Valid(block.Input) {
+				if role != "assistant" || nativeWebIncomplete(*block) || (!pageRead && !web && !checker.acceptsQuotaContextTool(*block)) || block.ID == "" || validateNativeToolArguments(block, nil) != nil {
 					return errors.New("source_state_not_portable")
 				}
 				if recoveryBranch && !pages.complete() && (!pageRead || len(pending) != 0) {
@@ -488,6 +506,7 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 				if _, duplicate := seen[block.ID]; duplicate {
 					return errors.New("source_history_incomplete")
 				}
+				block.WebInternal = web
 				seen[block.ID], pending[block.ID] = struct{}{}, *block
 				if pageRead || web {
 					// Recovery pages and paired web records have their own evidence fields.
@@ -501,19 +520,26 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 					return errors.New("source_history_incomplete")
 				}
 				delete(pending, id)
-				if call.Name == nativeQuotaContextTool && recoveryBranch && index == 1 && call.Field("tool_origin") != "first_party" {
+				if !call.WebInternal && block.Field("tool_origin") == "first_party" {
+					return errors.New("source_history_incomplete")
+				}
+				if call.Name == nativeQuotaContextTool && recoveryBranch && index == 1 && !call.WebInternal {
 					if err := pages.keep(ctx, call, *block, media); err != nil {
 						return err
 					}
 					continue
 				}
-				if call.Field("tool_origin") == "first_party" {
-					call.Type, call.WebInternal = "server_tool_use", true
+				hasEvidence = true
+				if call.WebInternal {
+					call.Type = "server_tool_use"
 					block.WebInternal = true
 					webHistory.keep(call)
 					webHistory.keep(*block)
 					webCalls[id] = true
 					continue
+				}
+				if usageLimit && (nativeClientToolTimedOut(call, *block) || len(block.Extra["content"]) == 0) {
+					return errors.New("source_history_incomplete")
 				}
 				if err := media.result(ctx, block); err != nil {
 					return err
@@ -522,6 +548,9 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 				return errors.New("source_media_not_portable")
 			}
 			kept = append(kept, *block)
+		}
+		if len(pending) != 0 {
+			return errors.New("source_history_incomplete")
 		}
 		if recoveryBranch && index == 1 {
 			if !pages.complete() {
@@ -544,7 +573,14 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 			total += len(prior)
 			history = append(history, prior)
 		}
-		raw, err := json.Marshal(map[string]any{"role": role, "content": kept})
+		entry := map[string]any{"role": role, "content": kept}
+		if last && usageLimit {
+			if !hasEvidence {
+				return errors.New("source_usage_limit_incomplete")
+			}
+			entry["stop_reason"] = stop
+		}
+		raw, err := json.Marshal(entry)
 		if err != nil {
 			return errors.New("source_history_incomplete")
 		}
@@ -554,7 +590,7 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 		}
 		history = append(history, raw)
 	}
-	if len(pending) > 0 || actions.unavailable || (recoveryBranch && !pages.complete()) {
+	if actions.unavailable || (recoveryBranch && !pages.complete()) {
 		return errors.New("source_history_incomplete")
 	}
 	checker.webHistory, checker.webCalls = webHistory, webCalls
@@ -569,7 +605,30 @@ func (m *NativeManager) prepareRecoveryHistory(ctx context.Context, s *nativeSes
 		s.contextToolIDs = map[string]struct{}{}
 	}
 	maps.Copy(s.contextToolIDs, seen)
+	if usageLimit {
+		r.Observe.record(NativeObservation{Stage: "source_usage_limit_verified"})
+	}
 	return nil
+}
+
+// Mirror live routing for unmarked website lookups. An exact client or
+// managed registration wins. The result must still match this call's ID
+// and pass the web history checks before any evidence can be transferred.
+func (s *nativeSession) snapshotWebTool(b NativeBlock) bool {
+	if origin := b.Field("tool_origin"); origin != nil {
+		return origin == "first_party"
+	}
+	if !webQueryTool(b.Name) || s.managed[b.Name] != nil {
+		return false
+	}
+	for _, tool := range s.tools {
+		if tool["name"] == b.Name {
+			return false
+		}
+	}
+	// A versioned regex/BM25 declaration aliases tool_search, but the
+	// website can also consult its own distinct integration catalog.
+	return b.Name == "tool_search" && b.Field("integration_name") == "Tool Search" || !ServerToolName(s.tools, b.Name)
 }
 
 func closedToolLimit(blocks []NativeBlock) bool {

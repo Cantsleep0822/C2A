@@ -116,24 +116,52 @@ func (b *claudeNativeBackend) enableExtendedThinking(ctx context.Context) error 
 	return b.client.enableExtendedThinking(ctx)
 }
 
-func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID string) (string, json.RawMessage) {
+type nativeSavedStop struct {
+	reason       string
+	messageLimit json.RawMessage
+	pending      bool
+}
+
+func (b *claudeNativeBackend) savedStopReason(ctx context.Context, assistantID string) nativeSavedStop {
 	var snapshot struct {
+		ID           string          `json:"uuid"`
+		Leaf         string          `json:"current_leaf_message_uuid"`
 		MessageLimit json.RawMessage `json:"message_limit"`
 		Messages     []struct {
 			ID         string `json:"uuid"`
+			Parent     string `json:"parent_message_uuid"`
 			Sender     string `json:"sender"`
 			StopReason string `json:"stop_reason"`
 		} `json:"chat_messages"`
 	}
 	if err := b.client.fetchConversation(ctx, b.baseURL, b.conversation, &snapshot); err != nil {
-		return "", nil
+		var failure *NativeError
+		// Do not poll on authentication failures, 429s or malformed data.
+		return nativeSavedStop{pending: errors.As(err, &failure) && failure.Code == "upstream_connection_error"}
 	}
+	if snapshot.ID != b.conversation || assistantID == "" || snapshot.Messages == nil {
+		return nativeSavedStop{}
+	}
+	var stop string
+	found := false
 	for _, message := range snapshot.Messages {
-		if message.ID == assistantID && message.Sender == "assistant" {
-			return message.StopReason, snapshot.MessageLimit
+		if message.Parent == assistantID {
+			return nativeSavedStop{}
+		}
+		if message.ID == assistantID {
+			if found || message.Sender != "assistant" {
+				return nativeSavedStop{}
+			}
+			found, stop = true, message.StopReason
 		}
 	}
-	return "", nil
+	if !found {
+		return nativeSavedStop{pending: true}
+	}
+	if snapshot.Leaf != "" && snapshot.Leaf != assistantID {
+		return nativeSavedStop{}
+	}
+	return nativeSavedStop{reason: stop, messageLimit: snapshot.MessageLimit, pending: stop == ""}
 }
 
 func (b *claudeNativeBackend) omittedNativeTools() []string { return b.omittedTools }

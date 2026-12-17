@@ -268,6 +268,9 @@ func nativeStopError(reason string) *NativeError {
 }
 
 func (e nativeWireEvent) stopReason() string {
+	if e.StopReason == "usage_limit" {
+		return e.StopReason
+	}
 	if reason, _ := e.Delta["stop_reason"].(string); reason != "" {
 		return reason
 	}
