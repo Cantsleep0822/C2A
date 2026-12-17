@@ -744,7 +744,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if s.restored && ((s.completed.HasTools && !toolsProvided) || (s.completed.HasSystem && !systemProvided)) {
 		return out, nativeError(400, "native_resume_configuration_required", "Resend the tools and system instructions when reopening this retained conversation")
 	}
-	if inFlight && toolsProvided {
+	if (inFlight || r.Continue) && toolsProvided {
 		if !compatibleNativeTools(s.tools, r.Tools) {
 			return out, nativeError(409, "native_session_mismatch", "Cannot remove or change an active tool schema while the upstream completion is waiting; return results with the existing tools, then change tools on the next user turn")
 		}
@@ -1291,8 +1291,12 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	if annotated, ok := s.backend.(interface{ omittedNativeTools() []string }); ok {
 		out.OmittedTools = append(out.OmittedTools, annotated.omittedNativeTools()...)
 	}
+	if web, ok := s.backend.(*claudeNativeBackend); ok {
+		out.WebSearchLimits = web.search != nil
+	}
 	if emit != nil {
-		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(), OmittedTools: out.OmittedTools, ContinuationMode: out.ContinuationMode})
+		emit(NativeEvent{Type: "ready", SessionID: s.id, Account: s.account, ConversationID: s.conversationID(),
+			OmittedTools: out.OmittedTools, WebSearchLimits: out.WebSearchLimits, ContinuationMode: out.ContinuationMode})
 	}
 	readingTurn = true
 	return m.readTurn(ctx, s, out, emit, len(r.Results) > 0, r.Observe)
@@ -1445,6 +1449,10 @@ func (out NativeTurn) rejectTool(block NativeBlock, err error) (NativeTurn, erro
 
 func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial NativeTurn, emit func(NativeEvent), afterToolResult bool, observe NativeObserver) (out NativeTurn, err error) {
 	out = initial
+	var search *webSearchPolicy
+	if backend, ok := s.backend.(*claudeNativeBackend); ok {
+		search = backend.search
+	}
 	indexes := map[int]int{}
 	partial := map[int]*nativeBlockDeltas{}
 	defer func() {
@@ -1557,16 +1565,19 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				}
 				delete(s.closedBlocks, e.Index)
 				b := e.ContentBlock
+				if search != nil && search.domains != nil && b.Type == "text" {
+					if err := search.checkCitations(b.Extra["citations"]); err != nil {
+						return out, err
+					}
+				}
 				if b.Type == "tool_result" || ServerResultType(b.Type) {
-					id, _ := b.Field("tool_use_id").(string)
-					serverName := s.serverCalls[id]
-					b.WebInternal = s.webCalls[id] || serverName == "" && b.Field("tool_origin") == "first_party"
-					if b.Type == "tool_result" && !b.WebInternal && (serverName == "" || s.managed[serverName] != nil) {
+					skip, err := s.bindHostedResult(&b, search)
+					if err != nil {
+						return out, err
+					}
+					if skip {
 						skipped[e.Index] = true
 						continue
-					}
-					if b.Type == "tool_result" {
-						b.InternalName = serverName
 					}
 				}
 				if b.Type != "text" && b.Type != "thinking" && b.Type != "redacted_thinking" && b.Type != "tool_use" && b.Type != "server_tool_use" && b.Type != "tool_result" && !ServerResultType(b.Type) {
@@ -1612,10 +1623,11 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 							break
 						}
 					}
-					firstParty := b.Field("tool_origin") == "first_party"
+					origin := b.Field("tool_origin")
+					firstParty := origin == "first_party"
 					if (!client || firstParty || b.Type == "server_tool_use") && ServerToolName(s.tools, b.Name) {
 						b.Type = "server_tool_use"
-					} else if firstParty || !known && webInternalTool(b.Name) {
+					} else if firstParty || origin == nil && (!known || b.Type == "server_tool_use") && hostedWebTool(b) {
 						b.Type, b.WebInternal = "server_tool_use", true
 						if s.webCalls == nil {
 							s.webCalls = map[string]bool{}
@@ -1626,6 +1638,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					// Explicit server events are authoritative; the web backend can
 					// enable nested tools (e.g. code execution during web filtering).
 					if b.Type == "server_tool_use" {
+						if search != nil && b.Name == "web_search" {
+							if search.maxUses > 0 && search.used >= search.maxUses {
+								return out.rejectTool(b, &NativeError{Status: 422, Code: "max_uses_exceeded", NoRetry: true,
+									Message: "The hosted browser exceeded web_search max_uses for this turn. The gateway stopped delivery"})
+							}
+							search.used++
+						}
 						known = true
 						s.serverCalls[b.ID] = b.Name
 						if s.serverPending == nil {
@@ -1697,6 +1716,13 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("delta without content block")
 				}
 				b := &out.Blocks[i]
+				if search != nil && search.domains != nil && e.Delta["type"] == "citations_delta" {
+					citation, _ := e.Delta["citation"].(map[string]any)
+					kind, _ := citation["type"].(string)
+					if source, _ := citation["url"].(string); !search.acceptsCitation(kind, source) {
+						return out, searchScopeError()
+					}
+				}
 				delta, err := applyNativeDelta(b, e.Delta, partial[i])
 				if err != nil {
 					return out, err

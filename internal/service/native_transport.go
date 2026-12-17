@@ -33,6 +33,7 @@ type claudeNativeBackend struct {
 	conversation     string
 	deleteChat       bool
 	toolSettings     map[string]any
+	search           *webSearchPolicy
 	completionID     string
 	omittedTools     []string
 	webGeneration    repository.NativeWebGeneration
@@ -48,7 +49,7 @@ const (
 	nativeInstructionsEnd   = "\n</api_instructions>\n\n"
 )
 
-func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNote bool, searchMode string) string {
+func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNote bool, plan webToolPlan) string {
 	if r.Continue {
 		return r.Text
 	}
@@ -80,8 +81,11 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 	if addToolNote {
 		instructions = append(instructions, "Use client tools for local files and commands. The web sandbox is separate.")
 	}
-	if searchMode != "" {
-		instructions = append(instructions, "Prefer web_search mode="+searchMode+" this turn.")
+	if plan.searchMode != "" {
+		instructions = append(instructions, "Prefer web_search mode="+plan.searchMode+" this turn.")
+	}
+	if plan.search != nil && plan.search.queryHint != "" {
+		instructions = append(instructions, plan.search.queryHint)
 	}
 	if len(instructions) == 0 {
 		return r.Text
@@ -219,7 +223,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	// Keep system instructions in conversation history. The web style can be
 	// ignored by upstream defaults, so duplicating the same input there adds no
 	// guarantee. Reintroduce system instructions only when their value changes.
-	prompt := b.completionPrompt(r, first, addToolNote, plan.searchMode)
+	prompt := b.completionPrompt(r, first, addToolNote, plan)
 	model, effort, toolCount := CanonicalModel(r.Model), r.Thinking.UpstreamEffort(), len(plan.tools)
 	payload := map[string]any{
 		"prompt": prompt, "model": model,
@@ -244,6 +248,10 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		}
 	}
 	if err == nil && body != nil {
+		if r.Continue && b.search != nil && plan.search != nil {
+			plan.search.used = b.search.used
+		}
+		b.search = plan.search
 		if !r.Continue {
 			noteSent := hadToolNote || addToolNote
 			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent {

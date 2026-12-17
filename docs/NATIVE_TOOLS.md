@@ -2,14 +2,14 @@
 
 自 `v1.4.11` 起，已结束的回合直接核验原会话记录，移除跨账号分叉和待决工具复制。已确认的回执保留为历史证据。未确认的回执不重发，未验证的图片不替换。Chat 在恢复记录读完后可传递公开摘要，工具参数仍完整校验。详见 [Ultracode 复核](ULTRACODE_1411.md)。
 
-版本 `v1.3.15-native.17`，含 2026-12-01 ultracode 本地补修。复现依据来自线上网关、镜像历史、Claude Code/Codex 本机日志和 Render 实测。部署及验证范围见 [ultracode 调查记录](FIXES_2026-12-01_ULTRACODE.md)。Claude.ai 账号及网页接口决定服务端工具的实际可用范围。
+本文更新至 `V1.5.1`。复现依据来自线上网关、镜像历史和 Claude Code/Codex 本机日志。早期验证范围见 [ultracode 调查记录](FIXES_2026-12-01_ULTRACODE.md)。Claude.ai 账号及网页接口决定服务端工具的实际可用范围。
 
 ## 支持清单
 
 | 工具 | 当前实现 | 执行位置与限制 |
 | --- | --- | --- |
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
-| 网页内部 `tool_search`、`Artifact` | 网关按工具原生来源和调用 ID 跟踪，网页调用与结果留在上游及诊断日志 | 显式 `tool_origin=first_party` 标记的网页工具不会交给本地执行。旧流省略标记时，按客户端注册的精确名称匹配，其余已知内置工具由网页处理 |
+| 网页内部 `tool_search`、`Artifact`、`list_mcp_resources`、`read_resource_link` | 网页调用和结果按原 ID 关联，留在上游及诊断日志 | 显式 `tool_origin=first_party` 优先。旧流省略来源时优先匹配已注册的精确客户端名称。工具搜索的结果不会注册新的本地执行器 |
 | `tool_search_tool_regex[_YYYYMMDD]` / `tool_search_tool_bm25[_YYYYMMDD]` | 分别接受 `tool_search_tool_regex`、`tool_search_tool_bm25`，兼容旧名称 `tool_search` | 延迟加载和服务端结果保持关联，执行权限由 Claude.ai 决定 |
 | `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | Claude.ai 决定每次调用的模式。程序化参数留在原描述符中 |
 | `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
@@ -26,7 +26,15 @@
 | Grammar/Lark/正则约束 | 识别 Codex 的两种 `apply_patch` Lark 文法，以及 RE2 兼容正则 | 网关校验结果，其他 Lark 文法返回参数错误 |
 | OpenAI `file_search`、`vector_store_ids` | 明确拒绝 | 需要独立检索后端；可接入提供检索功能的 MCP 服务 |
 
-`max_uses`、域名限制和引用等参数随工具描述符转发。动态过滤使用的 `allowed_callers` 保留。显式直接调用转换为网页 `web_search_v0` 时使用该版本的调用方式。工具版本和参数的执行由网页上游决定。
+## 直接搜索的限制
+
+Claude Code 的本地 `WebSearch` 会向网关另发一条 `web_search_20250305` 请求。2026 年 12 月 17 日的同模型对照中，网页 `web_search_v0` 声明只带类型和名称时返回 200，单独加 `max_uses` 或 `allowed_domains` 都返回 400。网关在发送前拆分 API 控制项，保留原来的工具定义用于会话校验。动态过滤和程序化调用仍保留原声明。
+
+- `max_uses` 必须是正整数。网关按网页返回的搜索调用计数，包括失败的尝试。工具回执和 `pause_turn` 续接沿用同一份计数，新用户轮次重新计数。到达上限后再出现搜索调用时，网关停止交付并报告 `max_uses_exceeded`。
+- `allowed_domains` 和 `blocked_domains` 只能选一项。使用 ASCII 域名，可带路径前缀及路径中的 `*`，例如 `code.claude.com/docs`。域名包含其子域名。网关仅为显式筛选的搜索加入本轮 `site:` 或 `-site:` 条件，在交付前核验结构化来源和网页引用。出现越界或无法核验的来源时停止交付并报告 `native_web_search_scope`。
+- 响应头 `X-Native-Web-Search-Limits: gateway` 和后台调用详情标识网关校验。网页端自行执行搜索，网关收到事件时上游可能已经访问站点并消耗额度。此机制无法提供网络隔离、计费硬上限或对自由文本中所有链接的过滤。需要上游强制限制时请使用支持该控制项的服务。官方定义见 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) 和 [Server tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools)。
+
+网页端与 Claude Code 的 MCP 服务列表相互独立。网页资源工具找不到本地服务器时，上游自行处理错误，网关继续读取原流。只有客户端声明的同名工具才可交给本地执行，网页资源请求不会改写为 `ListMcpResourcesTool`。Claude Code 返回的目录枚举未启用提示会原样回传。
 
 ## 工具选择与会话
 
@@ -85,7 +93,7 @@ v1.4.15 只对已识别的 Claude Code 回执检查独立附加块。完整匹�
 
 服务端调用不应要求客户端提交结果。网关会等待同一上游连接上的结果和最终回答。若上游返回 `pause_turn`，将返回的 assistant 内容追加到历史，并携带 `X-Native-Session-ID` 再请求；网关只允许真实暂停中的会话如此续接。上游返回的容器 ID 可以随同会话回传，不能跨会话使用。
 
-Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。Responses 的搜索、打开网页、代码执行和 MCP 活动在对应的 output item 上提供 `native_content`。Chat Completions 通过 `native_content` 提供原始服务端活动和引用块，普通文字与客户端调用通过标准字段返回。
+Anthropic Messages 保留服务端内容块、引用、结果错误和文件标识。Claude.ai 浏览工具的 `tool_result` 会按原调用 ID 映射为 Messages 的 `web_search_tool_result` 或 `web_fetch_tool_result`。网页只返回来源元数据时，抓取结果使用 `native_content` 携带该元数据。上游未报告 `usage.server_tool_use` 时，按本次公开响应实际包含的搜索和抓取调用计数。Responses 的搜索、打开网页、代码执行和 MCP 活动在对应的 output item 上提供 `native_content`。Chat Completions 通过 `native_content` 提供原始服务端活动和引用块，普通文字与客户端调用通过标准字段返回。
 
 网页文件引用会保留，但没有实现官方 Files API 的上传、下载和跨容器文件管理。若上游没有返回容器 ID，OpenAI 兼容输出会标记 `native_container_unavailable`，不会生成假容器 ID。
 

@@ -352,9 +352,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 				}
 				if !c.Writer.Written() {
 					c.Header("X-Native-Session-ID", e.SessionID)
-					if len(e.OmittedTools) > 0 {
-						c.Header("X-Native-Tools-Omitted", strings.Join(e.OmittedTools, ", "))
-					}
+					nativeToolHeaders(c, e.OmittedTools, e.WebSearchLimits)
 				}
 				return
 			}
@@ -439,9 +437,7 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 	}
 	if wire == nil && outputSchema == nil && out.SessionID != "" {
 		c.Header("X-Native-Session-ID", out.SessionID)
-		if len(out.OmittedTools) > 0 {
-			c.Header("X-Native-Tools-Omitted", strings.Join(out.OmittedTools, ", "))
-		}
+		nativeToolHeaders(c, out.OmittedTools, out.WebSearchLimits)
 	}
 	if out.ContinuationMode != "" && !c.Writer.Written() {
 		c.Header("X-Native-Continuation-Mode", out.ContinuationMode)
@@ -536,6 +532,15 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 var nativeHeartbeatInterval = 10 * time.Second
 
 const nativeStreamWriteTimeout = 10 * time.Second
+
+func nativeToolHeaders(c *gin.Context, omitted []string, searchLimits bool) {
+	if len(omitted) > 0 {
+		c.Header("X-Native-Tools-Omitted", strings.Join(omitted, ", "))
+	}
+	if searchLimits {
+		c.Header("X-Native-Web-Search-Limits", "gateway")
+	}
+}
 
 func cancelledNativeStream() *service.NativeError {
 	return &service.NativeError{Status: 499, Code: "request_cancelled", Message: "Client disconnected while receiving the native stream"}
@@ -637,6 +642,12 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 		}
 	}
 	diagnostics.RequestKind = nativeRequestKind(r.System)
+	if diagnostics.RequestKind == "claude_code_turn" && len(r.Tools) == 1 && len(r.Results) == 0 {
+		typ, _ := r.Tools[0]["type"].(string)
+		if family, server := service.BuiltinToolKind(typ); server && family == "web_search" {
+			diagnostics.RequestKind = "claude_code_web_search"
+		}
+	}
 	if diagnostics.RequestKind == "permission_check" {
 		diagnostics.ReviewSubject = nativeReviewSubject(r.Text)
 		diagnostics.ReviewDefaultEffort = r.Thinking.EffortField == "" && !r.Thinking.Explicit && r.Thinking.Effort == "high"
@@ -665,6 +676,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 	diagnostics.BufferedOutput = stream && (diagnostics.BufferedToolOutput || out.ContinuationMode == service.NativeQuotaContextMode || out.ContinuationMode == service.NativeWebToolResumeMode ||
 		c.Writer.Header().Get("X-Structured-Output") == "validated-tool")
 	diagnostics.ReportedUsage = reportedNativeUsage(out.Usage)
+	diagnostics.WebSearchLimits = out.WebSearchLimits
 	if err == nil && out.StopReason == "tool_use" && out.TerminalTool != "" {
 		diagnostics.TerminalTool = out.TerminalTool
 		diagnostics.TerminalWaitMs = service.NativeTerminalToolWait.Milliseconds()
@@ -743,10 +755,12 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 			blocks = append(blocks, notice)
 		}
 		for _, block := range out.Blocks {
-			if block.Type == "tool_use" || block.ToolBlocked {
+			if block.Type == "tool_use" || block.ToolBlocked || block.WebInternal && block.Type == "server_tool_use" {
 				delivery := "observed"
 				if block.ToolBlocked {
 					delivery = "blocked"
+				} else if block.WebInternal {
+					delivery = "web_internal"
 				} else if c.GetBool("native_response_transferred") {
 					delivery = "transferred"
 				} else if err == nil && out.StopReason == "tool_use" {
@@ -781,16 +795,9 @@ func nativeObject(endpoint, model string, out service.NativeTurn, u repository.T
 	if id == "" {
 		id = shortID()
 	}
-	usage := gin.H{"input_tokens": u.InputTokens, "output_tokens": u.OutputTokens + u.ThinkingTokens}
 	switch endpoint {
 	case "messages":
-		// Keep server tool counters supplied by upstream; text token estimates
-		// remain labelled as estimates unless a complete usage contract exists.
-		for key, value := range out.Usage {
-			if key != "input_tokens" && key != "output_tokens" {
-				usage[key] = value
-			}
-		}
+		usage := nativeMessageUsage(out, u)
 		obj := gin.H{"id": "msg_" + id, "type": "message", "role": "assistant", "model": model, "content": anthropicNativeContent(out.Blocks), "stop_reason": out.StopReason, "stop_sequence": out.StopSequence, "usage": usage}
 		for key, value := range out.Metadata {
 			obj[key] = value
@@ -1101,12 +1108,7 @@ func (n *nativeOutput) completeText(b service.NativeBlock) {
 
 func (n *nativeOutput) finish(out service.NativeTurn, u repository.TextUsage, includeUsage bool) {
 	if n.message != nil {
-		usage := gin.H{"input_tokens": u.InputTokens, "output_tokens": u.OutputTokens + u.ThinkingTokens}
-		for key, value := range out.Usage {
-			if key != "input_tokens" && key != "output_tokens" {
-				usage[key] = value
-			}
-		}
+		usage := nativeMessageUsage(out, u)
 		delta := gin.H{"stop_reason": out.StopReason, "stop_sequence": out.StopSequence}
 		for key, value := range out.Metadata {
 			delta[key] = value

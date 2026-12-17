@@ -42,6 +42,11 @@ func nativeTools(input []map[string]any) ([]map[string]any, service.NativeTextFo
 			return nil, nil, fmt.Errorf("strict schema enforcement is not available in the web transport")
 		}
 		if family, _ := service.BuiltinToolKind(typ); family != "" {
+			if family == "web_search" {
+				if err := service.ValidateWebSearchOptions(tool); err != nil {
+					return nil, nil, err
+				}
+			}
 			name, _ := tool["name"].(string)
 			if i, exists := names[name]; exists {
 				if family == "code_execution" && equivalentCodeExecution(out[i], tool) {

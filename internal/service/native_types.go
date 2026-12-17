@@ -143,8 +143,12 @@ func (b *NativeBlock) Set(key string, value any) {
 }
 
 func (b NativeBlock) Field(key string) any {
+	raw := b.Extra[key]
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
 	var value any
-	_ = json.Unmarshal(b.Extra[key], &value)
+	_ = json.Unmarshal(raw, &value)
 	return value
 }
 
@@ -164,6 +168,7 @@ type NativeEvent struct {
 	Handoff             NativeHandoffProgress
 	WaitForVerification bool
 	Previewed           bool
+	WebSearchLimits     bool
 }
 
 type NativeHandoffProgress struct {
@@ -227,6 +232,7 @@ type NativeTurn struct {
 	Metadata                  map[string]json.RawMessage
 	Usage                     map[string]json.RawMessage
 	OmittedTools              []string
+	WebSearchLimits           bool
 	managedToolRan            bool
 	toolResultAccepted        bool
 	generationStarted         bool

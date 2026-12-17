@@ -49,15 +49,26 @@ func validateNativeToolArguments(block *NativeBlock, freeform NativeTextFormats)
 // presentation/transport changes and apply them at the next completion boundary.
 // The current stream continues to validate and dispatch against its original set.
 func compatibleNativeTools(active, requested []map[string]any) bool {
-	byName := make(map[string]map[string]any, len(requested))
-	for _, tool := range requested {
-		name, _ := tool["name"].(string)
-		byName[name] = tool
+	if len(active) > len(requested) {
+		return false
 	}
-	for _, tool := range active {
+	// Clients normally resend the same list in order. Index by name only
+	// when discovery actually inserted or reordered a tool.
+	var byName map[string]map[string]any
+	for i, tool := range active {
 		name, _ := tool["name"].(string)
-		next, exists := byName[name]
-		if !exists || !EqualToolJSON(nativeToolContract(tool), nativeToolContract(next)) {
+		next := requested[i]
+		if next["name"] != name {
+			if byName == nil {
+				byName = make(map[string]map[string]any, len(requested))
+				for _, candidate := range requested {
+					key, _ := candidate["name"].(string)
+					byName[key] = candidate
+				}
+			}
+			next = byName[name]
+		}
+		if next == nil || !sameNativeToolContract(tool, next) {
 			return false
 		}
 	}
@@ -195,26 +206,49 @@ func lastToolExponentDigit(exp string) (int, string) {
 	return digit, exp[:last]
 }
 
-func nativeToolContract(tool map[string]any) map[string]any {
-	out := make(map[string]any, len(tool))
-	for key, value := range tool {
+// Ignore presentation hints at the descriptor boundary only. A schema
+// property named "description" or "cache_control" is still contractual.
+func sameNativeToolContract(active, next map[string]any) bool {
+	remaining := len(next)
+	for key, value := range active {
 		switch key {
 		case "cache_control", "eager_input_streaming", "description":
 			continue
-		case "custom":
-			if nested, ok := value.(map[string]any); ok {
-				value = nativeToolContract(nested)
+		}
+		other, ok := next[key]
+		if !ok {
+			return false
+		}
+		remaining--
+		if key == "custom" {
+			a, aOK := value.(map[string]any)
+			b, bOK := other.(map[string]any)
+			if aOK && bOK {
+				if !sameNativeToolContract(a, b) {
+					return false
+				}
+				continue
 			}
 		}
-		out[key] = value
+		if !EqualToolJSON(value, other) {
+			return false
+		}
 	}
-	return out
+	for _, key := range [...]string{"cache_control", "eager_input_streaming", "description"} {
+		if _, present := next[key]; present {
+			remaining--
+		}
+	}
+	return remaining == 0
 }
 
 // BuiltinToolKind recognises versioned native tool descriptors. Versions are
 // passed through; recognition does not assert that a given web account supports
 // the version. Unsupported upstream capabilities remain explicit errors.
 func BuiltinToolKind(typ string) (name string, server bool) {
+	if typ == "" {
+		return "", false // Ordinary client schemas dominate CLI tool lists.
+	}
 	if typ == "tool_search_tool_regex" || typ == "tool_search_tool_bm25" {
 		return typ, true
 	}
@@ -269,6 +303,38 @@ func ServerResultType(typ string) bool {
 	return strings.HasSuffix(typ, "_tool_result") && typ != "tool_result"
 }
 
+// Match by the ID recorded on the tool start, never by a result's display
+// name. Client and managed receipt echoes have already been delivered.
+func (s *nativeSession) bindHostedResult(b *NativeBlock, search *webSearchPolicy) (skip bool, err error) {
+	id, _ := b.Field("tool_use_id").(string)
+	name := s.serverCalls[id]
+	b.WebInternal = s.webCalls[id] || name == "" && b.Field("tool_origin") == "first_party"
+	if b.Type == "tool_result" && !b.WebInternal && (name == "" || s.managed[name] != nil) {
+		return true, nil
+	}
+	browser := name == "web_search" || name == "web_fetch"
+	if (b.Type == "web_search_tool_result" || b.Type == "web_fetch_tool_result") && (!browser || b.Type != name+"_tool_result") {
+		return false, nativeProtocolError("browser result without a matching server call")
+	}
+	if name != "" && (b.WebInternal || browser) {
+		if !s.serverPending[id] || b.Name != "" && b.Name != name {
+			return false, nativeProtocolError("duplicate or mismatched hosted tool result")
+		}
+		// Keep the entry until block_stop so an interrupted result still
+		// prevents completion. A second start cannot claim the same ID.
+		s.serverPending[id] = false
+	}
+	if search != nil && search.domains != nil && (name == "web_search" || name == "web_fetch" && !search.separateFetch) && b.Field("is_error") != true {
+		if err := search.checkSources(b.Extra["content"]); err != nil {
+			return false, err
+		}
+	}
+	if b.Type == "tool_result" {
+		b.InternalName = name
+	}
+	return false, nil
+}
+
 // Claude.ai may include its own sandbox tools even when a completion supplies
 // client schemas. These run upstream and must never be handed to a local tool
 // executor. Exact registered client names take precedence when the upstream
@@ -276,8 +342,28 @@ func ServerResultType(typ string) bool {
 func webInternalTool(name string) bool {
 	switch name {
 	case "bash_tool", "view", "create_file", "str_replace", "present_files",
-		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "tool_search":
+		"Artifact", "artifacts", "repl", "web_search", "web_fetch", "tool_search",
+		"list_mcp_resources", "read_resource_link":
 		return true
+	}
+	return false
+}
+
+// Some hosted connectors omit tool_origin on the SSE stream. Only consult
+// web approval metadata for unregistered calls. A display label or names
+// returned by tool_search never authorize a client or managed executor.
+func hostedWebTool(b NativeBlock) bool {
+	if webInternalTool(b.Name) {
+		return true
+	}
+	if b.Field("approval_key") != b.Name {
+		return false
+	}
+	options, _ := b.Field("approval_options").([]any)
+	for _, option := range options {
+		if option == "once" {
+			return true
+		}
 	}
 	return false
 }

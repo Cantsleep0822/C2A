@@ -53,12 +53,32 @@ func translateWebToolResult(obj gin.H, b service.NativeBlock) {
 		return
 	}
 	obj["type"] = name + "_tool_result"
-	items, ok := b.Field("content").([]any)
-	if !ok {
+	// These are web envelope fields. Public Messages results refer to the
+	// server call by tool_use_id and encode errors in the content object.
+	delete(obj, "name")
+	delete(obj, "is_error")
+	for _, key := range [...]string{"meta", "structured_content"} {
+		if string(b.Extra[key]) == "null" {
+			delete(obj, key)
+		}
+	}
+	content := b.Field("content")
+	if b.Field("is_error") == true {
+		code, _ := b.Field("error_code").(string)
+		if detail, ok := content.(map[string]any); ok {
+			if nested, ok := detail["error_code"].(string); ok {
+				code = nested
+			}
+		}
+		if code == "" {
+			code = "unavailable"
+		}
+		delete(obj, "error_code")
+		obj["content"] = gin.H{"type": name + "_tool_result_error", "error_code": code, "native_content": content}
 		return
 	}
-	if b.Field("is_error") == true {
-		obj["content"] = gin.H{"type": name + "_tool_result_error", "native_content": items}
+	items, ok := content.([]any)
+	if !ok {
 		return
 	}
 	if name == "web_fetch" {

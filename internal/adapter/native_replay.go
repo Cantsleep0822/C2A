@@ -36,6 +36,7 @@ func serveNativeReplay(c *gin.Context, raw json.RawMessage, endpoint, model stri
 		c.Header("X-Native-Response-Replayed", "true")
 		c.Header("X-Tool-Protocol", "native-web")
 		c.Header("X-Usage-Source", "estimated")
+		nativeToolHeaders(c, out.OmittedTools, out.WebSearchLimits)
 		usage = nativeUsage(service.NativeRequest{}, out, nil)
 		if prior.fallbackDelivery {
 			usage = prior.replayUsage

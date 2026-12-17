@@ -1402,6 +1402,7 @@ const handoffStageTitles = {
 
 const logRequestKinds = {
   claude_code_turn: "Claude Code 主调用",
+  claude_code_web_search: "Claude Code 网页搜索",
   permission_check: "Auto Mode 权限审查",
   session_title: "会话标题",
   workflow_agent: "Workflow 子代理",
@@ -1730,7 +1731,7 @@ function logNativeDetails(log) {
     ["cache_read_input_tokens", "缓存读取"], ["cache_creation_input_tokens", "缓存写入"],
   ].filter(([key]) => usage[key] != null).map(([key, label]) => `${label} ${logNumbers.format(usage[key])}`) : [];
   return `
-    ${logRequestKinds[d.request_kind] ? logMeta("请求用途", logRequestKinds[d.request_kind], "按客户端指令特征识别") : ""}
+    ${logRequestKinds[d.request_kind] ? logMeta("请求用途", logRequestKinds[d.request_kind], d.request_kind === "claude_code_web_search" ? "仅声明了服务端网页搜索工具" : "按客户端指令特征识别") : ""}
     ${subject ? logMeta("审查对象", subject, subject === reviewLabels.subagent_hand_back
       ? "交接审查与子代理提交结果单独计数。请核对接收方是否收到结果。"
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
@@ -1742,7 +1743,8 @@ function logNativeDetails(log) {
     ${toolTimingDetails(log)}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
     ${log.stop_reason === "tool_use_limit" ? logMeta("工具次数上限", "当前生成已结束", "已保留上游返回的正文，工作流是否完成请核对终止型工具") : ""}
-    ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "在上游执行，不是客户端工具调用") : ""}
+    ${d.web_search_limits ? logMeta("网页搜索限制", "网关校验", "按请求核对搜索次数或来源。网页端可能已经发出查询，不能保证访问或计费上限。") : ""}
+    ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "由上游处理，未交给客户端执行") : ""}
     ${log.original_request_id && log.cause_code === "request_cancelled" ? logMeta("重复请求", "原连接中断，交付情况不确定", "本次未重新执行。请核对原请求编号及本地工具结果。") : d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复记录正文", `${logNumbers.format(d.recovery_bytes)} 字节`, `${taskKind} · 含图片引用，不含图片数据`) : ""}
@@ -2151,12 +2153,13 @@ function renderLogResponse(log) {
     if (Array.isArray(blocks) && blocks.every((b) => b && typeof b.type === "string")) {
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text || "").join("\n\n");
       const calls = blocks.filter((b) => ["tool_use", "server_tool_use", "mcp_tool_use"].includes(b.type));
-      const deliveryTitles = { returned: "已返回客户端", transferred: "交由非流式回退交付", blocked: "网关已拦截", observed: "上游提出，交付未确认" };
+      const deliveryTitles = { returned: "已返回客户端", transferred: "交由非流式回退交付", blocked: "网关已拦截", observed: "上游提出，交付未确认", web_internal: "网页内部工具" };
+      const failed = new Set(blocks.filter((b) => b.tool_use_id && (b.is_error || b.content?.error_code)).map((b) => b.tool_use_id));
       const callViews = calls.map((b) => {
         const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
         const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;
-        const title = b.type === "tool_use" || delivery === "blocked" ? deliveryTitles[delivery] : "服务端工具调用";
-        return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
+        const title = b.type === "tool_use" || delivery === "blocked" || delivery === "web_internal" ? deliveryTitles[delivery] : "服务端工具调用";
+        return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}${failed.has(b.id) ? " · 工具返回错误" : ""}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
       }).join("");
       const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;
       const compatibility = Array.isArray(omitted) && omitted.length

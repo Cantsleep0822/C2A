@@ -16,8 +16,12 @@ type WebToolOverride struct {
 }
 
 func overriddenServerName(family, name string) bool {
+	raw := os.Getenv("CLAUDE_WEB_TOOL_OVERRIDES")
+	if raw == "" {
+		return false
+	}
 	var overrides map[string]WebToolOverride
-	if json.Unmarshal([]byte(os.Getenv("CLAUDE_WEB_TOOL_OVERRIDES")), &overrides) != nil {
+	if json.Unmarshal([]byte(raw), &overrides) != nil {
 		return false
 	}
 	for _, candidate := range overrides[family].ServerNames {
@@ -32,6 +36,7 @@ type webToolPlan struct {
 	tools, fallbackTools []map[string]any
 	settings             map[string]any
 	searchMode           string
+	search               *webSearchPolicy
 	fallbackOmissions    []string
 }
 
@@ -53,7 +58,7 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 		}
 	}
 	plan := webToolPlan{tools: make([]map[string]any, 0, len(tools)), settings: map[string]any{}}
-	hasSearch, sharedFetch, clientSearch, directBrowsing := false, false, false, false
+	hasSearch, hasFetch, sharedFetch, clientSearch, directBrowsing := false, false, false, false, false
 	canDropOptional := true
 	for _, tool := range tools {
 		wire := tool
@@ -71,29 +76,45 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 			plan.settings["enabled_web_search"] = true
 			plan.searchMode, _ = tool["mode"].(string)
 			delete(wire, "mode") // This is a gateway preference, rather than a web tool descriptor field.
+		} else if server && family == "web_fetch" {
+			hasFetch = true
 		} else if !server && tool["name"] == "web_search" {
 			clientSearch = true
 		}
 		if overridden && server {
 			wire["type"] = override.Type
 			maps.Copy(plan.settings, override.Settings)
-		} else {
-			if directWebFetch(typ, tool) {
-				sharedFetch = true
-				continue // Claude.ai makes its own web_fetch available with browsing.
+		} else if directWebFetch(typ, tool) {
+			sharedFetch = true
+			continue // Claude.ai makes its own web_fetch available with browsing.
+		}
+		if family == "web_search" && (!overridden || override.Type == "web_search_v0") && directWebSearch(typ, tool) {
+			// The hosted descriptor rejects API search limits even when only
+			// one is present. Keep the original contract for receipt matching.
+			policy, err := newWebSearchPolicy(tool)
+			if err != nil {
+				return webToolPlan{}, err
 			}
-			if directWebSearch(typ, tool) {
-				wire["type"] = "web_search_v0"
-				delete(wire, "allowed_callers")
+			plan.search = policy
+			wire["type"] = "web_search_v0"
+			for _, key := range [...]string{"allowed_callers", "cache_control", "max_uses", "allowed_domains", "blocked_domains"} {
+				delete(wire, key)
 			}
 		}
 		directBrowsing = directBrowsing || wire["type"] == "web_search_v0"
-		plan.tools = append(plan.tools, wire)
 		if server && !overridden && optionalWebServerTool(family) {
+			if plan.fallbackTools == nil {
+				plan.fallbackTools = make([]map[string]any, len(plan.tools), len(tools))
+				copy(plan.fallbackTools, plan.tools)
+			}
 			plan.fallbackOmissions = append(plan.fallbackOmissions, typ)
-		} else {
+		} else if plan.fallbackTools != nil {
 			plan.fallbackTools = append(plan.fallbackTools, wire)
 		}
+		plan.tools = append(plan.tools, wire)
+	}
+	if plan.search != nil {
+		plan.search.separateFetch = hasFetch
 	}
 	if sharedFetch && !hasSearch {
 		if clientSearch {
@@ -101,7 +122,9 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 		}
 		web := map[string]any{"type": "web_search_v0", "name": "web_search"}
 		plan.tools = append(plan.tools, web)
-		plan.fallbackTools = append(plan.fallbackTools, web)
+		if plan.fallbackTools != nil {
+			plan.fallbackTools = append(plan.fallbackTools, web)
+		}
 		plan.settings["enabled_web_search"] = true
 		directBrowsing = true
 	}
@@ -136,7 +159,14 @@ func directWebSearch(typ string, tool map[string]any) bool {
 }
 
 func directCallers(tool map[string]any) bool {
-	return sameJSON(tool["allowed_callers"], []string{"direct"})
+	switch callers := tool["allowed_callers"].(type) {
+	case []any:
+		return len(callers) == 1 && callers[0] == "direct"
+	case []string:
+		return len(callers) == 1 && callers[0] == "direct"
+	default:
+		return false
+	}
 }
 
 func directWebFetch(typ string, tool map[string]any) bool {
