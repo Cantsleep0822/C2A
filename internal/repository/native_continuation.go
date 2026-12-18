@@ -29,10 +29,11 @@ type NativeContinuation struct {
 // A retained conversation already contains its delivered instructions. Match
 // the caller's resubmitted prefix without persisting the instructions themselves.
 type NativePromptState struct {
-	SystemBytes  int    `json:"system_bytes"`
-	SystemSHA256 string `json:"system_sha256"`
-	ClientTools  bool   `json:"client_tools"`
-	Workspace    string `json:"workspace,omitempty"`
+	SystemBytes    int    `json:"system_bytes"`
+	SystemSHA256   string `json:"system_sha256"`
+	ClientTools    bool   `json:"client_tools"`
+	ExtendedSearch bool   `json:"extended_search,omitempty"`
+	Workspace      string `json:"workspace,omitempty"`
 	// Scoped to the saved conversation. No image bytes, filenames or prompts.
 	ReceiptImages map[string]string `json:"receipt_images,omitempty"`
 }

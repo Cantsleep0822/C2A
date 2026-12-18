@@ -1014,8 +1014,13 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 				} else {
 					n.chat.send(gin.H{"tool_calls": []gin.H{{"index": idx, "id": b.ID, "type": "function", "function": gin.H{"name": b.Name, "arguments": ""}}}}, nil)
 				}
-			} else if b.Type == "text" && b.Text != "" {
-				n.chat.send(gin.H{"content": b.Text}, nil)
+			} else if b.Type == "text" {
+				if b.Text != "" {
+					n.chat.send(gin.H{"content": b.Text}, nil)
+				}
+				if citations, _ := b.Field("citations").([]any); len(citations) > 0 {
+					n.chat.send(gin.H{"native_citations": citations}, nil)
+				}
 			}
 		case "delta":
 			if e.Delta["type"] == "citations_delta" {
@@ -1096,10 +1101,7 @@ func (n *nativeOutput) event(e service.NativeEvent) {
 				n.response.emit("response.function_call_arguments.done", gin.H{"output_index": idx, "item_id": item["id"], "arguments": item["arguments"]})
 			}
 		} else {
-			part := gin.H{"type": "output_text", "text": e.Block.Text, "annotations": nativeAnnotations(e.Block)}
-			if citations := e.Block.Field("citations"); citations != nil {
-				part["native_citations"] = citations
-			}
+			part := responseTextPart(e.Block)
 			item["content"] = []gin.H{part}
 			n.response.emit("response.output_text.done", gin.H{"output_index": idx, "item_id": item["id"], "content_index": 0, "text": e.Block.Text})
 			n.response.emit("response.content_part.done", gin.H{"output_index": idx, "item_id": item["id"], "content_index": 0, "part": part})

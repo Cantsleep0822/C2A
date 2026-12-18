@@ -36,6 +36,7 @@ type webToolPlan struct {
 	tools, fallbackTools []map[string]any
 	settings             map[string]any
 	searchMode           string
+	defaultSearch        bool
 	search               *webSearchPolicy
 	sandbox              bool
 	toolSearch           map[string]bool
@@ -165,6 +166,11 @@ func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 				return webToolPlan{}, err
 			}
 			plan.search = policy
+			// Only a declared direct search gets a default. A fetch-only
+			// request also uses web_search_v0 but must not invite searches.
+			if plan.searchMode == "" && plan.settings["enabled_web_search"] == true {
+				plan.searchMode, plan.defaultSearch = "extended", true
+			}
 			wire["type"] = "web_search_v0"
 			for _, key := range [...]string{"allowed_callers", "cache_control", "max_uses", "allowed_domains", "blocked_domains"} {
 				delete(wire, key)

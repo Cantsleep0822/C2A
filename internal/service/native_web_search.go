@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // A logical turn can span several client receipts and pause_turn. Limits
@@ -150,25 +151,109 @@ func searchScopeError() error {
 		Message: "The hosted browser returned a source outside the requested domain filter or without a verifiable URL. The gateway stopped delivery"}
 }
 
-func (p *webSearchPolicy) acceptsCitation(kind, source string) bool {
-	switch kind {
+// The web stream brackets answer text with UUIDs. Spans can overlap and
+// share an end position. Count only newly appended text at each boundary.
+type webCitationSpans struct {
+	open         map[string]map[string]any
+	bytes, chars int
+}
+
+func (spans *webCitationSpans) position(text string) int {
+	spans.chars += utf8.RuneCountInString(text[spans.bytes:])
+	spans.bytes = len(text)
+	return spans.chars
+}
+
+func (p *nativeBlockDeltas) citationDelta(text string, delta map[string]any, tools []map[string]any, search *webSearchPolicy) (map[string]any, error) {
+	if delta["type"] == "citation_end_delta" {
+		spans := p.webCitations
+		if spans == nil {
+			return nil, nil
+		}
+		id, _ := delta["citation_uuid"].(string)
+		c := spans.open[id]
+		if c == nil {
+			return nil, nil
+		}
+		delete(spans.open, id)
+		end := spans.position(text)
+		if c["start_index"] == end {
+			return nil, nil
+		}
+		c["end_index"] = end
+		return map[string]any{"type": "citations_delta", "citation": c}, nil
+	}
+	c, _ := delta["citation"].(map[string]any)
+	id, _ := c["uuid"].(string)
+	origin, _ := c["origin_tool_name"].(string)
+	// Only pair declared web tools. Private connector metadata must not
+	// affect delivery or the domain policy for public web searches.
+	if delta["type"] == "citation_start_delta" &&
+		(id == "" || (origin != "web_search" && origin != "web_fetch") || !ServerToolName(tools, origin)) {
+		return nil, nil
+	}
+	// Check grouped sources before streaming the text they support.
+	if search != nil && search.domains != nil && !search.acceptsCitation(c) {
+		return nil, searchScopeError()
+	}
+	if delta["type"] == "citations_delta" {
+		return delta, nil
+	}
+	if p.webCitations == nil {
+		p.webCitations = &webCitationSpans{open: make(map[string]map[string]any)}
+	}
+	spans := p.webCitations
+	if _, duplicate := spans.open[id]; duplicate {
+		spans.open[id] = nil
+		return nil, nil
+	}
+	if origin == "web_search" && c["type"] == nil {
+		c["type"] = "web_search_result_location"
+	}
+	c["start_index"] = spans.position(text)
+	spans.open[id] = c
+	return nil, nil
+}
+
+func (p *webSearchPolicy) acceptsCitation(c map[string]any) bool {
+	source, _ := c["url"].(string)
+	switch c["type"] {
 	case "char_location", "page_location", "content_block_location", "search_result_location":
 		// These refer to document or client-provided content blocks.
-		return true
+		if source == "" && c["sources"] == nil {
+			return true
+		}
 	}
-	return p.acceptsURL(source)
+	if !p.acceptsURL(source) {
+		return false
+	}
+	// A web citation can group several sources under the first URL.
+	if c["sources"] != nil {
+		sources, ok := c["sources"].([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range sources {
+			src, _ := item.(map[string]any)
+			raw, _ := src["url"].(string)
+			if !p.acceptsURL(raw) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (p *webSearchPolicy) checkCitations(raw json.RawMessage) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	var citations []struct{ Type, URL string }
+	var citations []map[string]any
 	if json.Unmarshal(raw, &citations) != nil {
 		return searchScopeError()
 	}
 	for _, c := range citations {
-		if !p.acceptsCitation(c.Type, c.URL) {
+		if !p.acceptsCitation(c) {
 			return searchScopeError()
 		}
 	}

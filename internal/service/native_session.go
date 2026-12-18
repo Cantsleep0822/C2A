@@ -1866,11 +1866,16 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("delta without content block")
 				}
 				b := &out.Blocks[i]
-				if search != nil && search.domains != nil && e.Delta["type"] == "citations_delta" {
-					citation, _ := e.Delta["citation"].(map[string]any)
-					kind, _ := citation["type"].(string)
-					if source, _ := citation["url"].(string); !search.acceptsCitation(kind, source) {
-						return out, searchScopeError()
+				if b.Type == "text" {
+					switch e.Delta["type"] {
+					case "citation_start_delta", "citation_end_delta", "citations_delta":
+						e.Delta, err = partial[i].citationDelta(b.Text, e.Delta, s.tools, search)
+						if err != nil {
+							return out, err
+						}
+						if e.Delta == nil {
+							continue
+						}
 					}
 				}
 				delta, err := applyNativeDelta(b, e.Delta, partial[i])
@@ -1970,6 +1975,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					if err := validateNativeToolArguments(b, s.freeform); err != nil {
 						b.ToolBlocked = true
 						return out, err
+					}
+					if backend != nil && !b.WebInternal && b.Type == "server_tool_use" && b.Name == "web_search" {
+						backend.observeSearchMode(b.Input)
 					}
 					if b.WebInternal && b.Type == "server_tool_use" {
 						s.webWait.track(*b, observe)

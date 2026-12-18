@@ -61,7 +61,7 @@ Claude Code 的 `Bash`、`Read`、`Edit`、`Write` 等工具在客户端的权�
 | 自定义 JSON 函数 | 完整 schema、结构化调用、结果续接 | 客户端执行；本地闭环通过 |
 | 网页内部 `tool_search`、`Artifact`、`list_mcp_resources`、`read_resource_link` | 网页调用和结果按原 ID 关联，留在上游及诊断日志 | 显式 `tool_origin=first_party` 优先。旧流省略来源时优先匹配已注册的精确客户端名称。工具搜索的结果不会注册新的本地执行器 |
 | `tool_search_tool_regex` / `tool_search_tool_bm25` | 无日期和 `_20251119` 版直接调用采用网页函数协议，网关按当前会话的工具名、说明和参数查找 | 返回 `tool_search_tool_result` 和 `tool_reference`。上游仍接收工具定义，无法保证与官方 API 相同的延迟加载和上下文节省 |
-| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | Claude.ai 决定每次调用的模式。程序化参数留在原描述符中 |
+| `web_search_YYYYMMDD` / `web_search_v0` | 直接搜索使用 Claude.ai 浏览工具 | 直接搜索默认偏好 `extended`，由网页端逐次选择。保留程序化调用参数 |
 | `web_fetch_YYYYMMDD` | 基础直接抓取使用同一个 Claude.ai 浏览工具。结构化结果保留调用 ID 和上游来源信息 | 带域名限制、调用次数限制或程序化参数的配置保留原描述符，由上游执行 |
 | `code_execution_YYYYMMDD` | 20250825、20260120、20260521 的普通直接调用复用上游网页 Bash 和文件工具 | 公开结果按原 ID 返回。程序化调用、持久 REPL 和 API 容器依赖上游支持 |
 | `advisor_20260301` | 保留显式 `model`、其余参数和服务端结果，包括加密结果 | Claude 云端，依赖所选模型和网页账号能力 |
@@ -85,7 +85,7 @@ Claude Code 的 `Bash`、`Read`、`Edit`、`Write` 等工具在客户端的权�
 - `CLAUDE_WEB_READONLY_SOURCES` 未设置时等同于 `list:Claude Docs,list:visualize`，只允许单次列出两个内置公开目录。显式空值拒绝全部无人值守授权。设置 `list:Claude Docs` 只允许列出该目录。旧写法 `Claude Docs` 同时允许该来源的受限读取。完整名单按逗号分隔，替换默认值。只有工具名、审批键、单次选项、来源和参数严格匹配才可批准。读取仅接受 `skill://`、`resource://`、`docs://` 的受限 URI。带连接器、外部地址、授权警告或额外参数时拒绝。不会保存永久授权。
 - 体育数据、插件和技能目录等网页工具按调用 ID 跟踪。没有来源标记、没有客户端注册且名称未知的工具也不会交给客户端，最多等待 12 秒确认。已知体育和目录查询最多等待 45 秒。重复或错配的网页结果会触发协议错误。已注册的同名客户端工具仍按原名执行，显式网页来源优先。
 
-普通请求无需增加模型调用或通用提示词。显式工具搜索只在模型发起搜索时进行匹配。正则使用 RE2，BM25 使用本地分词和评分，匹配顺序可能与官方 API 有差异。公开输出格式参考 [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) 和 [Code execution](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool)。
+普通请求无需增加模型调用或通用提示词。显式工具搜索只在模型发起搜索时进行匹配。正则使用 RE2，默认忽略大小写，表达式可用 `(?-i)` 区分大小写。BM25 使用本地分词和评分，匹配顺序可能与官方 API 有差异。公开输出格式参考 [Tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) 和 [Code execution](https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool)。
 
 ### V1.5.1 的 low 档验证范围
 
@@ -208,9 +208,24 @@ DEEIX 选 Messages 协议，模型配置同时启用网页搜索和网页抓取�
 
 ### 网页搜索模式与思考强度
 
-`mode` 出现在 Claude.ai 的实际 `web_search` 工具调用参数内。客户端在 `web_search` 工具上显式传 `"mode": "standard"` 或 `"mode": "extended"` 时，网关只为该请求添加模式偏好。省略该字段时由 Claude.ai 自行选择。实际模式见调用日志中的 `input.mode`。
+V1.5.4 中，直接 `web_search` 默认偏好 `extended`。需要普通搜索时，在搜索工具声明上设置 `"mode": "standard"`。显式指定的 `standard` 或 `extended` 优先。调用详情中的「网页搜索偏好」说明本轮使用的配置，每次服务端工具调用的 `input.mode` 记录网页实际选择。同一轮可能出现不同模式，网关不会补写模式或为改变模式而重试。
 
-搜索与抓取的定义和回包都保留结构化工具协议。模式偏好只影响模型选用工具时的参数，推理强度仍由 `reasoning.effort` 或 `output_config.effort` 控制。官方 Claude API 的程序化动态过滤有单独的 `allowed_callers` 契约，当前 Render 账号实测拒绝默认使用程序化调用的 `web_search_20260209` 声明。 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) · [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)
+| 请求中的工具 | 省略 `mode` 后的行为 |
+| --- | --- |
+| DEEIX 的 `web_search_20260209` 或 `web_search_20260318`，仅允许 `["direct"]`，无 `response_inclusion` | 走原生浏览工具，偏好 `extended` |
+| Claude Code 单独发出的 `web_search_20250305`、`web_search_v0`，以及转换到直接搜索的兼容别名 | 偏好 `extended`，继续执行原有次数和域名限制 |
+| 新版搜索省略 `allowed_callers`、显式程序化调用、需要上游保留的特殊选项或其他网页描述符 | 保留原调用契约，不追加默认偏好 |
+| 仅 `web_fetch`、本地 `WebSearch`、自定义同名函数、MCP 或 `tool_choice=none` | 不追加搜索偏好。Claude Code 后续发到网关的独立搜索按上面的规则处理 |
+
+网页端曾在工具声明携带 `mode` 时返回 400。网关仅在生成前附加一条短指令。相同系统指令和默认配置可沿用已有会话，包括从保存的会话恢复。工具回执和 `pause_turn` 不重复发送。系统指令变化、重新启用或从显式模式切回默认时会再次提示。若观测到默认偏好下仍用了 `standard`，在下一轮直接搜索时重新提示。创建会话已明确回显启用浏览时，网关可省去重复的设置请求。
+
+模式偏好不调整客户端的推理强度、模型或工具次数。新版搜索省略 `allowed_callers` 时，官方 API 默认通过代码执行动态筛选结果。网页端能否接受该声明取决于上游，项目曾测到 400。参见 [Web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) 和 [Web fetch](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool)。
+
+**12 月 18 日复核**　后台 #17842 和只读上游快照显示，DEEIX 声明了五个工具，搜索使用 `web_search_20260209` 和 `["direct"]`，未指定模式。修改前三次搜索依次为 `standard`、`standard`、`extended`，各有 9 条来源。快照正文有 11 处引用，网关记录的同一正文引用数组为空。原始事件流未保存在日志中。
+
+本地按上述工具组合模拟了请求和流式响应。无系统指令的首次默认提示增加 86 字节，按本地分词器估计约 18 个输入 token，默认偏好沿用时增加 0 字节。已验证三种接口的流式和非流式输出、显式覆盖、会话恢复及域名限制。未在部署站重跑，实际搜索质量、延迟和用量仍取决于网页端。
+
+对于已声明的网页搜索和抓取，网关按同一文本块中的 UUID 配对 `citation_start_delta` 和 `citation_end_delta`，保留网页返回的标题、链接和分组来源。仅对已闭合的引用计算字符区间，不生成来源摘录或加密索引。启用搜索域名限制时，分组内每条来源也要通过校验。引用缺失时不额外读取会话。
 
 ### 镜像调用日志
 

@@ -25,26 +25,27 @@ import (
 )
 
 type claudeNativeBackend struct {
-	credential       [sha256.Size]byte
-	proxy            string
-	warmed           time.Time
-	baseURL          string
-	client           *ClaudeAI
-	conversation     string
-	deleteChat       bool
-	toolSettings     map[string]any
-	search           *webSearchPolicy
-	sandbox          bool
-	toolSearch       map[string]bool
-	completionID     string
-	omittedTools     []string
-	webGeneration    repository.NativeWebGeneration
-	instructionsSent bool
-	lastSystem       string
-	toolNoteSent     bool
-	workspaceStatus  string
-	receiptImages    map[string]string
-	promptState      *repository.NativePromptState
+	credential         [sha256.Size]byte
+	proxy              string
+	warmed             time.Time
+	baseURL            string
+	client             *ClaudeAI
+	conversation       string
+	deleteChat         bool
+	toolSettings       map[string]any
+	search             *webSearchPolicy
+	sandbox            bool
+	toolSearch         map[string]bool
+	completionID       string
+	omittedTools       []string
+	webGeneration      repository.NativeWebGeneration
+	instructionsSent   bool
+	lastSystem         string
+	toolNoteSent       bool
+	extendedSearchSent bool
+	workspaceStatus    string
+	receiptImages      map[string]string
+	promptState        *repository.NativePromptState
 }
 
 const (
@@ -65,7 +66,8 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 		}
 	}
 	var instructions []string
-	if first || r.System != previous || r.System == "" && hadSystem {
+	systemChanged := first || r.System != previous || r.System == "" && hadSystem
+	if systemChanged {
 		if r.System != "" {
 			system := r.System
 			if !first && hadSystem {
@@ -86,8 +88,14 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 	} else if plan.sandbox && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools) {
 		instructions = append(instructions, "The client now explicitly allows hosted code execution.")
 	}
-	if plan.searchMode != "" {
-		instructions = append(instructions, "Prefer web_search mode="+plan.searchMode+" this turn.")
+	// The website selects mode when it runs a search. Scope the reusable
+	// default to direct searches and an explicit override to its own turn.
+	if plan.defaultSearch {
+		if systemChanged || !b.extendedSearchSent {
+			instructions = append(instructions, "Use mode="+plan.searchMode+" for each direct web_search.")
+		}
+	} else if plan.searchMode != "" {
+		instructions = append(instructions, "Use mode="+plan.searchMode+" for each web_search this turn.")
 	}
 	if plan.search != nil && plan.search.queryHint != "" {
 		instructions = append(instructions, plan.search.queryHint)
@@ -106,6 +114,20 @@ func systemDigest(text string) string {
 func (b *claudeNativeBackend) acceptedResultSystem(system string) {
 	if b.instructionsSent && b.lastSystem != system {
 		b.lastSystem = system
+		b.extendedSearchSent = false
+		b.promptState = nil
+	}
+}
+
+// If the website fell back, refresh the default on the next user turn.
+// Never retry the search, alter its actual input or interrupt the stream.
+func (b *claudeNativeBackend) observeSearchMode(input json.RawMessage) {
+	if !b.extendedSearchSent {
+		return
+	}
+	var args struct{ Mode string }
+	if json.Unmarshal(input, &args) == nil && args.Mode == "standard" {
+		b.extendedSearchSent = false
 		b.promptState = nil
 	}
 }
@@ -177,8 +199,11 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 		}
 	}
 	slices.Sort(enabled)
-	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent || b.workspaceStatus != "" || len(b.receiptImages) > 0) {
-		b.promptState = &repository.NativePromptState{SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem), ClientTools: b.toolNoteSent, Workspace: b.workspaceStatus}
+	if b.instructionsSent && b.promptState == nil && (b.lastSystem != "" || b.toolNoteSent || b.extendedSearchSent || b.workspaceStatus != "" || len(b.receiptImages) > 0) {
+		b.promptState = &repository.NativePromptState{
+			SystemBytes: len(b.lastSystem), SystemSHA256: systemDigest(b.lastSystem),
+			ClientTools: b.toolNoteSent, Workspace: b.workspaceStatus, ExtendedSearch: b.extendedSearchSent,
+		}
 	}
 	state := b.promptState
 	if len(b.receiptImages) > 0 && state != nil {
@@ -192,6 +217,7 @@ func (b *claudeNativeBackend) retainedConversation() *repository.NativeContinuat
 func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeRequest) (io.ReadCloser, error) {
 	b.completionID = ""
 	b.omittedTools = nil
+	previous := b.webGeneration
 	b.webGeneration = repository.NativeWebGeneration{}
 	tools := r.Tools
 	if r.ClaudeCode {
@@ -309,12 +335,22 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 		b.sandbox, b.toolSearch = plan.sandbox, plan.toolSearch
 		if !r.Continue {
 			noteSent := (hadToolNote || addToolNote) && !plan.sandbox
-			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent || b.promptState != nil && b.promptState.Workspace != b.workspaceStatus {
+			if !b.instructionsSent || b.lastSystem != r.System || b.toolNoteSent != noteSent ||
+				b.extendedSearchSent != plan.defaultSearch || b.promptState != nil && b.promptState.Workspace != b.workspaceStatus {
 				b.promptState = nil
 			}
 			b.instructionsSent, b.lastSystem, b.toolNoteSent = true, r.System, noteSent
+			b.extendedSearchSent = plan.defaultSearch
 		}
-		b.webGeneration = repository.NativeWebGeneration{Model: model, Effort: effort, PromptBytes: len(prompt), PrefixBytes: len(prompt) - len(r.Text), ToolCount: toolCount}
+		b.webGeneration = repository.NativeWebGeneration{
+			Model: model, Effort: effort, PromptBytes: len(prompt), PrefixBytes: len(prompt) - len(r.Text), ToolCount: toolCount,
+			SearchPreference: plan.searchMode, SearchDefault: plan.defaultSearch,
+		}
+		if r.Continue {
+			// No new preference was sent on a pause_turn continuation.
+			b.webGeneration.SearchPreference = previous.SearchPreference
+			b.webGeneration.SearchDefault = previous.SearchDefault
+		}
 		if local {
 			b.webGeneration.Workspace = b.workspaceStatus
 		}
@@ -563,6 +599,7 @@ func connectNativeBackend(ctx context.Context, account *repository.Account, r Na
 		if saved.PromptState != nil {
 			backend.receiptImages = maps.Clone(saved.PromptState.ReceiptImages)
 			backend.workspaceStatus = saved.PromptState.Workspace
+			backend.extendedSearchSent = saved.PromptState.ExtendedSearch
 		}
 		backend.toolSettings = make(map[string]any, len(saved.EnabledSettings))
 		for _, name := range saved.EnabledSettings {
@@ -593,6 +630,25 @@ func connectNativeBackend(ctx context.Context, account *repository.Account, r Na
 		backend.conversation = conv.UUID
 		if settings != nil && conv.workspaceStatus(settings) == "confirmed" {
 			backend.workspaceStatus = "confirmed"
+		}
+		// Some accounts already have browsing enabled at creation. Only
+		// reuse an explicit true on a requested browser, never infer it.
+		if len(conv.Settings) != 0 && len(r.Tools) != 0 && !r.NoTools {
+			for _, tool := range r.Tools {
+				if tool["name"] != "web_search" && tool["name"] != "web_fetch" {
+					continue
+				}
+				typ, _ := tool["type"].(string)
+				if directWebSearch(typ, tool) || directWebFetch(typ, tool) {
+					var current struct {
+						Search bool `json:"enabled_web_search"`
+					}
+					if json.Unmarshal(conv.Settings, &current) == nil && current.Search {
+						backend.toolSettings = map[string]any{"enabled_web_search": true}
+					}
+					break
+				}
+			}
 		}
 	}
 	initialized = true

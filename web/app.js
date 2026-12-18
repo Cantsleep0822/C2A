@@ -1791,6 +1791,7 @@ function logNativeDetails(log) {
     ${toolTimingDetails(log)}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
     ${log.stop_reason === "tool_use_limit" ? logMeta("工具次数上限", "当前生成已结束", "已保留上游返回的正文，工作流是否完成请核对终止型工具") : ""}
+    ${web?.search_preference ? logMeta("网页搜索偏好", `${web.search_preference} · ${web.search_default ? "网关默认" : "客户端指定"}`, "实际模式由网页端逐次选择，见下方 web_search 的 input.mode。") : ""}
     ${d.web_search_limits ? logMeta("网页搜索限制", "网关校验", "按请求核对搜索次数或来源。网页端可能已经发出查询，不能保证访问或计费上限。") : ""}
     ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次${d.web_tool_errors ? ` · ${d.web_tool_errors} 条错误回执` : ""}`, "由上游处理，网页卡片和授权弹窗不会自动同步到客户端") : ""}
     ${log.original_request_id && log.cause_code === "request_cancelled" ? logMeta("重复请求", "原连接中断，交付情况不确定", "本次未重新执行。请核对原请求编号及本地工具结果。") : d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
@@ -2275,7 +2276,8 @@ function renderLogResponse(log) {
         const fallback = log.success && log.stop_reason === "tool_use" ? "returned" : "observed";
         const delivery = Object.hasOwn(deliveryTitles, b.gateway_tool_delivery) ? b.gateway_tool_delivery : fallback;
         const title = b.type === "tool_use" || delivery === "blocked" || delivery === "web_internal" ? deliveryTitles[delivery] : "服务端工具调用";
-        return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}${failed.has(b.id) ? " · 工具返回错误" : ""}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
+        const mode = b.type === "server_tool_use" && ["standard", "extended"].includes(b.input?.mode) ? ` · ${b.input.mode}` : "";
+        return `<details class="log-tools" open><summary>${title} · ${esc(b.name || "未命名工具")}${mode}${failed.has(b.id) ? " · 工具返回错误" : ""}</summary><pre>${esc(JSON.stringify({ id: b.id, input: b.input ?? {} }, null, 2))}</pre></details>`;
       }).join("");
       const omitted = blocks.find((b) => b.type === "native_tool_compatibility")?.omitted_tools;
       const compatibility = Array.isArray(omitted) && omitted.length

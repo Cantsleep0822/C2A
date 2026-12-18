@@ -205,13 +205,15 @@ type NativeOutputLimit struct {
 }
 
 type NativeWebGeneration struct {
-	Workspace   string `json:"workspace,omitempty"`
-	PromptBytes int    `json:"prompt_bytes,omitempty"`
-	PrefixBytes int    `json:"prefix_bytes,omitempty"`
-	ToolCount   int    `json:"tool_count,omitempty"`
-	Model       string `json:"model"`
-	Effort      string `json:"effort,omitempty"`
-	Existing    bool   `json:"existing,omitempty"`
+	Workspace        string `json:"workspace,omitempty"`
+	PromptBytes      int    `json:"prompt_bytes,omitempty"`
+	PrefixBytes      int    `json:"prefix_bytes,omitempty"`
+	ToolCount        int    `json:"tool_count,omitempty"`
+	SearchPreference string `json:"search_preference,omitempty"`
+	SearchDefault    bool   `json:"search_default,omitempty"`
+	Model            string `json:"model"`
+	Effort           string `json:"effort,omitempty"`
+	Existing         bool   `json:"existing,omitempty"`
 }
 
 // Snapshot at a rejection. Only aggregate counts are retained.

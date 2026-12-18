@@ -83,8 +83,9 @@ func lookupTools(tools []map[string]any, call NativeBlock) ([]string, bool) {
 		if in.Pattern == "" || utf8.RuneCountInString(in.Pattern) > 200 {
 			return nil, false
 		}
-		// The indexed name and each field occupy their own line.
-		re, err := regexp.Compile("(?m)" + in.Pattern)
+		// Match names and fields on separate lines, case-insensitively by
+		// default. An explicit (?-i) in the pattern still takes precedence.
+		re, err := regexp.Compile("(?im)" + in.Pattern)
 		if err != nil {
 			return nil, false
 		}

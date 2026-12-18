@@ -61,6 +61,7 @@ type nativeBlockDeltas struct {
 	text, signature      strings.Builder
 	input                json.RawMessage
 	summaries, citations []any
+	webCitations         *webCitationSpans
 }
 
 func (p *nativeBlockDeltas) appendText(initial, delta string) string {

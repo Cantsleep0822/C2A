@@ -23,21 +23,42 @@ func nativeBlockObject(b service.NativeBlock) gin.H {
 	return obj
 }
 
-func nativeAnnotations(b service.NativeBlock) []gin.H {
+// Web citations mark spans of the answer. API cited_text, when present,
+// is a source excerpt and may not occur verbatim in the answer.
+func responseTextPart(b service.NativeBlock) gin.H {
 	annotations := []gin.H{}
-	var citations []map[string]any
-	_ = json.Unmarshal(b.Extra["citations"], &citations)
-	for _, citation := range citations {
+	part := gin.H{"type": "output_text", "text": b.Text, "annotations": annotations}
+	citations, _ := b.Field("citations").([]any)
+	if citations == nil {
+		return part
+	}
+	part["native_citations"] = citations
+	if len(citations) == 0 {
+		return part
+	}
+	length := utf8.RuneCountInString(b.Text)
+	for _, value := range citations {
+		citation, _ := value.(map[string]any)
 		url, _ := citation["url"].(string)
-		quote, _ := citation["cited_text"].(string)
-		index := strings.Index(b.Text, quote)
-		if url == "" || quote == "" || index < 0 {
+		if url == "" {
 			continue
 		}
-		start := utf8.RuneCountInString(b.Text[:index])
-		annotations = append(annotations, gin.H{"type": "url_citation", "url": url, "title": citation["title"], "start_index": start, "end_index": start + utf8.RuneCountInString(quote)})
+		from, hasStart := citation["start_index"].(float64)
+		to, hasEnd := citation["end_index"].(float64)
+		start, end := int(from), int(to)
+		if !hasStart || !hasEnd || from != float64(start) || to != float64(end) || start < 0 || end <= start || end > length {
+			quote, _ := citation["cited_text"].(string)
+			index := strings.Index(b.Text, quote)
+			if quote == "" || index < 0 {
+				continue
+			}
+			start = utf8.RuneCountInString(b.Text[:index])
+			end = start + utf8.RuneCountInString(quote)
+		}
+		annotations = append(annotations, gin.H{"type": "url_citation", "url": url, "title": citation["title"], "start_index": start, "end_index": end})
 	}
-	return annotations
+	part["annotations"] = annotations
+	return part
 }
 
 func responseServerItem(b service.NativeBlock, status string) gin.H {
@@ -138,10 +159,7 @@ func responseNativeItems(out service.NativeTurn) []gin.H {
 				items = append(items, gin.H{"id": "native_" + shortID(), "type": "native_server_tool_result", "native_content": nativeBlockObject(b)})
 			}
 		case b.Type == "text":
-			part := gin.H{"type": "output_text", "text": b.Text, "annotations": nativeAnnotations(b)}
-			if citations := b.Field("citations"); citations != nil {
-				part["native_citations"] = citations
-			}
+			part := responseTextPart(b)
 			items = append(items, gin.H{"id": "msg_" + shortID(), "type": "message", "status": "completed", "role": "assistant", "content": []gin.H{part}})
 		}
 	}
