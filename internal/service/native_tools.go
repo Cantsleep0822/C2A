@@ -379,9 +379,6 @@ func webQueryTool(name string) bool {
 	return false
 }
 
-// Claude Code's terminal tools can end the client loop without a receipt.
-// Recognize their specific contracts; ordinary tools with the same name must
-// retain the usual wait instead of losing their stream after 45 seconds.
 func IsClaudeCodeInstructions(text string) bool {
 	const cli = "You are Claude Code, Anthropic's official CLI for Claude"
 	return strings.Contains(text, cli+".") ||
@@ -427,31 +424,7 @@ const cliSilentTurnNotice = "The user hasn't heard from you in a while. As you c
 const cliPlaceholderNotice = "Values written like {{NAME_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples."
 
 func IsClaudeCodeReceiptMetadata(text string) bool {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return false
-	}
-	for text != "" {
-		body, ok := strings.CutPrefix(text, "<system-reminder>")
-		if !ok {
-			return false
-		}
-		body, rest, closed := strings.Cut(body, "</system-reminder>")
-		if !closed {
-			return false
-		}
-		body = strings.TrimSpace(body)
-		if tail, notice := strings.CutPrefix(body, cliSilentTurnNotice); notice {
-			body = strings.TrimSpace(tail)
-		} else if body == "" {
-			return false
-		}
-		if body != "" && !nativeBudgetMetadata(body) {
-			return false
-		}
-		text = strings.TrimSpace(rest)
-	}
-	return true
+	return text != "" && ClaudeCodeReminderContext(text) == ""
 }
 
 // Retain the placeholder-handling contract, without turning the combined
@@ -515,11 +488,27 @@ func StripClaudeCodeMCPUpdate(text string) string {
 // tool result. Leave all other instruction lines intact.
 func NativeSystemInstructions(text string, claudeCode bool) string {
 	text = strings.TrimSpace(text)
+	// The CLI repeats one such message per receipt in the full history.
+	// Avoid splitting and joining the overwhelmingly common single counter.
+	if claudeCode && nativeBudgetMetadata(text) {
+		return ""
+	}
+	if claudeCode && strings.HasSuffix(text, " tokens left</total_tokens>") {
+		if i := strings.LastIndexByte(text, '\n'); i >= 0 && nativeBudgetMetadata(strings.TrimSpace(text[i+1:])) {
+			text = strings.TrimSpace(text[:i])
+		}
+	}
 	if !strings.Contains(text, "x-anthropic-billing-header:") && (!claudeCode || !strings.Contains(text, "<total_tokens>")) {
 		return text
 	}
 	if claudeCode && strings.Contains(text, "<system-reminder>") {
-		text = nativeBudgetReminder.ReplaceAllString(text, "")
+		if ClaudeCodeReminderOnly(text) {
+			// Adjacent wrappers need no newline between their closing and
+			// opening tags. Drop a whole counter, never leave an empty frame.
+			text = cleanCLIReminders(text, true)
+		} else {
+			text = nativeBudgetReminder.ReplaceAllString(text, "")
+		}
 	}
 	lines := strings.Split(text, "\n")
 	kept := lines[:0]
@@ -533,6 +522,8 @@ func NativeSystemInstructions(text string, claudeCode bool) string {
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
+// Claude Code's terminal tools can end the client loop without a receipt.
+// Only their specific contracts get the shorter wait.
 func nativeTerminalClientTool(name string, tools []map[string]any, system string) bool {
 	if name != "SubagentHandback" && name != "StructuredOutput" {
 		return false

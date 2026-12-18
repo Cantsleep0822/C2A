@@ -78,6 +78,14 @@ func compactNativeRecoveryHistory(value any, system string) {
 		addNativeRecoveryCopy(inputs, call["id"], call["name"], call["input"], "receipts")
 		addNativeRecoveryCopy(results, receipt["tool_use_id"], nil, recoveryResultValue(receipt["content"]), "receipts")
 	}
+	if IsClaudeCodeInstructions(system) {
+		for id, result := range results {
+			if call := inputs[id]; call.section != "" && call.section == result.section {
+				result.name = call.name
+				results[id] = result
+			}
+		}
+	}
 	compactCallerTranscript(record, inputs, results, system, task)
 }
 
@@ -118,19 +126,8 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 		kept := list[:0]
 		for i, message := range list {
 			object, _ := message.(map[string]any)
-			if cli && object["role"] == "system" {
-				// This is the detached recovery copy. Do not bring filtered
-				// server usage notes back through a later quota handoff.
-				if text, ok := object["content"].(string); ok {
-					object["content"] = StripClaudeCodeMCPUpdate(text)
-				} else if parts, ok := object["content"].([]any); ok {
-					for _, part := range parts {
-						block, _ := part.(map[string]any)
-						if text, ok := block["text"].(string); ok && block["type"] == "text" {
-							block["text"] = StripClaudeCodeMCPUpdate(text)
-						}
-					}
-				}
+			if cli && object["role"] == "system" && compactCLISystemMessage(object) {
+				continue
 			}
 			if cli && field == "messages" && i > 0 && object["role"] == "user" && len(object) == 2 {
 				prev, _ := list[i-1].(map[string]any)
@@ -144,8 +141,11 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 					// The raw CLI transcript can still contain a transport
 					// counter even though the live result already omitted it.
 					if text, ok := object["content"].(string); ok {
-						if IsClaudeCodeReceiptMetadata(text) {
-							continue
+						if update := ClaudeCodeReminderContext(text); update != text {
+							if update == "" {
+								continue
+							}
+							text, object["content"] = update, update
 						}
 						notice, placeholder := ClaudeCodePlaceholderContext(text)
 						if placeholder {
@@ -203,9 +203,14 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 						id, _ := part["tool_use_id"].(string)
 						linked = id != "" && results[id].section != ""
 					}
-					if linked && len(part) == 2 && part["type"] == "text" {
-						if text, ok := part["text"].(string); ok && IsClaudeCodeReceiptMetadata(text) {
-							continue
+					if linked && part["type"] == "text" {
+						if text, ok := part["text"].(string); ok {
+							if update := ClaudeCodeReminderContext(text); update != text {
+								if update == "" && len(part) == 2 {
+									continue
+								}
+								part["text"] = update
+							}
 						}
 					}
 					keptBlocks = append(keptBlocks, item)
@@ -277,13 +282,42 @@ func redundantCLIImageEnvelope(prev, msg map[string]any, id string, call, result
 	return true
 }
 
+// Apply the same CLI projection to the detached transcript as to the live
+// request. Keep any other fields, block types and original admission bytes.
+func compactCLISystemMessage(object map[string]any) bool {
+	if text, ok := object["content"].(string); ok {
+		update := ClaudeCodeSystemUpdate(NativeSystemInstructions(text, true))
+		object["content"] = update
+		return update == "" && len(object) == 2
+	}
+	blocks, _ := object["content"].([]any)
+	kept := blocks[:0]
+	for _, item := range blocks {
+		block, _ := item.(map[string]any)
+		if text, ok := block["text"].(string); ok && (block["type"] == "text" || block["type"] == "input_text") {
+			update := ClaudeCodeSystemUpdate(NativeSystemInstructions(text, true))
+			if update == "" && len(block) == 2 {
+				continue
+			}
+			block["text"] = update
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) < len(blocks) {
+		object["content"] = kept
+		return len(kept) == 0 && len(object) == 2
+	}
+	return false
+}
+
 func sameReceiptContext(content any, text string) bool {
 	parts, _ := content.([]any)
 	if len(parts) < 2 {
 		return false
 	}
 	header, _ := recoveryResultValue(parts[:1]).(string)
-	return recoveryResultValue(parts[len(parts)-1:]) == "Client context:\n"+text ||
+	tail := recoveryResultValue(parts[len(parts)-1:])
+	return tail == text || tail == "Client context:\n"+text ||
 		header == "Client context:\n"+text+"\n\nTool output:" ||
 		header == "User context:\n"+text+"\n\nTool output:"
 }
@@ -350,11 +384,11 @@ func linkNativeRecoveryArguments(fn map[string]any, copy nativeRecoveryCopy) {
 }
 
 func linkNativeRecoveryResult(object map[string]any, field string, copy nativeRecoveryCopy) {
-	// withNativeResultContext may have prepended a separate context block.
-	// Compare only the payload in that case. The receipt keeps both blocks.
+	// Keep the old context headings readable for retained sessions.
 	value := recoveryResultValue(object[field])
 	if parts, ok := copy.value.([]any); ok && len(parts) == 2 && copy.section != "" {
-		if tail, ok := recoveryResultValue(parts[1:]).(string); ok && strings.HasPrefix(tail, "Client context:\n") {
+		if tail, ok := recoveryResultValue(parts[1:]).(string); ok && (strings.HasPrefix(tail, "Client context:\n") ||
+			copy.name != "" && (ClaudeCodeReminderOnly(tail) || copy.name == "Skill" && strings.HasPrefix(tail, "Skill reference:\n"))) {
 			copy.value = recoveryResultValue(parts[:1])
 		} else if header, ok := recoveryResultValue(parts[:1]).(string); ok &&
 			(strings.HasPrefix(header, "Client context:\n") || strings.HasPrefix(header, "User context:\n")) &&
@@ -362,6 +396,16 @@ func linkNativeRecoveryResult(object map[string]any, field string, copy nativeRe
 			if _, text := value.(string); text {
 				copy.value = recoveryResultValue(parts[1:])
 			}
+		}
+	}
+	// Only link a transformed fixed status if the verified receipt for
+	// this exact call already contains the corresponding wire value.
+	if object["is_error"] != true && copy.section != "" {
+		switch {
+		case copy.name == "ScheduleWakeup" && value == cliNoWakeup && copy.value == cliLoopStopped,
+			copy.name == "EnterPlanMode" && value == cliEnteredPlan && copy.value == cliPlanEntered,
+			copy.name == "ExitPlanMode" && value == cliExitedNoPlan && copy.value == cliPlanExited:
+			value = copy.value
 		}
 	}
 	linkNativeRecoveryCopy(object, field, "recovery_content_from", copy, value)

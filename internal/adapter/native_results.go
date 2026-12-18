@@ -103,8 +103,12 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 	contextBeforeLastResult, contextAtMessageEnd := 0, 0
 	addContext := func(text string) {
 		// Only inspect a separate CLI block after a current tool receipt.
-		if claudeCode && len(results) > 0 && service.IsClaudeCodeReceiptMetadata(text) {
-			return
+		if claudeCode && len(results) > 0 && strings.HasPrefix(strings.TrimSpace(text), "<system-reminder>") {
+			update := service.ClaudeCodeReminderContext(text)
+			if update != text {
+				r.CLIUpdateAdapted = true
+				text = update
+			}
 		}
 		if text != "" {
 			context = append(context, text)
@@ -249,6 +253,9 @@ func readNativeResults(r *service.NativeRequest, input any, responseItems []map[
 		}
 	}
 	r.ResultContext = strings.Join(context[:inline], "\n\n")
+	if claudeCode && inline < contextAtMessageEnd {
+		r.ResultInlineHead = context[inline]
+	}
 	r.ResultInline = strings.Join(context[inline:next], "\n\n")
 	r.ResultFollowup = strings.Join(context[next:], "\n\n")
 	// In Chat the receipt has role=tool. Any remaining user message is
@@ -397,7 +404,7 @@ func claudeCodeToolOutcome(name string, content any) (failed, unavailable bool) 
 		}
 	}
 	switch name {
-	case "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Bash", "Workflow", "Agent":
+	case "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Bash", "Workflow", "Agent", "TaskStop", "EnterWorktree", "ExitWorktree":
 		if strings.HasPrefix(text, "<tool_use_error>") && strings.HasSuffix(strings.TrimSpace(text), "</tool_use_error>") {
 			return true, false
 		}
@@ -413,6 +420,8 @@ func claudeCodeToolOutcome(name string, content any) (failed, unavailable bool) 
 		}
 	}
 	switch name {
+	case "EnterWorktree":
+		return text == "Cannot create a worktree: not in a git repository and no WorktreeCreate hooks are configured. Configure WorktreeCreate/WorktreeRemove hooks in settings.json to use worktree isolation with other VCS systems.", false
 	case "Read":
 		return text == "File does not exist." || strings.HasPrefix(text, "File does not exist. Note: your current working directory is "), false
 	case "Bash":

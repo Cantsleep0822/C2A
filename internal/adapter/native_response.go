@@ -205,6 +205,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 	timing.trace.details.Effort = r.Thinking.Effort
 	r.RequestID = c.GetString("request_id")
 	r.Observe = timing.trace.observe
+	if r.CLIUpdateAdapted {
+		r.Observe(service.NativeObservation{Stage: "cli_context_adapted"})
+	}
 	var outputSchema *jsonschema.Schema
 	if err == nil {
 		outputSchema, err = prepareNativeJSONOutput(body, endpoint, &r)

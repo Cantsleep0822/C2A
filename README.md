@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 **V1.5.4**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 **V1.5.5**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Claude Code 自动提醒](docs/CLAUDE_CODE_CONTEXT.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 网关支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，可使用本地 SQLite 或 Turso libSQL。网页端决定实际生成速度、可用模型和额度。历史验证记录见[验收记录](docs/VALIDATION.md)。
 

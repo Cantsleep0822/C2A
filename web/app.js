@@ -1481,7 +1481,10 @@ const logTimelineStages = {
   recovery_blocked: "证据续接未能启动或确认",
   web_shell_unverified: "网页沙箱 Bash 的执行状态无法确认，未在本地重放",
   web_tool_unverified: "网页工具状态无法安全还原，未在本地重放",
-  tool_result_system_update: "上游已接收本轮回执及追加系统消息",
+  tool_result_system_update: "上游已接收工具回执及单独附带的客户端更新",
+  cli_context_adapted: "已处理 Claude Code 的独立提醒或模式更新",
+  cli_control_result: "已识别 Claude Code 固定控制回执，按实际状态转述",
+  cli_tool_companion: "已将技能说明或协调消息与用户发言分开标注",
   separate_user_turn: "已确认工具回执并停止原生成，后续用户消息独立提交",
 };
 

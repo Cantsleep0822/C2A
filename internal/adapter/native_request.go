@@ -211,13 +211,15 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	var messages []Message
 	var images []string
 	var responseItems []map[string]json.RawMessage
+	claudeCode := isClaudeCodeClient(c)
 	switch req := input.(type) {
 	case *anthropicRequest:
-		if err := validateNativeSystemMessages(req.Messages); err != nil {
+		r.System, _ = flattenContent(req.System)
+		claudeCode = claudeCode || service.IsClaudeCodeInstructions(r.System)
+		messages, images, err = normalizeAnthropicMessages(req.Messages, claudeCode)
+		if err != nil {
 			return r, err
 		}
-		messages, images = normalizeAnthropicMessages(req.Messages)
-		r.System, _ = flattenContent(req.System)
 		r.SystemProvided = len(req.System) > 0 && string(req.System) != "null"
 	case *openAIChatRequest:
 		messages, images = normalizeOpenAIChatMessages(req.Messages)
@@ -227,14 +229,17 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		if r.SystemProvided && json.Unmarshal(req.Instructions, &r.System) != nil {
 			return r, fmt.Errorf("instructions must be a string")
 		}
+		claudeCode = claudeCode || service.IsClaudeCodeInstructions(r.System)
 		if len(messages) == 0 && !r.SystemProvided {
 			return r, fmt.Errorf("input must contain a message")
 		}
 	}
-	claudeCode := isClaudeCodeClient(c) || service.IsClaudeCodeInstructions(r.System)
-	for _, m := range messages {
-		if nativeInstructionRole(m.Role) {
-			claudeCode = claudeCode || service.IsClaudeCodeInstructions(m.Content)
+	if !claudeCode {
+		for _, m := range messages {
+			if nativeInstructionRole(m.Role) && service.IsClaudeCodeInstructions(m.Content) {
+				claudeCode = true
+				break
+			}
 		}
 	}
 	system := service.NativeSystemInstructions(r.System, claudeCode)
@@ -254,7 +259,11 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 		if nativeInstructionRole(m.Role) {
 			instructions := service.NativeSystemInstructions(m.Content, claudeCode)
 			if claudeCode && m.Role == "system" {
-				instructions = service.StripClaudeCodeMCPUpdate(instructions)
+				update := service.ClaudeCodeSystemUpdate(instructions)
+				if firstResult >= 0 && i > firstResult && instructions != update {
+					r.CLIUpdateAdapted = true
+				}
+				instructions = update
 			}
 			if instructions == "" && strings.TrimSpace(m.Content) != "" {
 				continue // Only transport metadata was present.
@@ -394,31 +403,4 @@ func firstCurrentNativeResult(messages []Message) int {
 		}
 	}
 	return first
-}
-
-func validateNativeSystemMessages(messages []anthropicMessage) error {
-	for i, m := range messages {
-		if !nativeInstructionRole(m.Role) {
-			continue
-		}
-		if len(m.ClearAt) > 0 && string(m.ClearAt) != "null" {
-			return fmt.Errorf("messages[%d].clear_at is not available in the Claude.ai web transport", i)
-		}
-		if len(m.Content) == 0 || m.Content[0] == '"' {
-			continue
-		}
-		var blocks []struct {
-			Type string  `json:"type"`
-			Text *string `json:"text"`
-		}
-		if json.Unmarshal(m.Content, &blocks) != nil {
-			return fmt.Errorf("messages[%d] system content must be a string or text blocks", i)
-		}
-		for _, block := range blocks {
-			if block.Type != "text" || block.Text == nil {
-				return fmt.Errorf("messages[%d] only supports text in system messages in the Claude.ai web transport", i)
-			}
-		}
-	}
-	return nil
 }

@@ -38,7 +38,9 @@ type NativeRequest struct {
 	Results                                         []NativeResult
 	ResultContext, ResultFollowup, ResultSystem     string
 	ResultInline                                    string // Trailing text in the same user message as the receipt.
+	ResultInlineHead                                string `json:"-"` // First sibling block only, before joining any queued user text.
 	ResultClientContext                             bool   `json:"-"`
+	CLIUpdateAdapted                                bool   `json:"-"`
 	SeparateUserTurn                                bool   `json:"-"` // A distinct Chat user message after the last tool receipt.
 	HasToolHistory, Incremental                     bool
 	Managed                                         map[string]ManagedNativeTool

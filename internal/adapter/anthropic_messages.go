@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -40,15 +41,23 @@ func AnthropicMessages(c *gin.Context) {
 
 // normalizeAnthropicMessages 归一化 Anthropic 消息，识别 tool_use / tool_result。
 // 含 tool_result 的 user 消息会被拆成 tool 角色。
-func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
+func normalizeAnthropicMessages(msgs []anthropicMessage, claudeCode bool) ([]Message, []string, error) {
 	out := make([]Message, 0, min(len(msgs), 8))
 	var images []string
 	foundCall := false
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
+		if nativeInstructionRole(m.Role) {
+			var err error
+			out, err = appendAnthropicInstructions(out, m, i, claudeCode)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
 		// Older receipts can contain large images and documents. Keep only
 		// instructions before the call that identifies the retained conversation.
-		if foundCall && !nativeInstructionRole(m.Role) {
+		if foundCall {
 			continue
 		}
 		before := len(out)
@@ -63,7 +72,47 @@ func normalizeAnthropicMessages(msgs []anthropicMessage) ([]Message, []string) {
 	}
 	slices.Reverse(out)
 	slices.Reverse(images)
-	return out, images
+	return out, images, nil
+}
+
+// Validate each instruction once, including history. Keep sibling blocks
+// distinct until the adapter identifies CLI metadata and joins the rest.
+// normalizeAnthropicMessages visits the input and builds out in reverse.
+func appendAnthropicInstructions(out []Message, m anthropicMessage, index int, claudeCode bool) ([]Message, error) {
+	if len(m.ClearAt) > 0 && string(m.ClearAt) != "null" {
+		return out, fmt.Errorf("messages[%d].clear_at is not available in the Claude.ai web transport", index)
+	}
+	if len(m.Content) == 0 {
+		return out, nil
+	}
+	if m.Content[0] == '"' {
+		return append(out, Message{Role: m.Role, Content: receiptString(m.Content)}), nil
+	}
+	var blocks []struct {
+		Type string  `json:"type"`
+		Text *string `json:"text"`
+	}
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		return out, fmt.Errorf("messages[%d] system content must be a string or text blocks", index)
+	}
+	for _, block := range blocks {
+		if block.Type != "text" || block.Text == nil {
+			return out, fmt.Errorf("messages[%d] only supports text in system messages in the Claude.ai web transport", index)
+		}
+	}
+	if len(blocks) > 1 && (!claudeCode || m.Role != "system") {
+		parts := make([]string, len(blocks))
+		for i, block := range blocks {
+			parts[i] = *block.Text
+		}
+		return append(out, Message{Role: m.Role, Content: strings.Join(parts, "\n\n")}), nil
+	}
+	for i := len(blocks) - 1; i >= 0; i-- {
+		if text := *blocks[i].Text; text != "" {
+			out = append(out, Message{Role: m.Role, Content: text})
+		}
+	}
+	return out, nil
 }
 
 // These fields suffice to identify a native call and its receipt. Other

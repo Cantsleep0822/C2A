@@ -782,14 +782,25 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 	}
 	toolsProvided := r.ToolsProvided || r.Tools != nil
-	if (inFlight || r.Continue) && (strings.Contains(r.System, "<total_tokens>") || strings.Contains(r.ResultSystem, "<total_tokens>")) && IsClaudeCodeInstructions(s.system) {
+	if (inFlight || r.Continue) && !r.ClaudeCode && IsClaudeCodeInstructions(s.system) {
 		// A proxy may omit the CLI headers and the original identity on a
-		// minimal receipt. The bound session still identifies the counter.
+		// minimal receipt. Bind only whole reminder frames to this result.
 		system := NativeSystemInstructions(r.System, true)
 		if r.System != "" && system == "" {
 			r.SystemProvided = false
 		}
-		r.System, r.ResultSystem = system, NativeSystemInstructions(r.ResultSystem, true)
+		r.ClaudeCode = true
+		r.System, r.ResultSystem = system, ClaudeCodeSystemUpdate(NativeSystemInstructions(r.ResultSystem, true))
+		if len(r.Results) != 0 && r.ResultContext == "" {
+			if ClaudeCodeReminderOnly(r.ResultInline) {
+				r.ResultContext, r.ResultInline = ClaudeCodeReminderContext(r.ResultInline), ""
+			}
+			if r.ResultInline == "" && ClaudeCodeReminderOnly(r.ResultFollowup) {
+				r.ResultContext = joinNativeText(r.ResultContext, ClaudeCodeReminderContext(r.ResultFollowup))
+				r.ResultFollowup = ""
+			}
+			r.ResultClientContext = r.ResultContext != ""
+		}
 	}
 	systemProvided := r.SystemProvided || r.System != ""
 	if s.restored && ((s.completed.HasTools && !toolsProvided) || (s.completed.HasSystem && !systemProvided)) {
@@ -1103,25 +1114,15 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		}
 		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
 	}
-	if s.quotaFailure != nil && len(r.Results) > 0 {
-		failure := s.quotaFailure
-		for i, result := range r.Results {
-			if i == len(r.Results)-1 {
-				result = withNativeResultContext(result, r.ResultSystem, r.ResultContext, followup, r.ResultClientContext)
-			}
-			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
-		}
-		submissionAttempted = true // Never let a dead result become a fresh SDK retry.
-		return out, failure
-	}
-	if s.closedPending && len(r.Results) > 0 {
-		for i, result := range r.Results {
-			if i == len(r.Results)-1 {
-				result = withNativeResultContext(result, r.ResultSystem, r.ResultContext, followup, r.ResultClientContext)
-			}
+	if (s.quotaFailure != nil || s.closedPending) && len(r.Results) > 0 {
+		for i := range r.Results {
+			result := s.clientReceipt(&r, i, r.ResultSystem, followup)
 			s.keepReceipt(result, nativeReceiptNotSubmitted, s.pendingCalls[result.ID])
 		}
 		submissionAttempted = true // The caller already ran these tools.
+		if s.quotaFailure != nil {
+			return out, s.quotaFailure
+		}
 		failure := &NativeError{Status: 409, Code: "native_stream_closed", NoRetry: true, Message: "The upstream connection closed while waiting for this tool result"}
 		return m.recoverExpiredNativeResult(ctx, s, r, out, failure, emit)
 	}
@@ -1131,10 +1132,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		// following user turn, where it can take effect.
 		receiptSystem = ""
 	}
-	for i, result := range r.Results {
-		if i == len(r.Results)-1 {
-			result = withNativeResultContext(result, receiptSystem, r.ResultContext, followup, r.ResultClientContext)
-		}
+	for i := range r.Results {
+		result := s.clientReceipt(&r, i, receiptSystem, followup)
 		submissionAttempted = true
 		if err = m.submitNativeReceipt(ctx, s, result, s.pendingCalls[result.ID]); err != nil {
 			if failure, ok := err.(*NativeError); ok && failure.Code == "upstream_access_denied" {
@@ -1191,7 +1190,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		r.System = joinNativeText(s.system, r.ResultSystem)
 		systemProvided = true
 		r.Results = nil
-		r.ResultContext, r.ResultInline, r.ResultFollowup, r.ResultSystem = "", "", "", ""
+		r.ResultContext, r.ResultInline, r.ResultInlineHead, r.ResultFollowup, r.ResultSystem = "", "", "", "", ""
 		if r.Thinking.EffortField == "" && s.thinking.Explicit {
 			r.Thinking = s.thinking
 		}
@@ -1479,11 +1478,34 @@ func joinNativeText(current, update string) string {
 	return current + "\n\n" + update
 }
 
-// The web receiver accepts a single tool_result, with no sibling system role.
-// Keep system updates separate. Append CLI metadata after the unmodified
-// output and preserve the role of genuine accompanying user text.
-func withNativeResultContext(result NativeResult, systemText, accompanying, followup string, clientContext bool) NativeResult {
-	if systemText == "" && accompanying == "" && followup == "" {
+// The web receiver accepts one tool_result and no sibling system role.
+// Keep the output first for the CLI, then append the client's separate
+// reminders. Their delimiters are presentation, never authority to act.
+func (s *nativeSession) clientReceipt(r *NativeRequest, index int, systemText, followup string) NativeResult {
+	result := r.Results[index]
+	if index != len(r.Results)-1 {
+		return result
+	}
+	accompanying := r.ResultContext
+	var reminder, companion string
+	if r.ClaudeCode {
+		result, companion = s.cliReceipt(r, result, systemText, r.ResultInlineHead)
+		if r.ResultClientContext {
+			reminder, accompanying = accompanying, ""
+		}
+		if systemText != "" {
+			if !ClaudeCodeReminderOnly(systemText) {
+				systemText = "<system-reminder>\n" + systemText + "\n</system-reminder>"
+			}
+			reminder = joinNativeText(reminder, systemText)
+		}
+		systemText = ""
+		if companion != "" {
+			followup = strings.TrimPrefix(strings.TrimPrefix(followup, r.ResultInlineHead), "\n\n")
+			r.Observe.record(NativeObservation{Stage: "cli_tool_companion", Reason: s.pendingCalls[result.ID].Name})
+		}
+	}
+	if systemText == "" && accompanying == "" && reminder == "" && companion == "" && followup == "" {
 		return result
 	}
 	var output []any
@@ -1501,13 +1523,13 @@ func withNativeResultContext(result NativeResult, systemText, accompanying, foll
 		}
 	}
 	blocks := make([]any, 0, len(output)+2)
-	if systemText != "" || accompanying != "" && !clientContext {
+	if systemText != "" || accompanying != "" {
 		var heading strings.Builder
 		if systemText != "" {
 			heading.WriteString("Client context:\n")
 			heading.WriteString(systemText)
 		}
-		if accompanying != "" && !clientContext {
+		if accompanying != "" {
 			if heading.Len() > 0 {
 				heading.WriteString("\n\n")
 			}
@@ -1518,8 +1540,11 @@ func withNativeResultContext(result NativeResult, systemText, accompanying, foll
 		blocks = append(blocks, map[string]any{"type": "text", "text": heading.String()})
 	}
 	blocks = append(blocks, output...)
-	if clientContext && accompanying != "" {
-		blocks = append(blocks, map[string]any{"type": "text", "text": "Client context:\n" + accompanying})
+	if companion != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": companion})
+	}
+	if reminder != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": reminder})
 	}
 	if followup != "" {
 		blocks = append(blocks, map[string]any{"type": "text", "text": "User message:\n" + followup})

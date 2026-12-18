@@ -84,7 +84,11 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 		}
 	}
 	if addToolNote {
-		instructions = append(instructions, "Use the client's tools for its workspace. The web sandbox has a separate filesystem.")
+		note := "Use the client's tools for its workspace. The web sandbox has a separate filesystem."
+		if r.ClaudeCode {
+			note = "Use declared client tools for Claude Code. Web tools, UI and files are separate."
+		}
+		instructions = append(instructions, note)
 	} else if plan.sandbox && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools) {
 		instructions = append(instructions, "The client now explicitly allows hosted code execution.")
 	}
