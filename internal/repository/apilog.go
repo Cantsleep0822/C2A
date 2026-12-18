@@ -155,6 +155,7 @@ type NativeLogDiagnostics struct {
 	BufferedOutput        bool                 `json:"buffered_output,omitempty"`
 	BufferedToolOutput    bool                 `json:"buffered_tool_output,omitempty"`
 	WebToolCalls          int                  `json:"web_tool_calls,omitempty"`
+	WebToolErrors         int                  `json:"web_tool_errors,omitempty"`
 	WebSearchLimits       bool                 `json:"web_search_limits,omitempty"`
 	RecoveryBlockedReason string               `json:"recovery_blocked_reason,omitempty"`
 	PreviousFailure       bool                 `json:"previous_failure,omitempty"`

@@ -358,6 +358,14 @@ func webInternalTool(name string) bool {
 	return webQueryTool(name)
 }
 
+// Diagnostic names never grant permission to run or transfer a web tool.
+func webToolLabel(name string) string {
+	if webInternalTool(name) || name == "end_conversation" || name == "suggest_web_search_enable" {
+		return name
+	}
+	return "unknown"
+}
+
 // These lookups and suggestion cards can have a self-contained text
 // result. This list grants no authority to run them or approve a connector.
 func webQueryTool(name string) bool {
@@ -475,6 +483,32 @@ func ClaudeCodeReminderOnly(text string) bool {
 		text = strings.TrimSpace(rest)
 	}
 	return true
+}
+
+// Claude Code can attach a server's free-form usage notes to an environment
+// update after a tool result. Web tool_result has no separate system role.
+// Match only the generated section of an inline CLI system message. Keep
+// the environment and subsequent client sections, never inspect the output.
+const cliMCPSection = "# MCP Server Instructions\n\nThe following MCP servers have provided instructions for how to use their tools and resources:\n\n## "
+
+func StripClaudeCodeMCPUpdate(text string) string {
+	if !strings.Contains(text, "# MCP Server Instructions") {
+		return text
+	}
+	normalized := strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n")
+	before, servers, found := strings.Cut(normalized, cliMCPSection)
+	if !found || before != "" && (!strings.HasPrefix(before, "# Environment update\n") || !strings.HasSuffix(before, "\n\n")) {
+		return text
+	}
+	name, instructions, found := strings.Cut(servers, "\n")
+	if !found || strings.TrimSpace(name) == "" || strings.TrimSpace(instructions) == "" {
+		return text
+	}
+	// There is no closing delimiter. Later paragraphs may contain a plan
+	// mode restriction or another client notice with no heading. Only the
+	// directly attributed paragraph belongs unambiguously to the server.
+	_, remaining, _ := strings.Cut(instructions, "\n\n")
+	return joinNativeText(strings.TrimSpace(before), strings.TrimSpace(remaining))
 }
 
 // Claude Code's counters are request metadata, including when they follow a

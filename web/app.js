@@ -1409,8 +1409,10 @@ const logRequestKinds = {
   claude_agent: "Claude Agent SDK 子代理",
   claude_code_turn: "Claude Code 主调用",
   claude_code_web_search: "Claude Code 网页搜索",
+  claude_code_web_fetch: "Claude Code 网页摘要",
   permission_check: "Auto Mode 权限审查",
   session_title: "会话标题",
+  session_name: "会话短名称",
   workflow_agent: "Workflow 子代理",
 };
 
@@ -1427,6 +1429,10 @@ const logTimelineStages = {
   current_tool_pending: "原生成仍在等待回执。当前工具",
   web_tool_history_verified: "已按调用 ID、参数和结果核对先前的网页工具",
   web_tool_observed: "网页内部调用，未交给客户端",
+  web_tool_error: "网页内部工具返回错误",
+  workflow_reply_only: "此 Workflow 步骤只需回复，已收起普通工具，保留已声明的结构化返回通道",
+  workflow_tool_blocked: "上游在仅需回复的步骤中请求了额外工具，网关已停止交付",
+  client_tools_deferred: "客户端在工具执行期间新增了工具，下一次打开网页生成时更新工具列表",
   account_setup_denied: "账号准备阶段被上游拒绝",
   tool_receiver_denied: "原会话回执接口拒绝访问",
   quota_observed: "上游返回限制信号",
@@ -1451,7 +1457,8 @@ const logTimelineStages = {
   recovery_attempts_exhausted: "本次换号已达到候选尝试上限",
   recovery_web_tool_blocked: "拦截到未注册的网页工具，正在核实是否已执行",
   web_approval_wait: "等待网页工具返回或确认是否需要授权",
-  web_approval_declined: "网页授权未展示，已拒绝本次请求并等待上游继续",
+  web_approval_declined: "网关按策略拒绝网页授权，未向用户弹窗。上游可能显示为“用户拒绝”",
+  web_approval_list_once: "网关允许列出一次公开 MCP 资源目录，本次授权不含读取内容",
   web_approval_once: "按部署配置批准一次只读资源查询",
   web_approval_already_resolved: "网页授权已失效或由其他页面处理，正在核对工具结果",
   web_approval_unconfirmed: "未能确认授权应答，等待原流返回，不重复提交",
@@ -1725,6 +1732,11 @@ function effortSource(d) {
     d.web_generation?.existing ? "沿用的网页生成" : "网页生成参数");
 }
 
+function blockedDuplicate(log) {
+  return !log.success && !!log.original_request_id && !log.native_diagnostics?.web_generation &&
+    logErrorFields(log)?.code === "native_request_already_processed";
+}
+
 function logEffort(d) {
   const web = d?.web_generation;
   const level = d?.effort || web?.effort;
@@ -1772,15 +1784,15 @@ function logNativeDetails(log) {
       : "本记录为独立审查请求，动作是否执行以客户端回执为准。") : ""}
     ${web ? logMeta(web.existing ? "沿用的网页模型" : "已发送的网页模型", web.model) : ""}
     ${web?.workspace ? logMeta("客户端工作区保护", workspaceLabels[web.workspace] || "未确认", "仅限本会话。网页设置回显不能保证上游不会选择沙箱工具，网关仍核验工具归属。") : ""}
-    ${web?.existing ? logMeta("网页请求", "沿用已有生成", "本次没有重新发送生成提示词或工具定义") : web?.prompt_bytes != null ? logMeta("网页提示词", `${logNumbers.format(web.prompt_bytes)} 字节 · ${web.tool_count || 0} 个工具`, `最近一次已打开的生成 · 前置指令 ${logNumbers.format(web.prefix_bytes || 0)} 字节（含调用方系统指令） · 工具定义、图片和回执另计`) : ""}
-    ${d.effort || web?.effort ? logMeta("思考强度", d.effort === "auto" ? "自动 (auto)" : d.effort || web.effort, effortSource(d)) : ""}
+    ${web?.existing ? logMeta("网页请求", `沿用已有生成 · ${web.tool_count || 0} 个工具`, "本次没有重新发送生成提示词或工具定义") : web?.prompt_bytes != null ? logMeta("网页提示词", `${logNumbers.format(web.prompt_bytes)} 字节 · ${web.tool_count || 0} 个工具`, `最近一次已打开的生成 · 前置指令 ${logNumbers.format(web.prefix_bytes || 0)} 字节（含调用方系统指令） · 工具定义、图片和回执另计`) : ""}
+    ${d.effort || web?.effort ? logMeta(blockedDuplicate(log) ? "重试请求档位" : "思考强度", d.effort === "auto" ? "自动 (auto)" : d.effort || web.effort, blockedDuplicate(log) ? "重复请求未发给上游，实际档位见原请求" : effortSource(d)) : ""}
     ${d.output_limit ? logMeta("客户端输出上限", `${logNumbers.format(d.output_limit.value)} Token`, `${d.output_limit.field} · 网页端自行控制上限`) : ""}
     ${d.terminal_tool ? logMeta("终止型工具已交付", d.terminal_tool, `${fmtLogDuration(d.terminal_wait_ms)} 回执宽限期 · 客户端结果以本地记录为准`) : ""}
     ${toolTimingDetails(log)}
     ${d.buffered_tool_output ? logMeta("工具参数交付", "完整校验后集中交付", "缓冲期间不发布可执行工具参数 · 不计算生成 TPS") : ""}
     ${log.stop_reason === "tool_use_limit" ? logMeta("工具次数上限", "当前生成已结束", "已保留上游返回的正文，工作流是否完成请核对终止型工具") : ""}
     ${d.web_search_limits ? logMeta("网页搜索限制", "网关校验", "按请求核对搜索次数或来源。网页端可能已经发出查询，不能保证访问或计费上限。") : ""}
-    ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次`, "由上游处理，未交给客户端执行") : ""}
+    ${d.web_tool_calls ? logMeta("网页内部工具", `${d.web_tool_calls} 次${d.web_tool_errors ? ` · ${d.web_tool_errors} 条错误回执` : ""}`, "由上游处理，网页卡片和授权弹窗不会自动同步到客户端") : ""}
     ${log.original_request_id && log.cause_code === "request_cancelled" ? logMeta("重复请求", "原连接中断，交付情况不确定", "本次未重新执行。请核对原请求编号及本地工具结果。") : d.previous_failure ? logMeta("失败状态来源", "沿用原会话失败", "本次未发起新的上游生成") : ""}
     ${d.recovery_blocked_reason ? logMeta("未能续接的原因", logRecoveryReasons[d.recovery_blocked_reason] || d.recovery_blocked_reason, d.previous_failure ? "原失败记录中的原因" : "本次续接诊断") : ""}
     ${d.recovery_bytes ? logMeta("恢复记录正文", `${logNumbers.format(d.recovery_bytes)} 字节`, `${taskKind} · 含图片引用，不含图片数据`) : ""}
@@ -2006,6 +2018,9 @@ async function loadLogs(background = false) {
         const firstTone = first === 0 ? "muted" : first <= 3000 ? "ok" : first <= 10000 ? "warn" : "err";
         const firstLabel = firstFrameLabel(l);
         const failedResults = Number(l.native_diagnostics?.tool_result_errors) || 0;
+        const webErrors = Number(l.native_diagnostics?.web_tool_errors) || 0;
+        const gatewayDeclined = l.native_diagnostics?.timeline?.some(item => item.stage === "web_approval_declined");
+        const webWarning = gatewayDeclined ? "网关拒绝网页授权" : webErrors ? `网页工具报错 ${webErrors} 次` : "";
         const receiptLabel = l.native_diagnostics?.unavailable_checks ? "审查不可用" : `收到 ${failedResults} 条错误回执`;
         const subject = l.native_diagnostics?.review_subject;
         const kind = l.native_diagnostics?.request_kind === "permission_check" && Object.hasOwn(reviewLabels, subject)
@@ -2021,10 +2036,10 @@ async function loadLogs(background = false) {
         <td class="log-time"><time datetime="${esc(l.created_at)}">${esc(fmtTime(l.created_at))}</time></td>
         <td>${l.account ? `<button class="log-copy log-account" data-copy="${esc(l.account)}" title="${esc(l.account)} · 点击复制">${esc(l.account)}</button>` : '<span class="log-secondary">未分配</span>'}</td>
         <td>${l.model ? `<button class="log-copy log-model" data-copy="${esc(l.model)}" title="${esc(l.model)} · 点击复制"><img src="/static/claude.svg" alt="" width="15" height="15"><span>${esc(l.model)}</span></button>` : `<span class="log-secondary" title="${esc(`${l.method || ""} ${l.path || l.endpoint || ""}`.trim())}">${l.source === "mirror" ? "镜像请求" : "未调用模型"}</span>`}
-          ${logEffort(l.native_diagnostics)}</td>
+          ${blockedDuplicate(l) ? '<span class="log-effort muted">未再次生成</span>' : logEffort(l.native_diagnostics)}</td>
         <td class="log-mode"><span class="log-source">${l.source === "mirror" ? "镜像网页" : "兼容 API"}</span><span class="${l.stream ? "is-stream" : ""}">${logIngressFailure(l) ? "未解析" : l.stream ? "流式" : "非流式"}</span>${kind ? `<span class="log-request-kind">${esc(kind)}</span>` : ""}</td>
         <td class="log-tps">${logBufferedOutput(l) ? "缓冲" : l.tps > 0 ? l.tps.toFixed(1) : "—"}</td>
-        <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span>${failedResults ? `<small class="log-receipt-warning">${receiptLabel}</small>` : ""}</td>
+        <td class="log-status-col"><span class="log-status ${statusTone}">${outcome}${l.status_code ? ` · ${l.status_code}` : ""}</span>${failedResults ? `<small class="log-receipt-warning">${receiptLabel}</small>` : ""}${webWarning ? `<small class="log-receipt-warning">${esc(webWarning)}</small>` : ""}</td>
         <td class="log-token">${usageState ? `<span class="log-secondary">${usageState}</span>` : hasUsage ? `<b>${logNumbers.format(l.input_tokens)}</b><i>/</i><b>${logNumbers.format(output)}</b>` : '<span class="log-secondary">—</span>'}</td>
         <td class="log-performance"><span class="log-latency ${firstTone}"><small>${firstLabel}</small><b>${fmtSeconds(first)}</b></span><span class="log-latency ${durationTone}"><small>总计</small><b>${fmtSeconds(total)}</b></span></td>
         <td class="log-details"><button class="log-open act-log-detail" data-id="${l.id}" aria-label="查看调用 ${l.id} 详情" title="${esc(error)}">${error ? `<span class="log-error-preview">${esc(error)}</span>` : "查看详情"}</button></td>

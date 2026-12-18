@@ -16,7 +16,7 @@ func (r *NativeRequest) clientWorkspace() bool {
 	if r.ContainerID != "" {
 		return false
 	}
-	if r.NoTools {
+	if r.NoTools || r.workflowReplyOnly {
 		return true
 	}
 	if len(r.Tools) == 0 {

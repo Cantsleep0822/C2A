@@ -209,6 +209,9 @@ func serveNative(c *gin.Context, raw json.RawMessage, options *nativeOptions, en
 	if err == nil {
 		outputSchema, err = prepareNativeJSONOutput(body, endpoint, &r)
 	}
+	if err == nil && outputSchema == nil && nativeRequestKind(r.System) == "workflow_agent" {
+		r.LimitWorkflowTools()
+	}
 	defer func() {
 		if timing.progress != nil {
 			defer liveNativeStreams.Delete(timing.progress.requestID)
@@ -664,13 +667,7 @@ func logNative(c *gin.Context, raw json.RawMessage, endpoint, model string, stre
 			diagnostics.Ingress = ingress
 		}
 	}
-	diagnostics.RequestKind = nativeRequestKind(r.System)
-	if diagnostics.RequestKind == "claude_code_turn" && len(r.Tools) == 1 && len(r.Results) == 0 {
-		typ, _ := r.Tools[0]["type"].(string)
-		if family, server := service.BuiltinToolKind(typ); server && family == "web_search" {
-			diagnostics.RequestKind = "claude_code_web_search"
-		}
-	}
+	diagnostics.RequestKind = nativeLogRequestKind(r)
 	if diagnostics.RequestKind == "permission_check" {
 		diagnostics.ReviewSubject = nativeReviewSubject(r.Text)
 		diagnostics.ReviewDefaultEffort = r.Thinking.EffortField == "" && !r.Thinking.Explicit && r.Thinking.Effort == "high"

@@ -98,27 +98,62 @@ func prepareNativeJSONOutput(body map[string]json.RawMessage, endpoint string, r
 	return schema, nil
 }
 
+// Some web models format a text answer as Markdown even when the caller
+// requested JSON. Accept one entire fenced document, never a JSON-looking
+// substring of prose or a fragment of a tool argument.
+func nativeJSONText(text string) string {
+	trimmed := strings.Trim(text, " \t\r\n")
+	open, rest, ok := strings.Cut(trimmed, "\n")
+	if !ok || !strings.HasPrefix(open, "```") {
+		return text
+	}
+	language := strings.Trim(open[3:], " \t\r")
+	if language != "" && !strings.EqualFold(language, "json") {
+		return text
+	}
+	last := strings.LastIndexByte(rest, '\n')
+	if last < 0 || strings.Trim(rest[last+1:], " \t\r") != "```" {
+		return text
+	}
+	return rest[:last]
+}
+
 func validatedNativeJSONOutput(schema *jsonschema.Schema, out service.NativeTurn) (string, error) {
+	const maxAnswer = 1 << 20
+	invalid := &service.NativeError{Status: 502, Code: "native_structured_output_invalid", Message: "Claude.ai did not return a complete JSON object matching the requested schema"}
 	var answer strings.Builder
 	for _, block := range out.Blocks {
 		if block.WebInternal {
 			continue
 		}
-		if out.StopReason == "tool_use" && block.Type == "tool_use" && block.Name == nativeJSONOutputTool {
-			answer.Write(block.Input)
-		}
-		if out.StopReason == "end_turn" && block.Type == "text" {
-			answer.WriteString(block.Text)
-		}
-	}
-	if answer.Len() <= 1<<20 {
-		value, err := jsonschema.UnmarshalJSON(strings.NewReader(answer.String()))
-		if _, ok := value.(map[string]any); err == nil && ok && schema.Validate(value) == nil {
-			encoded, err := json.Marshal(value)
-			if err == nil {
-				return string(encoded), nil
+		switch {
+		case out.StopReason == "tool_use" && block.Type == "tool_use" && block.Name == nativeJSONOutputTool:
+			if answer.Len() != 0 || len(block.Input) > maxAnswer {
+				return "", invalid
 			}
+			answer.Write(block.Input)
+		case out.StopReason == "end_turn" && block.Type == "text":
+			if len(block.Text) > maxAnswer-answer.Len() {
+				return "", invalid
+			}
+			answer.WriteString(block.Text)
+		default:
+			continue
+		}
+		if block.ToolBlocked || block.Field("cut_off") == true || block.Field("truncated") == true {
+			return "", invalid
 		}
 	}
-	return "", &service.NativeError{Status: 502, Code: "native_structured_output_invalid", Message: "Claude.ai did not return a complete JSON object matching the requested schema"}
+	document := answer.String()
+	if out.StopReason == "end_turn" {
+		document = nativeJSONText(document)
+	}
+	value, err := jsonschema.UnmarshalJSON(strings.NewReader(document))
+	if _, ok := value.(map[string]any); err == nil && ok && schema.Validate(value) == nil {
+		encoded, err := json.Marshal(value)
+		if err == nil {
+			return string(encoded), nil
+		}
+	}
+	return "", invalid
 }

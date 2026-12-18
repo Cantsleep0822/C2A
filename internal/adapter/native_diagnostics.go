@@ -52,11 +52,38 @@ func nativeRequestKind(system string) string {
 		return "claude_agent"
 	case !hasIdentity:
 		return ""
+	case strings.HasPrefix(instructions, "Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation.") &&
+		strings.Contains(instructions, `Return JSON with a "name" field.`):
+		return "session_name"
 	case strings.HasPrefix(instructions, "You are a subagent spawned by a workflow orchestration script."):
 		return "workflow_agent"
 	default:
 		return "claude_code_turn"
 	}
+}
+
+// WebFetch sends the downloaded page in the user message. The client identity
+// alone is shared with normal turns, so use the wrapper for logging only.
+func nativeLogRequestKind(r service.NativeRequest) string {
+	kind := nativeRequestKind(r.System)
+	if kind != "claude_code_turn" || len(r.Results) != 0 || r.HasToolHistory {
+		return kind
+	}
+	if len(r.Tools) == 1 {
+		typ, _ := r.Tools[0]["type"].(string)
+		if family, server := service.BuiltinToolKind(typ); server && family == "web_search" {
+			return "claude_code_web_search"
+		}
+	}
+	if len(r.Tools) == 0 && strings.TrimSpace(r.System) == "You are Claude Code, Anthropic's official CLI for Claude." {
+		if page, ok := strings.CutPrefix(strings.TrimSpace(r.Text), "Web page content:\n---\n"); ok {
+			_, prompt, closed := strings.Cut(page, "\n---\n")
+			if closed && strings.Contains(prompt, "\nProvide a concise response based only on the content above. In your response:") {
+				return "claude_code_web_fetch"
+			}
+		}
+	}
+	return kind
 }
 
 // Classify only the last complete review entry, after dispatch. Keep the
@@ -166,6 +193,11 @@ func (trace *nativeCallTrace) observe(event service.NativeObservation) {
 	case "web_tool_observed":
 		trace.details.WebToolCalls++
 		if trace.details.WebToolCalls > 16 {
+			return
+		}
+	case "web_tool_error":
+		trace.details.WebToolErrors++
+		if trace.details.WebToolErrors > 16 {
 			return
 		}
 	case "recovery_image_accepted":

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -59,18 +60,21 @@ func (w *webToolWait) track(b NativeBlock, observe NativeObserver) {
 	(*w)[b.ID] = pending
 }
 
-// Optional operator authorization is restricted to the two read-only
-// resource operations, an exact public source, and a single request. Never
-// approve by name alone, follow a model-supplied URL or save a preference.
+// The default covers only one listing of a built-in public catalog. An
+// explicit deployment setting replaces it, including an empty deny-all list.
+// Reading a resource always requires operator opt-in.
 func allowResourceOnce(b NativeBlock, key string) bool {
-	if b.Name != key || (b.Name != "list_mcp_resources" && b.Name != "read_resource_link") ||
+	if !b.WebInternal || b.Type != "server_tool_use" || b.ID == "" || b.Name != key || b.Field("approval_key") != key ||
+		(b.Name != "list_mcp_resources" && b.Name != "read_resource_link") || nativeWebIncomplete(b) ||
 		b.Field("mcp_auth_required") != nil || b.Field("mcp_elicitation") != nil || b.Field("connector_id") != nil ||
-		b.Field("approval_decline_by_default") == true || b.Field("mcp_server_url") != nil ||
+		b.Field("mcp_server_url") != nil || b.Field("mcp_server_id") != nil || b.Field("connector_url") != nil ||
 		b.Field("approval_notices") != nil || b.Field("approval_rich_notices") != nil || b.Field("file_inputs") != nil {
 		return false
 	}
-	sources := os.Getenv("CLAUDE_WEB_READONLY_SOURCES")
-	if sources == "" {
+	if origin := b.Field("tool_origin"); origin != nil && origin != "first_party" {
+		return false
+	}
+	if decline := b.Field("approval_decline_by_default"); decline != nil && decline != false {
 		return false
 	}
 	args := make(map[string]string, 2)
@@ -96,6 +100,9 @@ func allowResourceOnce(b NativeBlock, key string) bool {
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
 		return false
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
 	source := args["source"]
 	if source != "Claude Docs" && source != "visualize" {
 		return false
@@ -107,8 +114,14 @@ func allowResourceOnce(b NativeBlock, key string) bool {
 	if len(options) != 1 || options[0] != "once" {
 		return false
 	}
+	sources, configured := os.LookupEnv("CLAUDE_WEB_READONLY_SOURCES")
+	listing := b.Name == "list_mcp_resources"
+	if !configured {
+		return listing
+	}
 	for entry := range strings.SplitSeq(sources, ",") {
-		if strings.TrimSpace(entry) == source {
+		entry = strings.TrimSpace(entry)
+		if entry == source || listing && entry == "list:"+source {
 			return true
 		}
 	}
@@ -227,6 +240,9 @@ func (w webToolWait) expire(ctx context.Context, backend NativeBackend, observe 
 		stage := "web_approval_declined"
 		if d.allowOnce {
 			stage = "web_approval_once"
+			if d.name == "list_mcp_resources" {
+				stage = "web_approval_list_once"
+			}
 		}
 		var failure *NativeError
 		if err != nil {

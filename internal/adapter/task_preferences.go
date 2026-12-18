@@ -15,7 +15,7 @@ func taskPreference(kind string) modelPreference {
 	case "permission_check":
 		cfg := config.Get()
 		return modelPreference{cfg.AutoModeModel, cfg.AutoModeEffort, "config.auto_mode_effort"}
-	case "session_title":
+	case "session_title", "session_name":
 		cfg := config.Get()
 		return modelPreference{cfg.SessionTitleModel, cfg.SessionTitleEffort, "config.session_title_effort"}
 	}

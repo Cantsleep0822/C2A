@@ -82,7 +82,7 @@ func (b *claudeNativeBackend) completionPrompt(r NativeRequest, first, addToolNo
 		}
 	}
 	if addToolNote {
-		instructions = append(instructions, "Use only client tools. Skip the web sandbox even in tests.")
+		instructions = append(instructions, "Use the client's tools for its workspace. The web sandbox has a separate filesystem.")
 	} else if plan.sandbox && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools) {
 		instructions = append(instructions, "The client now explicitly allows hosted code execution.")
 	}
@@ -193,7 +193,11 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	b.completionID = ""
 	b.omittedTools = nil
 	b.webGeneration = repository.NativeWebGeneration{}
-	plan, err := webNativeTools(r.Tools)
+	tools := r.Tools
+	if r.ClaudeCode {
+		tools = describeClientMCPTools(tools)
+	}
+	plan, err := webNativeTools(tools)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +258,7 @@ func (b *claudeNativeBackend) Open(ctx context.Context, parent string, r NativeR
 	}
 	// Temporarily hiding tools does not remove their workspace note from this branch.
 	hadToolNote := !first && (b.toolNoteSent || b.promptState != nil && b.promptState.ClientTools && b.promptState.Workspace != "")
-	addToolNote := !hadToolNote && !r.Continue && local && len(r.Tools) > 0
+	addToolNote := !hadToolNote && !r.Continue && !r.workflowReplyOnly && local && len(r.Tools) > 0
 	// Keep system instructions in conversation history. The web style can be
 	// ignored by upstream defaults, so duplicating the same input there adds no
 	// guarantee. Reintroduce system instructions only when their value changes.

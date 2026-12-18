@@ -1,6 +1,6 @@
 # claude2api
 
-当前版本为 **V1.5.3**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
+当前版本为 **V1.5.4**。三个接口统一使用 native 网页结构化协议，保留限额换号和工具回执续接。[更新记录](CHANGELOG.md) · [工具兼容范围](docs/NATIVE_TOOLS.md) · [Render 部署](docs/DEPLOY_RENDER.md) · [Cloudflare Tunnel 配置](docs/DEPLOY_CLOUDFLARE_TUNNEL.md)
 
 网关支持 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，可使用本地 SQLite 或 Turso libSQL。网页端决定实际生成速度、可用模型和额度。历史验证记录见[验收记录](docs/VALIDATION.md)。
 
@@ -58,7 +58,9 @@
 | 用途 | 模型配置 | 强度配置 |
 | --- | --- | --- |
 | Auto Mode 安全审查 | `auto_mode_model` | `auto_mode_effort` |
-| 会话标题 | `session_title_model` | `session_title_effort` |
+| 会话标题和会话短名称 | `session_title_model` | `session_title_effort` |
+
+网页端与 Claude Code 各有自己的 MCP 资源目录。默认允许网页端单次列出 `Claude Docs` 和 `visualize` 的公开目录。部署环境中显式设置 `CLAUDE_WEB_READONLY_SOURCES=` 会关闭自动批准，旧版显式空值在升级后仍有效。权限范围与配置示例见[网页资源授权与工具归属](docs/NATIVE_TOOLS.md#网页资源授权与工具归属)。
 
 ## 服务功能
 

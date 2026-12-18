@@ -253,6 +253,9 @@ func prepareNative(c *gin.Context, raw json.RawMessage, body map[string]json.Raw
 	for i, m := range messages {
 		if nativeInstructionRole(m.Role) {
 			instructions := service.NativeSystemInstructions(m.Content, claudeCode)
+			if claudeCode && m.Role == "system" {
+				instructions = service.StripClaudeCodeMCPUpdate(instructions)
+			}
 			if instructions == "" && strings.TrimSpace(m.Content) != "" {
 				continue // Only transport metadata was present.
 			}

@@ -34,6 +34,7 @@ type NativeRequest struct {
 	Tools                                           []map[string]any
 	ToolsProvided, SystemProvided                   bool
 	ClaudeCode, NoTools, PermissionCheck            bool `json:"-"`
+	workflowReplyOnly                               bool
 	Results                                         []NativeResult
 	ResultContext, ResultFollowup, ResultSystem     string
 	ResultInline                                    string // Trailing text in the same user message as the receipt.

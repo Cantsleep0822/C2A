@@ -42,6 +42,37 @@ type webToolPlan struct {
 	fallbackOmissions    []string
 }
 
+// The website also advertises a different MCP catalog. Describe the scope
+// on the client declarations themselves. Leave schema, name, ID, input and
+// the session's immutable registry untouched.
+func describeClientMCPTools(tools []map[string]any) []map[string]any {
+	var wire []map[string]any
+	for i, tool := range tools {
+		var scope string
+		switch tool["name"] {
+		case "WaitForMcpServers":
+			scope = "Connection status is for Claude Code. Newly connected tools become available on the next model generation."
+		case "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool":
+			scope = "This tool accesses Claude Code's MCP servers. The web app has a separate resource catalog."
+		default:
+			continue
+		}
+		description, ok := tool["description"].(string)
+		if !ok {
+			continue
+		}
+		if wire == nil {
+			wire = append([]map[string]any(nil), tools...)
+		}
+		wire[i] = maps.Clone(tool)
+		wire[i]["description"] = scope + "\n" + description
+	}
+	if wire == nil {
+		return tools
+	}
+	return wire
+}
+
 func webNativeTools(tools []map[string]any) (webToolPlan, error) {
 	overrides := map[string]WebToolOverride{}
 	if value := os.Getenv("CLAUDE_WEB_TOOL_OVERRIDES"); value != "" {

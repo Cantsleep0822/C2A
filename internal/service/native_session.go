@@ -97,6 +97,7 @@ type nativeSession struct {
 	terminalToolPending                       bool
 	clientWorkspace                           bool
 	noTools                                   bool
+	workflowReplyOnly                         bool
 	permissionCheck                           bool // Immutable while the session is in the pool.
 	callIDs                                   []string
 	lastClientCall, lastServerCall            string
@@ -1091,7 +1092,15 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	out.NoModelUsage = false // A completion or receipt can now reach the model.
 	previousTools := s.nextTools
+	if r.Continue && s.workflowReplyOnly {
+		// The CLI may resend all tools after pause_turn. Keep the original scope.
+		r.workflowReplyOnly = true
+		r.Tools, r.Managed, r.Freeform = s.tools, s.managed, s.freeform
+	}
 	if toolsProvided {
+		if s.events != nil && !s.workflowReplyOnly && r.ClaudeCode && len(r.Tools) > len(s.tools) && (previousTools == nil || len(previousTools.tools) != len(r.Tools)) {
+			r.Observe.record(NativeObservation{Stage: "client_tools_deferred"})
+		}
 		s.nextTools = &nativeToolConfig{tools: r.Tools, managed: r.Managed, freeform: r.Freeform}
 	}
 	if s.quotaFailure != nil && len(r.Results) > 0 {
@@ -1358,6 +1367,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 		s.system, s.thinking, s.paused = r.System, r.Thinking, false
 		s.clientWorkspace = r.clientWorkspace()
 		s.noTools = r.NoTools
+		s.workflowReplyOnly = r.workflowReplyOnly
 		s.restored, s.parentKnown = false, false
 		done := make(chan struct{})
 		s.readerDone = done
@@ -1701,6 +1711,12 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 					return out, nativeProtocolError("unsupported content block " + protocolLabel(b.Type))
 				}
 				if b.Type == "tool_use" || b.Type == "server_tool_use" {
+					if s.workflowReplyOnly && (b.Type != "tool_use" || b.Name != "StructuredOutput" ||
+						b.Field("tool_origin") == "first_party" || !nativeTerminalClientTool(b.Name, s.tools, s.system)) {
+						observe.record(NativeObservation{Stage: "workflow_tool_blocked"})
+						return out.rejectTool(b, &NativeError{Status: 422, Code: "native_workflow_tool_blocked", NoRetry: true,
+							Message: "The workflow step only requested an answer. The gateway did not dispatch the unexpected tool"})
+					}
 					if s.noTools {
 						return out.rejectTool(b, &NativeError{Status: 422, Code: "native_tool_choice_violated", NoRetry: true,
 							Message: "The website selected a tool despite tool_choice=none. No tool was dispatched to the client"})
@@ -1765,11 +1781,7 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 						s.webCalls[b.ID] = true
 						// Keep the timeline useful without storing arbitrary names,
 						// tool arguments, approval keys or connector metadata.
-						label := "unknown"
-						if webInternalTool(b.Name) {
-							label = b.Name
-						}
-						observe.record(NativeObservation{Stage: "web_tool_observed", Reason: label})
+						observe.record(NativeObservation{Stage: "web_tool_observed", Reason: webToolLabel(b.Name)})
 					}
 					// Public and hidden server calls both require a matching result.
 					if b.Type == "server_tool_use" {
@@ -1906,6 +1918,9 @@ func (m *NativeManager) readTurn(ctx context.Context, s *nativeSession, initial 
 				if ServerResultType(b.Type) || b.Type == "tool_result" {
 					id, _ := b.Field("tool_use_id").(string)
 					delete(s.serverPending, id)
+					if b.WebInternal && b.Field("is_error") == true {
+						observe.record(NativeObservation{Stage: "web_tool_error", Reason: webToolLabel(s.serverCalls[id])})
+					}
 					if b.Type == "tool_result" && !b.WebInternal && webSandboxName(b.InternalName) != "" {
 						normalizeSandboxResult(b)
 						if emit != nil {

@@ -118,6 +118,20 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 		kept := list[:0]
 		for i, message := range list {
 			object, _ := message.(map[string]any)
+			if cli && object["role"] == "system" {
+				// This is the detached recovery copy. Do not bring filtered
+				// server usage notes back through a later quota handoff.
+				if text, ok := object["content"].(string); ok {
+					object["content"] = StripClaudeCodeMCPUpdate(text)
+				} else if parts, ok := object["content"].([]any); ok {
+					for _, part := range parts {
+						block, _ := part.(map[string]any)
+						if text, ok := block["text"].(string); ok && block["type"] == "text" {
+							block["text"] = StripClaudeCodeMCPUpdate(text)
+						}
+					}
+				}
+			}
 			if cli && field == "messages" && i > 0 && object["role"] == "user" && len(object) == 2 {
 				prev, _ := list[i-1].(map[string]any)
 				id, _ := prev["tool_call_id"].(string)
