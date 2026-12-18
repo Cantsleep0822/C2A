@@ -542,12 +542,8 @@ func (m *NativeManager) newNativeBackend(ctx context.Context, account *repositor
 	return connectNativeBackend(ctx, account, r, nil, cfg, client, warmed)
 }
 
-func resumeNativeBackend(ctx context.Context, state *repository.NativeContinuation) (NativeBackend, error) {
-	account, accountErr := AccountByEmailContext(ctx, state.Account)
-	if accountErr != nil {
-		return nil, &NativeError{Status: 503, Code: "native_database_unavailable", Message: "Cannot read the selected account from the database", RetryAfter: 5}
-	}
-	if account == nil {
+func resumeNativeBackend(ctx context.Context, account *repository.Account, state *repository.NativeContinuation) (NativeBackend, error) {
+	if !AccountUsable(account) || account.Email != state.Account {
 		return nil, nativeError(409, "account_unavailable", "Selected account is no longer available")
 	}
 	return connectNativeBackend(ctx, account, NativeRequest{Model: state.Model}, state, config.Get(), nil, time.Time{})

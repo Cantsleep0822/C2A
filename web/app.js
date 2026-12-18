@@ -1440,6 +1440,8 @@ const logTimelineStages = {
   saved_stop_usage_limit: "原会话已确认本轮因用量耗尽而中断",
   saved_stop_unconfirmed: "复查未能确认本轮助手的结束原因",
   source_usage_limit_verified: "已核实上轮限额中断和工具回执，可为新消息准备续接",
+  source_quota_cached: "原账号已在限额期，跳过原账号生成请求",
+  source_history_verified: "已核实原会话分支、结束状态和工具记录",
   pending_tool_delivery_failed: "回退响应交付失败，已请求停止未交付的工具调用",
   output_limit_observed: "上游输出上限耗尽且未返回内容",
   tool_timeout_snapshot_pending: "原助理消息尚未保存，停止对应生成后复查",
@@ -1512,13 +1514,18 @@ function logSetupDenial(log) {
   return "";
 }
 
+function skippedSourceGeneration(log) {
+  return log.quota_phase === "before_generation" && log.upstream_quota_observed === false &&
+    (log.cause_code === "native_account_rate_limited" || log.native_diagnostics?.timeline?.some(e => e.stage === "source_quota_cached"));
+}
+
 function logUsageState(log) {
   if (log.success) return "";
   const d = log.native_diagnostics;
   if (logSetupDenial(log) || logIngressFailure(log) || log.error?.startsWith("native_result_replayed:")) return "未生成";
   if (log.original_request_id && d?.previous_failure) return "沿用原失败";
-  if (log.status_code === 429 && log.quota_phase === "before_generation" &&
-      !d?.web_generation && d?.timeline?.some(e => e.stage === "quota_observed" && e.limit_stage === "completion")) return "未生成";
+  if (log.quota_phase === "before_generation" && !log.handoff_attempts && !d?.web_generation &&
+      (skippedSourceGeneration(log) || d?.timeline?.some(e => e.stage === "quota_observed" && e.limit_stage === "completion"))) return "未生成";
   if (log.stream && (d?.delivery?.chat_text_bytes || d?.delivery?.reasoning_bytes || d?.first_client_ms ||
       log.first_reasoning_ms || log.first_text_ms || log.first_tool_ms)) return "流未完成";
   return log.input_tokens || log.output_tokens || log.thinking_tokens ? "" : "用量未知";
@@ -1549,7 +1556,7 @@ const logRecoveryReasons = {
   web_history_truncated: "网页工具历史超过保留上限",
   web_history_invalid: "网页工具历史配对异常",
   web_history_incomplete: "缺少完整网页工具调用或结果",
-  web_tool_state_not_portable: "无法确认网页沙箱状态可迁移，已暂停以防重复执行",
+  web_tool_state_not_portable: "无法确认网页工具或沙箱状态可安全迁移，已暂停以防重复执行",
   web_tool_result_not_text: "网页工具结果包含不可迁移内容",
   server_tool_state_not_portable: "服务端工具状态不可迁移",
   context_or_receipts_unverified: "上下文或回执不完整、未确认或超过上限",
@@ -2147,7 +2154,9 @@ async function showLogDetail(id) {
           ? "权限审查请求未进入生成阶段。审查服务没有返回决定，不能据此判断动作是否安全。"
           : "该准备步骤未通过，未启动对应的模型生成。请核实上游授权，网关不会降低思考档位。") : ""}
         ${l.cause_code ? logMeta("底层原因", l.cause_code, l.cause_status ? `HTTP ${l.cause_status}` : "") : ""}
-        ${l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused") ? logMeta("原会话本轮限制信号", temporaryLimit(l) ? "上游限流，未确认额度耗尽" : l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
+        ${skippedSourceGeneration(l) ? logMeta("原账号调度", "已在限额期，跳过生成", "网关依据已有记录判断，本轮未向原账号提交生成请求。")
+          : l.upstream_quota_observed === true || (l.upstream_quota_observed === false && l.continuation_status === "paused")
+            ? logMeta("原会话本轮限制信号", temporaryLimit(l) ? "上游限流，未确认额度耗尽" : l.upstream_quota_observed ? "已观察到" : "未观察到") : ""}
         ${l.handoff_attempts ? logMeta("恢复尝试总耗时", fmtLogDuration(l.handoff_ms), `${l.handoff_attempts} 次候选尝试，含等待输出`) : ""}
         ${logIngressDetails(l)}
         ${streamDeliveryDetails(l)}

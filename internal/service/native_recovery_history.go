@@ -126,8 +126,16 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 		kept := list[:0]
 		for i, message := range list {
 			object, _ := message.(map[string]any)
-			if cli && object["role"] == "system" && compactCLISystemMessage(object) {
-				continue
+			if cli && object["role"] == "system" {
+				if compactCLISystemMessage(object) {
+					continue
+				}
+				if i > 0 && field == "messages" {
+					prev, _ := list[i-1].(map[string]any)
+					if prev["role"] == "user" {
+						linkCLIReceiptContext(prev, object, results)
+					}
+				}
 			}
 			if cli && field == "messages" && i > 0 && object["role"] == "user" && len(object) == 2 {
 				prev, _ := list[i-1].(map[string]any)
@@ -236,10 +244,50 @@ func compactCallerTranscript(record map[string]any, inputs, results map[string]n
 					}
 				}
 			}
+			if cli && object["role"] == "user" && len(blocks) == 2 {
+				linkCLIReceiptContext(object, nil, results)
+			}
 		}
 		if len(kept) != len(list) {
 			record[field] = kept
 		}
+	}
+}
+
+// The CLI sends a skill reference beside a receipt or a system update in
+// the next message. Only link a complete, byte-identical companion to the
+// same verified call. Never scan arbitrary user text or nested tool data.
+func linkCLIReceiptContext(user, system map[string]any, results map[string]nativeRecoveryCopy) {
+	blocks, _ := user["content"].([]any)
+	if len(blocks) == 0 || len(blocks) > 2 {
+		return
+	}
+	receipt, _ := blocks[0].(map[string]any)
+	id, _ := receipt["tool_use_id"].(string)
+	result := results[id]
+	parts, _ := result.value.([]any)
+	if _, present := receipt["content"]; present || receipt["type"] != "tool_result" || id == "" || result.name == "" || result.section == "" ||
+		receipt["recovery_content_from"] != result.section || len(parts) < 2 {
+		return
+	}
+	// Keep short updates inline when a reference would cost as much.
+	const minReferenceBytes = 80
+	if system != nil {
+		text, _ := recoveryResultValue(system["content"]).(string)
+		tail, _ := recoveryResultValue(parts[len(parts)-1:]).(string)
+		if len(text) > minReferenceBytes && tail == "<system-reminder>\n"+text+"\n</system-reminder>" {
+			setNativeRecoveryReference(system, "content", "recovery_content_from", "preceding_tool_context")
+		}
+		return
+	}
+	if result.name != "Skill" || receipt["is_error"] == true || len(blocks) != 2 {
+		return
+	}
+	companion, _ := blocks[1].(map[string]any)
+	text, _ := companion["text"].(string)
+	skill, _ := recoveryResultValue(parts[1:2]).(string)
+	if len(companion) == 2 && companion["type"] == "text" && len(text) > minReferenceBytes && skill == "Skill reference:\n"+text {
+		setNativeRecoveryReference(companion, "text", "recovery_content_from", "preceding_tool_context")
 	}
 }
 

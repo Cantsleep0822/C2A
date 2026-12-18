@@ -37,6 +37,13 @@ func pauseNativeQuota(cause *NativeError) *NativeError {
 	if failure.CauseCode == "" {
 		failure.CauseCode, failure.CauseStatus = cause.Code, cause.Status
 	}
+	if cause.QuotaPhase == nativeQuotaBeforeGeneration {
+		// A new message was refused before generation. A later turn can use
+		// the retained parent once the original account is available again.
+		failure.Message = "The new message could not be continued safely. " + cause.Message +
+			". Check the original conversation before sending another message. Do not replay earlier tool results."
+		return &failure
+	}
 	failure.Message = "Task paused because a safe quota continuation could not be confirmed. " + cause.Message +
 		". Inspect the original session and the recorded tool results before resuming. Repeating this request will not resume the task."
 	return &failure

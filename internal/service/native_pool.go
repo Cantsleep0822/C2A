@@ -257,7 +257,9 @@ func (m *NativeManager) observeNativeQuota(account, model string, e nativeWireEv
 		// reading before observing the very windows carried by this event.
 		e.limitEvidence.PriorUsage = m.quotas.recentLimitUsage(account, model, now)
 	}
-	if e.Type == "message_limit" {
+	// A completed answer can carry the last usable window. Record it for
+	// dispatch of the next turn without changing this turn's stop reason.
+	if len(e.MessageLimit) != 0 && (e.Type == "message_limit" || e.Type == "message_delta" || e.Type == "message_stop") {
 		m.quotas.observeMessageLimit(account, model, e.MessageLimit, now)
 	}
 	if nativeStopError(e.stopReason()) != nil {

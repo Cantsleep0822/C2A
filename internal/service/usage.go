@@ -110,7 +110,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 					}
 				}
 			}
-			if event.Type == "message_limit" && record.Account != "" {
+			if len(event.MessageLimit) != 0 && record.Account != "" && (event.Type == "message_limit" || event.Type == "message_delta" || event.Type == "message_stop") {
 				accountQuotas.observeMessageLimit(record.Account, record.Model, event.MessageLimit, time.Now().UTC())
 			}
 		}

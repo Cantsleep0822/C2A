@@ -360,10 +360,20 @@ func webInternalTool(name string) bool {
 
 // Diagnostic names never grant permission to run or transfer a web tool.
 func webToolLabel(name string) string {
-	if webInternalTool(name) || name == "end_conversation" || name == "suggest_web_search_enable" {
+	if webInternalTool(name) || name == "end_conversation" {
 		return name
 	}
 	return "unknown"
+}
+
+// Only named display cards can be treated as observations. Sharing the
+// same list with the live waiter keeps new cards out of the sandbox path.
+func webSuggestionTool(name string) bool {
+	switch name {
+	case "suggest_connectors", "suggest_plugin_install", "suggest_skills", "suggest_web_search_enable":
+		return true
+	}
+	return false
 }
 
 // These lookups and suggestion cards can have a self-contained text
@@ -372,11 +382,10 @@ func webQueryTool(name string) bool {
 	switch name {
 	case "tool_search",
 		"list_mcp_resources", "read_resource_link", "fetch_sports_data", "us_election_info",
-		"search_mcp_registry", "search_plugins", "search_skills", "suggest_connectors",
-		"suggest_plugin_install", "suggest_skills":
+		"search_mcp_registry", "search_plugins", "search_skills":
 		return true
 	}
-	return false
+	return webSuggestionTool(name)
 }
 
 func IsClaudeCodeInstructions(text string) bool {

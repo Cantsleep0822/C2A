@@ -31,10 +31,11 @@ const (
 func (w *webToolWait) track(b NativeBlock, observe NativeObserver) {
 	key, _ := b.Field("approval_key").(string)
 	var timeout time.Duration
-	switch b.Name {
-	case "list_mcp_resources", "read_resource_link":
+	switch {
+	case b.Name == "list_mcp_resources", b.Name == "read_resource_link":
 		timeout = webResultGrace
-	case "fetch_sports_data", "search_plugins", "search_skills", "search_mcp_registry", "suggest_connectors", "suggest_skills", "suggest_plugin_install":
+	case webSuggestionTool(b.Name), b.Name == "fetch_sports_data", b.Name == "search_plugins",
+		b.Name == "search_skills", b.Name == "search_mcp_registry":
 		timeout = 45 * time.Second
 	}
 	if key == "" && timeout == 0 && !b.unverifiedWeb && b.Field("awaiting_approval") != true && b.Field("approval_options") == nil && b.approvalNotice == "" {
@@ -60,15 +61,23 @@ func (w *webToolWait) track(b NativeBlock, observe NativeObserver) {
 	(*w)[b.ID] = pending
 }
 
+func hasWebConnectorState(b NativeBlock) bool {
+	for _, key := range [...]string{"mcp_auth_required", "mcp_elicitation", "connector_id", "mcp_server_url",
+		"mcp_server_id", "connector_url", "approval_notices", "approval_rich_notices", "file_inputs"} {
+		if raw := b.Extra[key]; len(raw) != 0 && string(raw) != "null" {
+			return true
+		}
+	}
+	return false
+}
+
 // The default covers only one listing of a built-in public catalog. An
 // explicit deployment setting replaces it, including an empty deny-all list.
 // Reading a resource always requires operator opt-in.
 func allowResourceOnce(b NativeBlock, key string) bool {
 	if !b.WebInternal || b.Type != "server_tool_use" || b.ID == "" || b.Name != key || b.Field("approval_key") != key ||
 		(b.Name != "list_mcp_resources" && b.Name != "read_resource_link") || nativeWebIncomplete(b) ||
-		b.Field("mcp_auth_required") != nil || b.Field("mcp_elicitation") != nil || b.Field("connector_id") != nil ||
-		b.Field("mcp_server_url") != nil || b.Field("mcp_server_id") != nil || b.Field("connector_url") != nil ||
-		b.Field("approval_notices") != nil || b.Field("approval_rich_notices") != nil || b.Field("file_inputs") != nil {
+		hasWebConnectorState(b) {
 		return false
 	}
 	if origin := b.Field("tool_origin"); origin != nil && origin != "first_party" {

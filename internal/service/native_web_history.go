@@ -79,7 +79,7 @@ func (h *nativeWebToolHistory) keep(block NativeBlock) {
 	h.bytes += len(raw)
 }
 
-func (s *nativeSession) quotaWebHistoryReason() string {
+func (s *nativeSession) quotaWebHistoryReason(observe NativeObserver) string {
 	h := s.webHistory
 	if h.Truncated {
 		return "web_history_truncated"
@@ -90,11 +90,13 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 	paired := make(map[string]bool, len(h.Records))
 	for _, record := range h.Records {
 		call, result := record.Call, record.Result
-		if call.ID == "" || result == nil || result.Field("tool_use_id") != call.ID ||
+		if call.ID == "" || paired[call.ID] || result == nil || result.Field("tool_use_id") != call.ID ||
 			(result.Name != "" && result.Name != call.Name) || nativeWebIncomplete(call) || nativeWebIncomplete(*result) {
+			reportUnverifiedWebTool(observe, call.Name)
 			return "web_history_incomplete"
 		}
 		if reason := nativeWebRecordReason(call, *result); reason != "" {
+			reportUnverifiedWebTool(observe, call.Name)
 			return reason
 		}
 		paired[call.ID] = true
@@ -105,6 +107,16 @@ func (s *nativeSession) quotaWebHistoryReason() string {
 		}
 	}
 	return ""
+}
+
+// Snapshot validation can stop before candidate selection. Report the same
+// bounded label there as on a live stream, never arbitrary names or arguments.
+func reportUnverifiedWebTool(observe NativeObserver, name string) {
+	stage := "web_tool_unverified"
+	if name == "bash_tool" {
+		stage = "web_shell_unverified"
+	}
+	observe.record(NativeObservation{Stage: stage, Reason: webToolLabel(name)})
 }
 
 func nativeWebIncomplete(block NativeBlock) bool {
@@ -127,6 +139,14 @@ func nativeWebRecordReason(call, result NativeBlock) string {
 			if origin := b.Field("tool_origin"); origin != nil && origin != "first_party" {
 				return "web_tool_state_not_portable"
 			}
+			if hasWebConnectorState(b) {
+				return "web_tool_state_not_portable"
+			}
+		}
+		status := result.Field("status")
+		if result.Field("awaiting_approval") == true || call.Field("awaiting_approval") == true ||
+			status != nil && status != "completed" {
+			return "web_history_incomplete"
 		}
 		if !nativeWebTextResult(result) {
 			return "web_tool_result_not_text"

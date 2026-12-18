@@ -153,7 +153,7 @@ func (t *nativeQuotaContextReader) submit(ctx context.Context, backend NativeBac
 
 // Pass the current authenticated request's available history as data. Do not
 // transfer routing credentials, A's account identifiers or executable tools.
-func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor string, ingress json.RawMessage) ([]byte, *nativeRecoveryMedia, string) {
+func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor string, ingress json.RawMessage, observe NativeObserver) ([]byte, *nativeRecoveryMedia, string) {
 	if s.recoveryTask == "" {
 		return nil, nil, "recovery_task_unavailable"
 	}
@@ -168,7 +168,7 @@ func nativeQuotaContextEvidence(s *nativeSession, original NativeTurn, anchor st
 	if s.receiptsTruncated {
 		return nil, nil, "recovery_receipts_limit"
 	}
-	if reason := s.quotaWebHistoryReason(); reason != "" {
+	if reason := s.quotaWebHistoryReason(observe); reason != "" {
 		return nil, nil, reason
 	}
 	var webTools []nativeWebToolRecord
@@ -416,27 +416,22 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		}
 	}
 	anchor := nativeQuotaTextAnchor(original.Blocks)
-	evidence, media, reason := nativeQuotaContextEvidence(s, original, anchor, r.OriginalRequest)
+	evidence, media, reason := nativeQuotaContextEvidence(s, original, anchor, r.OriginalRequest, observe)
 	if reason != "" {
-		if reason == "web_tool_state_not_portable" && observe != nil {
-			// Diagnostic only. A shell failure does not prove which actions
-			// ran or make a sandbox transferable. Never log its command.
-			for _, record := range s.webHistory.Records {
-				if record.Result != nil && nativeWebRecordReason(record.Call, *record.Result) == reason {
-					kind := "web_tool_unverified"
-					if record.Call.Name == "bash_tool" {
-						kind = "web_shell_unverified"
-					}
-					observe.record(NativeObservation{Stage: kind})
-					break
-				}
-			}
-		}
 		blockQuotaContext(cause, observe, reason)
 		return original, false
 	}
+	description := "Read task history and verified receipts by cursor."
+	if len(media.deferred) > 0 {
+		description = "After reading all pages, fetch an older image once using its image_cursors key as cursor."
+	}
+	if len(s.webHistory.Records) > 0 {
+		// A confirmation can refer to an action tied to the original website
+		// chat. The private reader cannot operate that chat or its controls.
+		description += " Use only declared client tools. If an action requires the original web chat, explain that limitation."
+	}
 	tools := []map[string]any{{
-		"name": nativeQuotaContextTool, "description": "Read task history and verified receipts by cursor.",
+		"name": nativeQuotaContextTool, "description": description,
 		"input_schema": map[string]any{"type": "object", "properties": map[string]any{"cursor": map[string]any{"type": "string"}}, "additionalProperties": false},
 	}}
 	var omitted []string
@@ -470,9 +465,6 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 		observe.record(NativeObservation{Stage: "recovery_start", RecoveryBytes: len(evidence), RecoveryTaskKind: taskKind,
 			RecoveryMediaBytes: media.encodedBytes, RecoveryDecodedBytes: media.decodedBytes,
 			RecoveryImages: len(media.seen), DeferredImages: len(media.deferred), RecoveryCause: cause.Code})
-	}
-	if len(media.deferred) > 0 {
-		tools[0]["description"] = "After reading all pages, fetch an older image once using its image_cursors key as cursor."
 	}
 	attempts := 0
 	defer func() {
@@ -613,6 +605,12 @@ func (m *NativeManager) recoverQuotaContext(ctx context.Context, s *nativeSessio
 			reason = failure.Code
 			diagnostic.Status, diagnostic.UpstreamError = failure.Status, failure.upstreamLabel
 			diagnostic.Validation = failure.upstreamValidation
+			if failure.Code == "native_account_rate_limited" {
+				// A local eligibility change did not produce an upstream HTTP 429.
+				diagnostic.Status = 0
+				diagnostic.LimitSource, diagnostic.RetrySeconds = failure.cooldownSource, failure.RetryAfter
+				diagnostic.ThrottleKind = failure.throttleKind
+			}
 			if failure.IsUpstreamQuota() {
 				diagnostic.LimitStage = failure.limitStage
 				diagnostic.LimitEvidence = failure.limitEvidence
@@ -670,8 +668,24 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	// A prior candidate may have spent a long time reading evidence. Revalidate
 	// access before transmitting anything to the next account.
 	account, err := m.accountLookup(probe, s.account)
-	if err != nil || !AccountUsable(account) {
+	if err != nil || !AccountUsable(account) || account.Email != s.account || !AccountSupportsModel(account, s.model) {
 		return NativeTurn{}, recoveryError("account_unavailable", "Recovery account unavailable")
+	}
+	// The pool snapshot may predate another candidate's entire read. Check
+	// the current row before creating a conversation, then check again after
+	// warm-up in case a concurrent stream exhausted the same window.
+	m.quotas.hydrate(*account)
+	checkLimit := func() *NativeError {
+		limit := m.quotas.effectiveLimit(*account, s.model, time.Now())
+		if limit.Until.IsZero() {
+			return nil
+		}
+		failure := quotaError(limit)
+		failure.NoRetry = limit.Temporary
+		return failure
+	}
+	if failure := checkLimit(); failure != nil {
+		return NativeTurn{}, failure
 	}
 	backend, err := m.backend(probe, account, r)
 	s.backend = backend
@@ -681,9 +695,7 @@ func (m *NativeManager) readQuotaContextCandidate(ctx context.Context, s *native
 	if s.backend == nil {
 		return NativeTurn{}, nativeProtocolError("recovery account did not open a backend")
 	}
-	if limit := m.quotas.effectiveLimit(repository.Account{Email: s.account}, s.model, time.Now()); !limit.Until.IsZero() {
-		failure := quotaError(limit)
-		failure.NoRetry = limit.Temporary
+	if failure := checkLimit(); failure != nil {
 		return NativeTurn{}, failure
 	}
 	if err = m.openNativeCandidate(probe, s, "", r); err != nil {

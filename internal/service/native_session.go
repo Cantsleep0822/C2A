@@ -39,7 +39,7 @@ type NativeManager struct {
 	accounts       func(context.Context) ([]repository.Account, error)
 	accountLookup  func(context.Context, string) (*repository.Account, error)
 	backend        nativeBackendFactory
-	resumeBackend  func(context.Context, *repository.NativeContinuation) (NativeBackend, error)
+	resumeBackend  func(context.Context, *repository.Account, *repository.NativeContinuation) (NativeBackend, error)
 	maxSessions    int
 	ttl            time.Duration
 	toolTTL        time.Duration
@@ -751,17 +751,24 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	}
 	// Recheck local access before a retained conversation can accept another turn
 	// or tool result. New connections already perform this check when opened.
-	if s.backend != nil {
+	var retainedAccount *repository.Account
+	if s.backend != nil || s.restored {
 		account, checkErr := m.accountLookup(ctx, s.account)
 		if checkErr != nil {
 			return out, nativeError(503, "native_database_unavailable", "Cannot verify account access")
 		}
-		if account == nil || !AccountUsable(account) {
+		if !AccountUsable(account) || account.Email != s.account {
 			return out, nativeError(409, "account_unavailable", "The account is no longer available")
 		}
 		if web, ok := s.backend.(*claudeNativeBackend); ok && !web.matchesAccount(account) {
 			m.drop(s)
 			return out, nativeError(409, "account_unavailable", "The account credentials or organization changed. Start a new session")
+		}
+		retainedAccount = account
+		// The existing access check also sees usage saved by another worker
+		// or before a restart. Never move a live tool receiver to a new owner.
+		if s.events == nil && len(r.Results) == 0 {
+			m.quotas.hydrate(*account)
 		}
 	}
 	inFlight := s.events != nil || s.quotaFailure != nil || s.closedPending
@@ -1059,7 +1066,7 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 	newBackend := s.backend == nil && !s.restored
 	if s.backend == nil && quotaBeforeOpen == nil {
 		if s.restored {
-			s.backend, err = m.resumeBackend(ctx, s.completed)
+			s.backend, err = m.resumeBackend(ctx, retainedAccount, s.completed)
 		} else {
 			selected := s.selected
 			s.selected = nil
@@ -1228,6 +1235,8 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 				StopReason: nativeQuotaPausedStop, UpstreamQuotaObserved: cause.IsUpstreamQuota(), NoModelUsage: true}
 			if turn.UpstreamQuotaObserved {
 				m.reportLimit(s, cause, r.Observe)
+			} else {
+				r.Observe.record(NativeObservation{Stage: "source_quota_cached", LimitSource: cause.cooldownSource, RetrySeconds: cause.RetryAfter})
 			}
 			// Never ask a different account to copy a private conversation. Only
 			// the source can verify a completed turn. Keep its checkpoint on failure.
@@ -1237,22 +1246,31 @@ func (m *NativeManager) runOnce(ctx context.Context, r NativeRequest, emit func(
 			case !m.recoveryPolicy.contextRecovery:
 				blockQuotaContext(cause, r.Observe, "recovery_disabled")
 			default:
-				if prepareErr := m.prepareCompletedRecovery(ctx, s, completed, r); prepareErr != nil {
+				if prepareErr := m.prepareCompletedRecovery(ctx, s, retainedAccount, completed, r); prepareErr != nil {
 					blockQuotaContext(cause, r.Observe, prepareErr.Error())
 					break
 				}
+				r.Observe.record(NativeObservation{Stage: "source_history_verified"})
 				previousSystem, previousToolsConfig, previousThinking := s.system, s.tools, s.thinking
 				previousManaged, previousFreeform := s.managed, s.freeform
+				previousWorkspace := s.clientWorkspace
+				s.clientWorkspace = r.clientWorkspace()
 				s.system, s.tools, s.thinking, s.managed, s.freeform = r.System, r.Tools, r.Thinking, r.Managed, r.Freeform
 				var resumed bool
 				turn, resumed = m.recoverQuotaContext(ctx, s, turn, cause, emit, r)
 				if resumed {
 					s.managed, s.freeform, s.nextTools = r.Managed, r.Freeform, nil
+					s.noTools, s.workflowReplyOnly = r.NoTools, r.workflowReplyOnly
+					s.priorSystems, s.lastResultSystemBytes = nil, 0
 					return turn, nil
 				}
+				s.clientWorkspace = previousWorkspace
 				s.system, s.tools, s.thinking = previousSystem, previousToolsConfig, previousThinking
 				s.managed, s.freeform = previousManaged, previousFreeform
 				m.retainQuotaRecovery(s, s.id, cause)
+				// A later follow-up must verify the then-current branch afresh.
+				s.recoveryHistory, s.recoveryTask = nil, ""
+				s.webHistory, s.toolHistory = nativeWebToolHistory{}, nativePendingToolHistory{}
 			}
 			s.nextTools = previousTools
 			if completed != nil {
@@ -1426,6 +1444,11 @@ func (m *NativeManager) finishNativeTurn(ctx context.Context, s *nativeSession, 
 		m.quotas.success(s.account, s.model, s.generationStarted)
 		m.releaseCompletion(s)
 		if !s.paused {
+			// A preflight handoff skips the normal successful Open reset.
+			// Its source of truth is the finished branch, not the previous
+			// completion's bounded live receipt buffer or correction budget.
+			s.receiptsTruncated, s.retriedRecoveryWebTool = false, false
+			s.timeoutHistory, s.toolCorrections = nil, 0
 			s.webHistory = nativeWebToolHistory{}
 			s.toolHistory = nativePendingToolHistory{}
 			m.saveCompleted(ctx, s)
